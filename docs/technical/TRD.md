@@ -114,6 +114,12 @@ Cached in Redis at `tenant:entitlements:{tenant_id}` and invalidated in `< 1 sec
   "calendar_primary_mode": "BS_PRIMARY_DUAL",
   "default_slot_minutes": 20,
   "legal_name": "Smile Care Dental Clinic Pvt. Ltd.",
+  "branding": {
+    "logo_s3_key": "tenants/7f3c.../branding/logo-print.png",
+    "logo_web_url": "https://cdn.dpms.np/tenants/7f3c.../branding/logo-web.webp",
+    "logo_thermal_mono_s3_key": "tenants/7f3c.../branding/logo-thermal-mono.png",
+    "primary_color_hex": "#0F4C81"
+  },
   "ird_pan_vat_number": "601234567",
   "tax_mode": "PAN_EXEMPT",
   "receipt_paper_size": "80MM_THERMAL",
@@ -127,6 +133,7 @@ Cached in Redis at `tenant:entitlements:{tenant_id}` and invalidated in `< 1 sec
   "unconfirmed_at_risk_cutoff_hours": 4
 }
 ```
+*Multi-branch logo overrides:* Optional `branches.branch_config.branding` overrides tenant defaults per branch; all documents and portals fall back to `tenants.tenant_settings.branding` when unset.
 
 ### 2.5 Runtime Entitlement Guard & Atomic Seat Enforcement
 ```typescript
@@ -725,6 +732,7 @@ const commissionTrueUpAdjustment = roundNPR(-1 * deltaLabCost * pkg.specialist_s
 | **P0** | `PUT /api/v1/admin/tenants/:id/license` | `SAAS_SUPER_ADMIN` | Updates seat quotas, role caps, chair/branch caps & `feature_flags`; publishes Redis Pub/Sub invalidation. |
 | **P0** | `POST /api/v1/users` | `CLINIC_OWNER_ADMIN` + `@EnforceQuota('ACTIVE_USERS')` | Creates/activates staff; atomic DB trigger rejects over-quota with `403 SEAT_LICENSE_LIMIT_REACHED`. |
 | **P0** | `PATCH /api/v1/tenant/settings` | `CLINIC_OWNER_ADMIN` | Updates OPD prefix, BS/AD default, PAN/VAT mode, Rx letterhead margin offsets, SMS/email configs. |
+| **P0** | `POST / DELETE /api/v1/tenant/branding/logo` | `CLINIC_OWNER_ADMIN` | Uploads (`PNG`/`JPEG`/`WebP`/sanitized `SVG`, max `2 MB`) or resets per-tenant (or optional `?branch_id=`) logo; generates web, `300 DPI` print, and `80mm` thermal monochrome variants in S3/R2 & updates `tenant_settings.branding`. |
 | **P1** | `GET /api/v1/patients/lookup` | `RECEPTIONIST`, `HYGIENIST`, `DENTIST_SPECIALIST`, `CLINIC_OWNER_ADMIN` | Params: `q`, `mode` (`PHONE_EMAIL\|OPD_ID\|NAME_AGE_TOLE\|FAMILY\|DOCTOR_DATE`); `< 50 ms` P95. |
 | **P1** | `POST /api/v1/patients` | `RECEPTIONIST`, `CLINIC_OWNER_ADMIN` | 60s intake with duplicate check, `opd_id` generation, `estimated_bs_birth_year`, optional `guardian_patient_id`. |
 | **P1** | `POST /api/v1/public/wall-qr/:branchSlug` | `PUBLIC` + `FEAT_WALL_QR_SELF_CHECKIN` | Writes to `staging_qr_checkins` and broadcasts WebSocket alert to reception queue. |
@@ -758,13 +766,13 @@ Rooms are isolated per tenant and branch: `tenant:{tenant_id}:branch:{branch_id}
 
 ### 7.1 IndexedDB (Dexie.js) Offline Cache & Mutation Queue
 To survive 2–15 minute Nepal fiber ISP outages or inverter/generator switchovers:
-- **Cached Local Stores:** (1) Today's confirmed appointments & live waiting queue, (2) tenant `feature_flags` & `tenant_settings` snapshot, (3) clinic medicine formulary & procedure fee catalog, (4) in-progress chairside encounter, odontogram, and vital-sign drafts.
+- **Cached Local Stores:** (1) Today's confirmed appointments & live waiting queue, (2) tenant `feature_flags`, `tenant_settings` & tenant/branch logo blob snapshot, (3) clinic medicine formulary & procedure fee catalog, (4) in-progress chairside encounter, odontogram, and vital-sign drafts.
 - **Write-Local-First:** Chairside edits commit to IndexedDB immediately (`0 ms` UI latency) and enqueue idempotent API payloads (`X-Idempotency-Key: UUID`) that flush sequentially upon reconnect.
 - **Online-Only Guardrail:** Finalizing sequential Nepal IRD tax invoices (`POST /api/v1/billing/invoices/finalize`) and IRD Credit Notes requires online database lock to guarantee gapless fiscal-year sequence numbers; Proforma bills draft offline and finalize once online.
 
-### 7.2 Print Engine (Letterhead Offsets, 80mm Thermal & IRD Watermarking)
-- **A4/A5 Prescription Print:** Reads `rx_print_mode` (`FULL_BRANDED_HEADER` vs. `PREPRINTED_LETTERHEAD_OVERLAY`) and injects per-branch CSS custom properties (`--letterhead-top-offset-mm`, `--letterhead-bottom-offset-mm`) into `@media print`.
-- **80mm Thermal ESC/POS Receipts & OPD Slips:** Compact monochrome receipt layout displaying Clinic PAN/VAT, BS & AD date, `opd_id`, itemized fees, split payment details, and remaining installment balance.
+### 7.2 Print Engine (Tenant Logo, Letterhead Offsets, 80mm Thermal & IRD Watermarking)
+- **A4/A5 Prescription & Document Print:** Reads `rx_print_mode` (`FULL_BRANDED_HEADER` vs. `PREPRINTED_LETTERHEAD_OVERLAY`), embeds the tenant/branch `300 DPI` logo (`tenants.tenant_settings.branding.logo_s3_key`) when `FULL_BRANDED_HEADER` is active (and on Bilingual Consents, Wall QR Standees, A4/A5 IRD Invoices/Credit Notes, Emails, and Specialist Payout Statements), and injects per-branch CSS custom properties (`--letterhead-top-offset-mm`, `--letterhead-bottom-offset-mm`) into `@media print` for pre-printed overlays.
+- **80mm Thermal ESC/POS Receipts & OPD Slips:** Compact monochrome receipt layout optionally printing the pre-dithered `logo_thermal_mono_s3_key` header alongside Clinic PAN/VAT, BS & AD date, `opd_id`, itemized fees, split payment details, and remaining installment balance.
 - **IRD Reprint Watermarking:** `print_count = 1` prints `ORIGINAL TAX RECEIPT`; `print_count > 1` renders diagonal watermark `COPY OF ORIGINAL (REPRINT #N)` on both thermal/A5 prints and Patient Portal PDF downloads.
 
 ---

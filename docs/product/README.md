@@ -10,13 +10,13 @@ This directory contains the complete, phase-grouped **Product Requirements Docum
 
 | Phase | Phase Document | PRDs | Epics | Stories | Core Milestone & Deliverable |
 | :--- | :--- | :---: | :---: | :---: | :--- |
-| **Phase 0** | [phase-0-platform-foundation.md](./phase-0-platform-foundation.md) | 3 | 4 | 12 | Multi-Tenant SaaS Control Plane, Seat Quotas, 11 Feature Flags, MFA/6-Role RBAC/RLS, BS (1970–2100) Engine, Offline PWA & DR |
+| **Phase 0** | [phase-0-platform-foundation.md](./phase-0-platform-foundation.md) | 3 | 4 | 13 | Multi-Tenant SaaS Control Plane, Seat Quotas, 11 Feature Flags, MFA/6-Role RBAC/RLS, Tenant Branding/Logo, BS (1970–2100) Engine, Offline PWA & DR |
 | **Phase 1** | [phase-1-patient-identity-and-comms.md](./phase-1-patient-identity-and-comms.md) | 3 | 6 | 11 | Permanent OPD ID, Auto-Aging, Sub-50 ms 5-Way Phonetic Lookup, 60s Walk-In Intake, Family Linking, Wall QR Staging, Patient Portal & Parallel Email/SMS/WA Engine |
 | **Phase 2** | [phase-2-scheduling-confirmation-and-queue.md](./phase-2-scheduling-confirmation-and-queue.md) | 3 | 5 | 10 | Dual-Resource BS/AD Calendar (Doctor + Chair), Immediate Chair Gap Finder, HR Roster, 2-Way Visit Confirmation FSM (T-24h/T-4h Waitlist Recovery) & Live Token Queue with Emergency Override |
 | **Phase 3** | [phase-3-chairside-clinical-care.md](./phase-3-chairside-clinical-care.md) | 3 | 6 | 11 | Shared Kiosk 4-Digit Quick PIN Switcher (<80 ms), Pinned Red-Flag Banner, Invasive Vitals/Consent Gate, 4-Layer Adult/Child/Mixed-Dentition FDI Chart, 6-Pt Perio, 3-Tier RVG Bridge, Bilingual Consent & Allergy-Safe 1-Click Rx |
 | **Phase 4** | [phase-4-checkout-ird-billing-and-eod.md](./phase-4-checkout-ird-billing-and-eod.md) | 3 | 6 | 10 | Proforma Drafts, Package Installments (`Udharo`), Immutable Nepal IRD Sequential Invoices & Reprint Watermarks, Split Cash/QR Payments (Static & Dynamic Webhooks), Emailed Receipts/Recalls, 2-Stage EOD Reconciliation & Immutable IRD Credit Notes |
 | **Phase 5** | [phase-5-lab-inventory-commissions-and-bi.md](./phase-5-lab-inventory-commissions-and-bi.md) | 4 | 5 | 11 | Zero-PII External Lab Portal, Procurement PO/GRN + Chairside BOM/Wastage + FIFO Valuation, Visiting Specialist Commission Engine (Lab Reserve Escrow & GRN True-Up), Multi-Branch Roll-Up & Executive Owner BI |
-| **Total** | **6 Phase Blueprints** | **19** | **32** | **65** | **End-to-End Multi-Tenant Nepal Dental SaaS Platform (V4)** |
+| **Total** | **6 Phase Blueprints** | **19** | **32** | **66** | **End-to-End Multi-Tenant Nepal Dental SaaS Platform (V4)** |
 
 ---
 
@@ -24,7 +24,7 @@ This directory contains the complete, phase-grouped **Product Requirements Docum
 
 ### Phase 0: Platform Foundation & Multi-Tenant Setup
 - **PRD-P0-01:** Multi-Tenant SaaS Control Plane, User Seat Licensing & Feature-Flag Engine (`EPIC-P0-01` | `US-P0-001`–`US-P0-004`)
-- **PRD-P0-02:** Authentication, 6-Role RBAC, Tenant Data Isolation & Clinic Settings (`EPIC-P0-02`, `EPIC-P0-03` | `US-P0-005`–`US-P0-009`)
+- **PRD-P0-02:** Authentication, 6-Role RBAC, Tenant Data Isolation & Clinic Settings (`EPIC-P0-02`, `EPIC-P0-03` | `US-P0-005`–`US-P0-009`, `US-P0-013`)
 - **PRD-P0-03:** Deterministic BS/AD Calendar Core, Offline-Tolerant PWA & Disaster Recovery (`EPIC-P0-04` | `US-P0-010`–`US-P0-012`)
 
 ### Phase 1: Patient Identity, 5-Way Lookup, Rapid Intake, Portal & Parallel Comms

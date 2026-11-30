@@ -79,7 +79,7 @@ Dental practices in Nepal range from single-chair neighborhood clinics (5 staff)
 Clinics handle sensitive medical histories, X-rays, and Nepal IRD tax records across multiple staff roles. Every user must authenticate individually, see only role- and feature-permitted screens, have all high-risk actions logged immutably, and configure local Nepal clinic defaults (OPD prefix, PAN/VAT tax mode, letterhead print margins) without developer support.
 
 ### 2. Scope
-- **In-Scope:** Individual staff login, mandatory MFA for Clinic Owners and SaaS Super-Admins, 6-Role Clinic RBAC matrix + Super-Admin, PostgreSQL RLS enforcement, Immutable Owner Accountability Log, and per-tenant operational/print/communication settings (`tenant_settings` JSONB).
+- **In-Scope:** Individual staff login, mandatory MFA for Clinic Owners and SaaS Super-Admins, 6-Role Clinic RBAC matrix + Super-Admin, PostgreSQL RLS enforcement, Immutable Owner Accountability Log, and per-tenant operational, branding/logo, print, and communication settings (`tenant_settings` JSONB).
 - **Out-of-Scope:** Shared surgery 4-digit Kiosk PIN switching (covered in Phase 3, `PRD-P3-01`).
 
 ### 3. Success Metrics & Production SLAs
@@ -138,6 +138,18 @@ Clinics handle sensitive medical histories, X-rays, and Nepal IRD tax records ac
   1. Owner can set legal name, PAN/VAT number, `tax_mode` (`PAN_EXEMPT` | `VAT_13_PCT`), and `receipt_paper_size` (`80MM_THERMAL` | `A5_HALF_SHEET`).
   2. Owner can toggle `rx_print_mode` between `FULL_BRANDED_HEADER` and `PREPRINTED_LETTERHEAD_OVERLAY` with per-branch `top_margin_mm` and `bottom_margin_mm` CSS variables (e.g., `38mm` top, `22mm` bottom) and print a live alignment test page.
   3. Owner can configure custom SMS Sender ID, clinic reply-to email, confirmation reminder lead time (default `T-24h`), and unconfirmed at-risk cutoff (default `T-4h`).
+
+#### US-P0-013: Configure & Upload Per-Tenant Clinic Logo & Brand Assets
+- **Story:** As a **Clinic Owner / Practice Manager**, I want to upload, preview, and replace our clinic's logo (with optional per-branch logo override), so that our clinic's brand automatically appears across the workspace header, Patient Portal, Wall QR Standee, transactional emails, bilingual consents, branded A4/A5 prescriptions, IRD receipts, and specialist payout statements.
+- **Priority:** `P0 - Must Have`
+- **Feature Flag:** `FEAT_CORE_PMS_5WAY_LOOKUP`
+- **Acceptance Criteria:**
+  1. Clinic Owner (`CLINIC_OWNER_ADMIN`) can upload a clinic logo via `POST /api/v1/tenant/branding/logo` (and remove/reset via `DELETE /api/v1/tenant/branding/logo`) supporting `PNG`, `JPEG`, `WebP`, and sanitized `SVG` up to `2 MB`.
+  2. Upload pipeline validates MIME type/magic bytes, strips executable scripts/event handlers from `SVG` inputs to prevent XSS, stores the asset in tenant-scoped S3/R2 (`tenants/{tenant_id}/branding/`), and generates optimized variants: web navbar thumbnail, print-ready `300 DPI` PNG, and a monochrome bitmap variant for `80mm` thermal ESC/POS receipts.
+  3. Configured logo renders consistently across: (a) Clinic PWA header & login screen, (b) Patient Portal & 1-tap confirmation pages, (c) printable Wall QR Standee PDF, (d) Parallel transactional email headers, (e) Bilingual Consent & Branded A4/A5 Rx PDFs (when `rx_print_mode = FULL_BRANDED_HEADER`), and (f) IRD Receipts, Credit Notes, and Specialist Commission Statements.
+  4. Multi-branch tenants can optionally override the logo per branch in `branches.branch_config` (falling back automatically to the tenant default logo).
+  5. Active logo assets are cached in IndexedDB for offline PWA display and offline printing, and logo changes are recorded in `audit_logs`.
+- **Technical Notes:** Metadata persisted in `tenants.tenant_settings.branding` (`logo_s3_key`, `logo_url`, `logo_thermal_mono_s3_key`, `primary_color_hex`) and refreshed via Redis entitlement/settings cache.
 
 ---
 
