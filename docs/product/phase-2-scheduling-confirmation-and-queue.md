@@ -1,3 +1,5 @@
+> **Historical V4 source.** See the [proposed V4.1 baseline](../v4.1/README.md) and [story mapping](../v4.1/TRACEABILITY.md) before implementation. The V4.1 contracts supersede conflicting V4 rules when accepted.
+
 # Phase 2: Dual-Resource Scheduling, 2-Way Visit Confirmation, Live Waiting Queue & HR Roster
 
 **Phase Goal:** Eliminate double-booked chairs and reduce appointment no-shows through dual-resource BS/AD scheduling (Doctor Roster + Physical Chair `1..N`), an auditable 2-Way Scheduled Visit Acknowledgement & 1-Tap Confirmation state machine with 4-hour at-risk waitlist recovery, a real-time Waiting Room Token Queue with Emergency Priority Override, and staff shift/attendance/specialist contract management.
@@ -174,4 +176,5 @@ Clinics handle a mix of confirmed scheduled visits, routine walk-ins, and acute 
   2. Entering `pain_score >= 8` (or manually toggling Emergency Override with reason) sets `is_emergency_override = TRUE`, pins the patient card to the top of the `WAITING` column with a red badge, and triggers an audible/visual alert on the surgery monitor.
   3. Emergency overrides are recorded in the audit trail.
 - **Technical Notes:** Enforces Rule 5.1.3; covers Use Case 2 (step 3).
+
 

@@ -1,3 +1,5 @@
+> **Historical V4 source.** See the [proposed V4.1 baseline](../v4.1/README.md) and [story mapping](../v4.1/TRACEABILITY.md) before implementation. The V4.1 contracts supersede conflicting V4 rules when accepted.
+
 # Phase 5: External Lab Portal, FIFO Supply Chain, Specialist Commissions, Multi-Branch & Executive BI
 
 **Phase Goal:** Scale the platform for growth-stage and enterprise multi-branch dental polyclinics by connecting clinics to external dental laboratories via a strictly Zero-PII Lab Portal, automating dental consumables procurement with chairside BOM + wastage deduction and FIFO stock valuation, automating visiting specialist commission payouts with Lab-Cost Reserve Escrow & verified GRN true-ups, and delivering real-time executive Business Intelligence across single and multi-branch organizations.
@@ -199,4 +201,5 @@ Clinic owners managing one or multiple branches need real-time visibility from a
   2. **Revenue & Net Profitability by Procedure BI:** Compares Gross Procedure Fees minus Verified External Lab Costs, BOM + Wastage consumable costs, and Specialist Commissions to display true Net Margin (NPR & `%`) per treatment category.
   3. **Doctor Productivity & Chair Utilization BI:** Revenue per chair hour, procedures completed per clinician, actual vs. scheduled treatment duration variance, and side-by-side multi-branch performance comparisons.
   4. All BI tables support CSV/PDF export for clinic accountants and partners.
+
 

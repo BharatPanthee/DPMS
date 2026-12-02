@@ -1,3 +1,5 @@
+> **Historical V4 source.** See the [proposed V4.1 baseline](../v4.1/README.md) and [story mapping](../v4.1/TRACEABILITY.md) before implementation. The V4.1 contracts supersede conflicting V4 rules when accepted.
+
 # Phase 3: Chairside Clinical Care, Mixed-Dentition Charting, Perio, RVG & Safe Rx
 
 **Phase Goal:** Deliver a fast, clinically safe, gloved-hand-friendly chairside surgery workspace supporting 1-second 4-digit Quick PIN clinician handoffs on shared monitors, mandatory vital-sign & bilingual consent checks for invasive care, a 4-layer longitudinal Adult/Child/Mixed-Dentition FDI odontogram, 6-sextant BPE & 6-point periodontal tracking, 3-tier RVG X-ray ingestion, multi-visit treatment packages, and allergy-checked 1-click prescriptions with pre-printed letterhead alignment and auto-email delivery.
@@ -186,4 +188,5 @@ Digital RVG sensors in Nepal (Woodpecker, Vatech, Carestream, Acteon) rely on na
   3. Printing respects tenant/branch `rx_print_mode` (`FULL_BRANDED_HEADER` vs. `PREPRINTED_LETTERHEAD_OVERLAY` using `--letterhead-top-offset-mm` and `--letterhead-bottom-offset-mm` CSS `@media print` variables) on A4/A5 paper and prominently displays the patient's `OPD ID`.
   4. On clinician approval, if patient/guardian email exists and `FEAT_PARALLEL_EMAIL_ENGINE` is enabled, automatically dispatches the digital Rx PDF via email and makes it downloadable in the Patient Portal.
 - **Technical Notes:** Covers Use Cases 1 (step 5) & 2 (step 5); TRD Section 7.1.
+
 

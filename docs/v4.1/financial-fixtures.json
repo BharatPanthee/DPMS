@@ -1,0 +1,36 @@
+{
+  "version": "4.1",
+  "note": "Independent specification examples in NPR; not application or tax certification. Decimal rounding is half-up to 0.01 NPR.",
+  "percentage": [
+    {"name":"below_reserve","collections":"1000","lab_cost":"4500","rate":"0.4","previous":"0","target":"0","delta":"0"},
+    {"name":"lower_cost_below_collection_threshold","collections":"1000","lab_cost":"3500","rate":"0.4","previous":"0","target":"0","delta":"0"},
+    {"name":"first_installment","collections":"5000","lab_cost":"4500","rate":"0.4","previous":"0","target":"200","delta":"200"},
+    {"name":"second_installment","collections":"12000","lab_cost":"4500","rate":"0.4","previous":"200","target":"3000","delta":"2800"},
+    {"name":"third_installment","collections":"18000","lab_cost":"4500","rate":"0.4","previous":"3000","target":"5400","delta":"2400"},
+    {"name":"higher_cost_partial_collection","collections":"5000","lab_cost":"6000","rate":"0.4","previous":"200","target":"0","delta":"-200"},
+    {"name":"collection_after_cost_revision","collections":"12000","lab_cost":"6000","rate":"0.4","previous":"0","target":"2400","delta":"2400"},
+    {"name":"higher_cost_fully_collected","collections":"18000","lab_cost":"5000","rate":"0.4","previous":"5400","target":"5200","delta":"-200"},
+    {"name":"refund_after_full_collection","collections":"16000","lab_cost":"4500","rate":"0.4","previous":"5400","target":"4600","delta":"-800"},
+    {"name":"completion_mode_pending","collections":"18000","lab_cost":"4500","rate":"0.4","previous":"0","complete":false,"mode":"completion","target":"0","delta":"0"},
+    {"name":"completion_mode_vested","collections":"18000","lab_cost":"4500","rate":"0.4","previous":"0","complete":true,"mode":"completion","target":"5400","delta":"5400"},
+    {"name":"half_paisa_rounding","collections":"1.05","lab_cost":"0","rate":"0.5","previous":"0","target":"0.53","delta":"0.53"}
+  ],
+  "fixed_fee": [
+    {"name":"partial_fixed","fee":"2000","basis":"10000","collections":"4000","performed":true,"target":"800"},
+    {"name":"full_fixed","fee":"2000","basis":"10000","collections":"10000","performed":true,"target":"2000"},
+    {"name":"unperformed_fixed","fee":"2000","basis":"10000","collections":"10000","performed":false,"target":"0"}
+  ],
+  "clinic_discount": [
+    {"name":"full_clinic_funded","gross":"10000","discount":"1000","collections":"9000","lab_cost":"2000","rate":"0.4","target":"3200"},
+    {"name":"partial_clinic_funded","gross":"10000","discount":"1000","collections":"4500","lab_cost":"2000","rate":"0.4","target":"1200"}
+  ],
+  "allocation": [
+    {"name":"overpayment","invoice":"1000","credit_note":"0","receipt":"1200","refund":"0","allocated":"1000","due":"0","available_credit":"200"},
+    {"name":"refund_without_credit","invoice":"1000","credit_note":"0","receipt":"1000","refund":"200","allocated":"800","due":"200","available_credit":"0"},
+    {"name":"credit_retained_cash","invoice":"1000","credit_note":"200","receipt":"1000","refund":"0","allocated":"800","due":"0","available_credit":"200"},
+    {"name":"credit_and_refund","invoice":"1000","credit_note":"200","receipt":"1000","refund":"200","allocated":"800","due":"0","available_credit":"0"},
+    {"name":"advance","invoice":"0","credit_note":"0","receipt":"5000","refund":"0","allocated":"0","due":"0","available_credit":"5000"}
+  ],
+  "cash_drawer":{"opening":"2000","receipts":"10000","refunds":"500","expenses":"300","pay_out":"8000","expected":"3200","count":"3150","variance":"-50"},
+  "bank_settlement":{"gross":"10000","fee":"100","refunds":"0","expected_net":"9900"}
+}

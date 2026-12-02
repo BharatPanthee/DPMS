@@ -1,3 +1,5 @@
+> **Historical V4 source.** See the [proposed V4.1 baseline](../v4.1/README.md) and [story mapping](../v4.1/TRACEABILITY.md) before implementation. The V4.1 contracts supersede conflicting V4 rules when accepted.
+
 # Phase 1: Patient Identity, 5-Way Lookup, Rapid Intake, Patient Portal & Parallel Communications
 
 **Phase Goal:** Eliminate paper OPD registers and duplicate patient folders by establishing permanent OPD IDs, sub-50 ms 5-way phonetic/auto-aged patient lookup, 60-second walk-in registration, family/guardian linking, lobby Wall QR self-check-in staging, a 24/7 Patient Portal, and an event-driven Parallel Multi-Channel Notification Engine (SMS, WhatsApp/Viber, and automatic Email).
@@ -190,4 +192,5 @@ Patients increasingly expect self-service access to appointments, prescriptions,
   3. Patients can download PDFs for signed consents, approved prescriptions, and finalized IRD receipts (subsequent downloads increment `print_count` and display the IRD `COPY OF ORIGINAL` watermark).
   4. Patients can view only X-rays/photos explicitly marked `shared_with_patient = TRUE` by the clinician, served via time-limited signed S3/R2 URLs.
   5. Patients can update their own optional email address in profile settings.
+
 

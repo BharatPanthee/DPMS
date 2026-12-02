@@ -1,3 +1,5 @@
+> **Historical V4 source.** See the [proposed V4.1 baseline](../v4.1/README.md) and [story mapping](../v4.1/TRACEABILITY.md) before implementation. The V4.1 contracts supersede conflicting V4 rules when accepted.
+
 # Unified Cloud Dental PMS (Nepal Edition V4) — Product Requirements, Epics & User Stories
 
 This directory contains the complete, phase-grouped **Product Requirements Documents (PRDs)**, **Epics**, and **User Stories** derived from:
@@ -105,4 +107,5 @@ This directory contains the complete, phase-grouped **Product Requirements Docum
 | **UC-8** | Zero-PII External Dental Lab Collaboration & BOM Stock Replenishment | Phases 3, 5 |
 | **UC-9** | Online Appointment Request, Clinic Acknowledgement & 2-Way Confirmation Loop | Phases 1, 2 |
 | **UC-10** | Multi-Tenant Onboarding, Seat License Enforcement (5 vs. 10 Seats) & Feature Upgrade | Phase 0 |
+
 

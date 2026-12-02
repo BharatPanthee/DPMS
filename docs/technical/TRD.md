@@ -1,3 +1,5 @@
+> **Historical V4 engineering source.** The [proposed V4.1 TRD](../v4.1/TRD.md) and [data contracts](../v4.1/DATA-MODEL.md) replace the partial schema and conflicting rules below when accepted. Do not treat this V4 DDL as a production migration.
+
 # Technology Requirements Document (TRD): Unified Cloud Dental Practice Management System (Nepal Edition — V4)
 
 **Document Version:** 4.0 (Engineering Implementation Baseline)  
@@ -807,3 +809,4 @@ To survive 2–15 minute Nepal fiber ISP outages or inverter/generator switchove
 | **Phase 3** | Dual-Token Workstation Kiosk (`Workstation_Device_JWT` + 4-Digit Argon2id PIN Switch), Invasive Vitals/Consent DB Gate, 60 fps Mixed-Dentition SVG Odontogram, 6-Pt Perio, 3-Tier RVG Bridge, Bilingual Consent & Letterhead Rx Print | [Phase 3 Milestone](https://github.com/BharatPanthee/DPMS/milestone/4) (`#58`–`#77`) |
 | **Phase 4** | Proforma vs. Append-Only Sequential `ird_invoices` & `ird_credit_notes`, Reprint Watermarks, Split Cash/Tier-1 Static QR/Tier-2 Dynamic QR Webhooks, Emailed Receipts & 6-Mo Recalls, 2-Stage EOD Reconciliation | [Phase 4 Milestone](https://github.com/BharatPanthee/DPMS/milestone/5) (`#78`–`#96`) |
 | **Phase 5** | `ZeroPiiLabOrderDto` External Lab Portal & Delivery Verification, PO/GRN + Batch/Expiry + Chairside BOM/Wastage + FIFO Valuation, Specialist Commission Reserve Escrow & GRN True-Up, Multi-Branch Roll-Up & Owner BI | [Phase 5 Milestone](https://github.com/BharatPanthee/DPMS/milestone/6) (`#97`–`#116`) |
+
