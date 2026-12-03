@@ -8,7 +8,7 @@ import {
   Req,
 } from '@nestjs/common';
 import { z } from 'zod';
-import { LICENSE_STATUSES } from '@dpms/shared';
+import { LICENSE_STATUSES, StaffRole } from '@dpms/shared';
 import { DatabaseService } from '../../common/db/database.service';
 import { EntitlementCacheService } from '../../common/cache/entitlement-cache.service';
 import {
@@ -18,6 +18,7 @@ import {
 } from '../../common/guards/access-control.guard';
 import { OutboxService } from '../../common/outbox/outbox.service';
 import { AuditService } from '../audit/audit.service';
+import { validateLicenseQuotaDowngrade } from './license-downgrade.validator';
 
 const provisionTenantSchema = z.object({
   slug: z.string().regex(/^[a-z0-9-]{3,64}$/),
@@ -176,19 +177,9 @@ export class PlatformController {
 
       await client.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
 
-      // FR-PLAT-03: Reject quota reductions below active usage
+      // FR-PLAT-03: Validate ALL changed quotas (staff seats, per-role caps, branches, dental chairs)
+      // inside the locked tenant_licenses transaction.
       const nextMaxUsers = dto.maxActiveUsers ?? Number(row.max_active_users);
-      const activeUsers = await client.query(
-        'SELECT COUNT(*)::int AS cnt FROM staff_memberships WHERE tenant_id = $1 AND is_active = TRUE',
-        [tenantId],
-      );
-      if (nextMaxUsers < activeUsers.rows[0].cnt) {
-        throw new BadRequestException({
-          code: 'QUOTA_BELOW_ACTIVE_USAGE',
-          message: `Cannot lower max_active_users to ${nextMaxUsers}; ${activeUsers.rows[0].cnt} staff seats are currently active.`,
-        });
-      }
-
       const nextFlags = dto.featureFlags
         ? { ...(row.feature_flags || {}), ...dto.featureFlags }
         : row.feature_flags;
@@ -196,6 +187,58 @@ export class PlatformController {
       const nextRoleCaps = dto.roleSeatLimits !== undefined ? dto.roleSeatLimits : row.role_seat_limits;
       const nextMaxBranches = dto.maxBranches ?? Number(row.max_branches);
       const nextMaxChairs = dto.maxDentalChairs ?? Number(row.max_dental_chairs);
+
+      const [activeUsersRes, activeBranchesRes, activeChairsRes, activeRolesRes] = await Promise.all([
+        client.query(
+          'SELECT COUNT(*)::int AS cnt FROM staff_memberships WHERE tenant_id = $1 AND is_active = TRUE',
+          [tenantId],
+        ),
+        client.query(
+          'SELECT COUNT(*)::int AS cnt FROM branches WHERE tenant_id = $1 AND is_active = TRUE',
+          [tenantId],
+        ),
+        client.query(
+          'SELECT COUNT(*)::int AS cnt FROM dental_chairs WHERE tenant_id = $1 AND is_active = TRUE',
+          [tenantId],
+        ),
+        client.query(
+          `SELECT mr.role, COUNT(DISTINCT sm.id)::int AS cnt
+             FROM staff_memberships sm
+             JOIN membership_roles mr
+               ON mr.tenant_id = sm.tenant_id AND mr.membership_id = sm.id
+            WHERE sm.tenant_id = $1 AND sm.is_active = TRUE
+            GROUP BY mr.role`,
+          [tenantId],
+        ),
+      ]);
+
+      const activeRoleCounts: Partial<Record<StaffRole, number>> = {};
+      for (const r of activeRolesRes.rows) {
+        activeRoleCounts[r.role as StaffRole] = Number(r.cnt);
+      }
+
+      const violations = validateLicenseQuotaDowngrade(
+        {
+          activeStaffCount: Number(activeUsersRes.rows[0].cnt),
+          activeBranchesCount: Number(activeBranchesRes.rows[0].cnt),
+          activeChairsCount: Number(activeChairsRes.rows[0].cnt),
+          activeRoleCounts,
+        },
+        {
+          maxActiveUsers: nextMaxUsers,
+          maxBranches: nextMaxBranches,
+          maxDentalChairs: nextMaxChairs,
+          roleSeatLimits: nextRoleCaps,
+        },
+      );
+
+      if (violations.length > 0) {
+        throw new BadRequestException({
+          code: 'QUOTA_BELOW_ACTIVE_USAGE',
+          message: violations.map((v) => v.message).join(' '),
+          details: { violations },
+        });
+      }
 
       await client.query(
         `UPDATE tenant_licenses

@@ -23,7 +23,13 @@ function sortKeysDeep(value: unknown): unknown {
 
 /**
  * Durable PostgreSQL command idempotency (TRD.md §4).
- * Commits command result in the exact same transaction as the business mutation.
+ *
+ * Acquires a transaction-scoped PostgreSQL advisory lock (`pg_advisory_xact_lock`) keyed on
+ * `(tenant_id, principal_id, route_key, idempotency_key)` BEFORE checking `command_results`
+ * or invoking `handler()`. This serializes simultaneous identical commands even when no row
+ * exists yet: the first commits the result and releases the lock; the second immediately sees
+ * the committed row and replays it (or returns 409 IDEMPOTENCY_KEY_REUSED on payload mismatch)
+ * without executing `handler()` twice or hitting a unique-constraint failure.
  */
 @Injectable()
 export class IdempotencyService {
@@ -39,6 +45,10 @@ export class IdempotencyService {
     handler: () => Promise<{ statusCode: number; body: T }>,
   ): Promise<{ statusCode: number; body: T; replayed: boolean }> {
     const fingerprint = computeRequestFingerprint(params.requestPayload);
+    const lockScopeKey = `dpms:idempotency:${params.tenantId}:${params.principalId}:${params.routeKey}:${params.idempotencyKey}`;
+
+    // Serialize concurrent calls for the same idempotency scope before checking or inserting
+    await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [lockScopeKey]);
 
     const existing = await client.query(
       `SELECT request_fingerprint, status_code, response_body_json
@@ -46,8 +56,7 @@ export class IdempotencyService {
         WHERE tenant_id = $1
           AND principal_id = $2
           AND route_key = $3
-          AND idempotency_key = $4
-          FOR UPDATE`,
+          AND idempotency_key = $4`,
       [params.tenantId, params.principalId, params.routeKey, params.idempotencyKey],
     );
 

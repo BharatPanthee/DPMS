@@ -1,5 +1,5 @@
 /**
- * Live PostgreSQL 16 R0 Foundation Integration Tests (AT-PLAT-01 & AT-PLAT-02).
+ * Live PostgreSQL 16 R0 Foundation Integration Tests (AT-PLAT-01 & AT-PLAT-02 + PR #119 fixes).
  *
  * Requires:
  *   DATABASE_ADMIN_URL (migration/control-plane owner)
@@ -8,7 +8,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import { createRequire } from 'node:module';
 import pg from 'pg';
+
+const require = createRequire(import.meta.url);
+const { IdempotencyService } = require('../../apps/api/dist/common/idempotency/idempotency.service.js');
+const { dispatchOutboxBatch, acknowledgeOutboxProcessed } = require('../../apps/api/dist/worker.js');
 
 const adminUrl = process.env.DATABASE_ADMIN_URL;
 const runtimeUrl = process.env.DATABASE_URL;
@@ -68,21 +73,33 @@ if (!adminUrl || !runtimeUrl) {
     await runtimePool.end();
   });
 
+  test('AT-PLAT-02 (P1 fix): dpms_runtime has ZERO direct access to control-plane tables', async () => {
+    for (const table of ['platform_accounts', 'tenants', 'tenant_licenses', 'license_versions', 'schema_migrations']) {
+      await assert.rejects(
+        runtimePool.query(`SELECT 1 FROM ${table} LIMIT 1`),
+        /permission denied/,
+        `dpms_runtime must NOT be able to SELECT from ${table}`,
+      );
+    }
+    await assert.rejects(
+      runtimePool.query('UPDATE tenant_licenses SET max_active_users = 999'),
+      /permission denied/,
+      'dpms_runtime must NOT be able to UPDATE tenant_licenses',
+    );
+  });
+
   test('AT-PLAT-02: Non-owner RLS and composite FKs isolate Tenant A from Tenant B', async () => {
     const a = await provisionTenant('rls-a', 5);
     const b = await provisionTenant('rls-b', 5);
 
-    // Without app.tenant_id set, runtime sees 0 rows
     const noCtx = await runtimePool.query('SELECT id FROM branches WHERE id IN ($1, $2)', [a.branchId, b.branchId]);
     assert.equal(noCtx.rowCount, 0);
 
-    // Tenant A cannot read Tenant B's branch
     const aReadB = await withTenant(runtimePool, a.tenantId, (c) =>
       c.query('SELECT id FROM branches WHERE id = $1', [b.branchId]),
     );
     assert.equal(aReadB.rowCount, 0);
 
-    // Tenant A cannot insert a dental chair referencing Tenant B's branch (composite FK + RLS)
     await assert.rejects(
       withTenant(runtimePool, a.tenantId, (c) =>
         c.query(
@@ -93,12 +110,11 @@ if (!adminUrl || !runtimeUrl) {
     );
   });
 
-  test('AT-PLAT-01: Concurrent activations for 1 remaining seat allow exactly 1 winner & last-owner guard holds', async () => {
-    const t = await provisionTenant('race', 2);
+  test('AT-PLAT-01 (P1 fix): Concurrent seat activations allow 1 winner & last-owner guard blocks deactivation, role delete, and role demotion', async () => {
+    const t = await provisionTenant('race', 3);
 
-    // Create 1 active owner + 2 inactive staff accounts
-    const ids = await withTenant(runtimePool, t.tenantId, async (c) => {
-      const mkStaff = async (email, active, role) => {
+    const mkStaff = (email, active, role) =>
+      withTenant(runtimePool, t.tenantId, async (c) => {
         const acc = crypto.randomUUID();
         const mem = crypto.randomUUID();
         await c.query(
@@ -114,35 +130,70 @@ if (!adminUrl || !runtimeUrl) {
           [t.tenantId, mem, role],
         );
         return mem;
-      };
-      const owner = await mkStaff('owner@clinic.np', true, 'CLINIC_OWNER_ADMIN');
-      const r1 = await mkStaff('rec1@clinic.np', false, 'RECEPTIONIST');
-      const r2 = await mkStaff('rec2@clinic.np', false, 'RECEPTIONIST');
-      return { owner, r1, r2 };
-    });
+      });
 
-    // Race two concurrent activations for the single remaining seat (max_active_users = 2)
+    const owner1 = await mkStaff('owner1@clinic.np', true, 'CLINIC_OWNER_ADMIN');
+    const r0 = await mkStaff('rec0@clinic.np', true, 'RECEPTIONIST');
+    assert.ok(r0);
+    const r1 = await mkStaff('rec1@clinic.np', false, 'RECEPTIONIST');
+    const r2 = await mkStaff('rec2@clinic.np', false, 'RECEPTIONIST');
+
+    // Race two concurrent activations for the single remaining seat (2 active of max 3)
     const outcomes = await Promise.allSettled([
       withTenant(runtimePool, t.tenantId, (c) =>
-        c.query('UPDATE staff_memberships SET is_active = TRUE WHERE id = $1', [ids.r1]),
+        c.query('UPDATE staff_memberships SET is_active = TRUE WHERE id = $1', [r1]),
       ),
       withTenant(runtimePool, t.tenantId, (c) =>
-        c.query('UPDATE staff_memberships SET is_active = TRUE WHERE id = $1', [ids.r2]),
+        c.query('UPDATE staff_memberships SET is_active = TRUE WHERE id = $1', [r2]),
       ),
     ]);
 
     const fulfilled = outcomes.filter((o) => o.status === 'fulfilled');
     const rejected = outcomes.filter((o) => o.status === 'rejected');
-    assert.equal(fulfilled.length, 1, 'Exactly one concurrent seat activation must succeed');
-    assert.equal(rejected.length, 1, 'Exactly one concurrent seat activation must fail');
+    assert.equal(fulfilled.length, 1);
+    assert.equal(rejected.length, 1);
     assert.match(String(rejected[0].reason), /SEAT_QUOTA_EXCEEDED/);
 
     // Last owner cannot be deactivated
     await assert.rejects(
       withTenant(runtimePool, t.tenantId, (c) =>
-        c.query('UPDATE staff_memberships SET is_active = FALSE WHERE id = $1', [ids.owner]),
+        c.query('UPDATE staff_memberships SET is_active = FALSE WHERE id = $1', [owner1]),
       ),
       /LAST_OWNER_CANNOT_DEACTIVATE/,
+    );
+
+    // Last owner cannot have CLINIC_OWNER_ADMIN deleted or demoted via membership_roles
+    await assert.rejects(
+      withTenant(runtimePool, t.tenantId, (c) =>
+        c.query(
+          "DELETE FROM membership_roles WHERE tenant_id = $1 AND membership_id = $2 AND role = 'CLINIC_OWNER_ADMIN'",
+          [t.tenantId, owner1],
+        ),
+      ),
+      /LAST_OWNER_CANNOT_DEMOTE/,
+    );
+    await assert.rejects(
+      withTenant(runtimePool, t.tenantId, (c) =>
+        c.query(
+          "UPDATE membership_roles SET role = 'RECEPTIONIST' WHERE tenant_id = $1 AND membership_id = $2 AND role = 'CLINIC_OWNER_ADMIN'",
+          [t.tenantId, owner1],
+        ),
+      ),
+      /LAST_OWNER_CANNOT_DEMOTE/,
+    );
+
+    // Once a second active owner holds CLINIC_OWNER_ADMIN, demoting owner1 succeeds cleanly
+    await withTenant(runtimePool, t.tenantId, (c) =>
+      c.query(
+        "INSERT INTO membership_roles (tenant_id, membership_id, role) VALUES ($1, $2, 'CLINIC_OWNER_ADMIN')",
+        [t.tenantId, r0],
+      ),
+    );
+    await withTenant(runtimePool, t.tenantId, (c) =>
+      c.query(
+        "DELETE FROM membership_roles WHERE tenant_id = $1 AND membership_id = $2 AND role = 'CLINIC_OWNER_ADMIN'",
+        [t.tenantId, owner1],
+      ),
     );
   });
 
@@ -196,6 +247,108 @@ if (!adminUrl || !runtimeUrl) {
       withTenant(runtimePool, t.tenantId, (c) =>
         c.query('DELETE FROM audit_events WHERE id = $1', [auditId]),
       ),
+    );
+  });
+
+  test('P1 fix: Outbox reconciles unacknowledged PUBLISHED events after Redis loss and stops after PROCESSED ack', async () => {
+    const t = await provisionTenant('outbox', 5);
+    const eventId = crypto.randomUUID();
+    await withTenant(runtimePool, t.tenantId, (c) =>
+      c.query(
+        `INSERT INTO outbox_events (id, tenant_id, aggregate_type, aggregate_id, aggregate_version, event_type, payload_json)
+         VALUES ($1, $2, 'tenant_license', $2, 1, 'entitlement.changed', '{"v":1}'::jsonb)`,
+        [eventId, t.tenantId],
+      ),
+    );
+
+    const enqueued = [];
+    const fakeQueue = {
+      async add(name, data, opts) {
+        enqueued.push({ name, data, opts });
+      },
+    };
+
+    // 1. Initial dispatch marks PUBLISHED with an ack timeout
+    const first = await dispatchOutboxBatch(adminPool, fakeQueue, { publishAckTimeoutSeconds: 60 });
+    assert.ok(first.dispatched >= 1);
+    assert.equal(enqueued.filter((j) => j.data.event_id === eventId).length, 1);
+
+    // 2. Simulate Redis losing the job before consumer acknowledgement (lease expires)
+    await adminPool.query(
+      "UPDATE outbox_events SET claimed_until_utc = now() - INTERVAL '5 seconds' WHERE id = $1",
+      [eventId],
+    );
+    const second = await dispatchOutboxBatch(adminPool, fakeQueue, { publishAckTimeoutSeconds: 60 });
+    assert.ok(second.dispatched >= 1);
+    const matches = enqueued.filter((j) => j.data.event_id === eventId);
+    assert.equal(matches.length, 2, 'Unacknowledged PUBLISHED event must be regenerated from PostgreSQL');
+    assert.notEqual(matches[0].opts.jobId, matches[1].opts.jobId);
+
+    // 3. Consumer acknowledges processing atomically into consumer_inbox + PROCESSED
+    const ack1 = await acknowledgeOutboxProcessed(runtimePool, {
+      tenantId: t.tenantId,
+      consumerName: 'entitlement-projector',
+      eventId,
+    });
+    assert.equal(ack1.duplicate, false);
+
+    // Duplicate acknowledgement is idempotent
+    const ack2 = await acknowledgeOutboxProcessed(runtimePool, {
+      tenantId: t.tenantId,
+      consumerName: 'entitlement-projector',
+      eventId,
+    });
+    assert.equal(ack2.duplicate, true);
+
+    // Even if time passes, PROCESSED events are never re-dispatched
+    const third = await dispatchOutboxBatch(adminPool, fakeQueue, { publishAckTimeoutSeconds: 60 });
+    assert.equal(
+      enqueued.filter((j) => j.data.event_id === eventId).length,
+      2,
+      `PROCESSED event must not re-dispatch (batch dispatched=${third.dispatched})`,
+    );
+  });
+
+  test('P2 fix: Concurrent identical idempotent commands execute handler once and both callers receive committed response', async () => {
+    const t = await provisionTenant('idem', 5);
+    const principalId = crypto.randomUUID();
+    const idempotencyKey = `key-${crypto.randomUUID()}`;
+    const service = new IdempotencyService();
+
+    let handlerExecutions = 0;
+    const runCommand = (payload) =>
+      withTenant(runtimePool, t.tenantId, (c) =>
+        service.execute(
+          c,
+          {
+            tenantId: t.tenantId,
+            principalId,
+            routeKey: 'PATCH /api/v1/tenant/settings',
+            idempotencyKey,
+            requestPayload: payload,
+          },
+          async () => {
+            handlerExecutions += 1;
+            await new Promise((r) => setTimeout(r, 40));
+            return { statusCode: 200, body: { savedVersion: 1, ok: true } };
+          },
+        ),
+      );
+
+    // Fire two simultaneous identical requests before any command_results row exists
+    const [res1, res2] = await Promise.all([
+      runCommand({ opdPrefix: 'KDC' }),
+      runCommand({ opdPrefix: 'KDC' }),
+    ]);
+
+    assert.equal(handlerExecutions, 1, 'Handler must execute exactly once under concurrent identical requests');
+    assert.deepEqual(res1.body, res2.body);
+    assert.deepEqual([res1.replayed, res2.replayed].sort(), [false, true]);
+
+    // Same idempotency key with different payload returns 409 IDEMPOTENCY_KEY_REUSED
+    await assert.rejects(
+      runCommand({ opdPrefix: 'DIFF' }),
+      (err) => err?.getResponse?.()?.code === 'IDEMPOTENCY_KEY_REUSED',
     );
   });
 }

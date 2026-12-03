@@ -36,6 +36,7 @@ DO $$ BEGIN
     'PENDING',
     'CLAIMED',
     'PUBLISHED',
+    'PROCESSED',
     'DEAD_LETTER'
   );
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
@@ -284,13 +285,17 @@ CREATE TABLE IF NOT EXISTS outbox_events (
   payload_json      JSONB NOT NULL,
   status            outbox_status_enum NOT NULL DEFAULT 'PENDING',
   attempt_count     SMALLINT NOT NULL DEFAULT 0,
+  max_attempts      SMALLINT NOT NULL DEFAULT 10,
   claimed_until_utc TIMESTAMPTZ NULL,
+  dispatched_at_utc TIMESTAMPTZ NULL,
+  processed_at_utc  TIMESTAMPTZ NULL,
+  last_error        TEXT NULL,
   occurred_at_utc   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 CREATE INDEX IF NOT EXISTS idx_outbox_pending
-  ON outbox_events (status, occurred_at_utc)
-  WHERE status IN ('PENDING', 'CLAIMED');
+  ON outbox_events (status, claimed_until_utc, occurred_at_utc)
+  WHERE status IN ('PENDING', 'CLAIMED', 'PUBLISHED');
 
 CREATE TABLE IF NOT EXISTS consumer_inbox (
   tenant_id        UUID NOT NULL REFERENCES tenants(id),
@@ -365,9 +370,12 @@ CREATE TRIGGER trg_settings_versions_immutable
   FOR EACH ROW EXECUTE FUNCTION fn_reject_immutable_mutation();
 
 -- FR-PLAT-01: Atomic active staff seat quota & last-owner deactivation guard
+-- Runs as SECURITY DEFINER so dpms_runtime needs ZERO direct privileges on tenant_licenses.
 CREATE OR REPLACE FUNCTION fn_enforce_staff_seat_quota()
 RETURNS TRIGGER
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp AS $$
 DECLARE
   v_license          RECORD;
   v_active_count     INTEGER;
@@ -462,9 +470,12 @@ CREATE TRIGGER trg_enforce_staff_seat_quota
   FOR EACH ROW EXECUTE FUNCTION fn_enforce_staff_seat_quota();
 
 -- Enforce per-role seat caps when assigning a role to an active membership
+-- Runs as SECURITY DEFINER so dpms_runtime needs ZERO direct privileges on tenant_licenses.
 CREATE OR REPLACE FUNCTION fn_enforce_role_seat_cap()
 RETURNS TRIGGER
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp AS $$
 DECLARE
   v_license       RECORD;
   v_is_active     BOOLEAN;
@@ -516,10 +527,60 @@ CREATE TRIGGER trg_enforce_role_seat_cap
   BEFORE INSERT OR UPDATE ON membership_roles
   FOR EACH ROW EXECUTE FUNCTION fn_enforce_role_seat_cap();
 
+-- FR-PLAT-01: Prevent removing or demoting CLINIC_OWNER_ADMIN from the last active owner
+CREATE OR REPLACE FUNCTION fn_enforce_last_owner_role()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp AS $$
+DECLARE
+  v_is_active        BOOLEAN;
+  v_remaining_owners INTEGER;
+BEGIN
+  IF OLD.role = 'CLINIC_OWNER_ADMIN' AND (TG_OP = 'DELETE' OR NEW.role <> 'CLINIC_OWNER_ADMIN') THEN
+    -- Serialize against tenant_licenses lock (same lock order as membership activation/deactivation)
+    PERFORM 1 FROM tenant_licenses WHERE tenant_id = OLD.tenant_id FOR UPDATE;
+
+    SELECT is_active INTO v_is_active
+      FROM staff_memberships
+     WHERE tenant_id = OLD.tenant_id
+       AND id = OLD.membership_id;
+
+    IF COALESCE(v_is_active, FALSE) = TRUE THEN
+      SELECT COUNT(DISTINCT sm.id) INTO v_remaining_owners
+        FROM staff_memberships sm
+        JOIN membership_roles mr
+          ON mr.tenant_id = sm.tenant_id AND mr.membership_id = sm.id
+       WHERE sm.tenant_id = OLD.tenant_id
+         AND sm.is_active = TRUE
+         AND mr.role = 'CLINIC_OWNER_ADMIN'
+         AND sm.id <> OLD.membership_id;
+
+      IF v_remaining_owners < 1 THEN
+        RAISE EXCEPTION 'LAST_OWNER_CANNOT_DEMOTE: Cannot remove or change CLINIC_OWNER_ADMIN on the last active owner.';
+      END IF;
+    END IF;
+  END IF;
+
+  IF TG_OP = 'DELETE' THEN
+    RETURN OLD;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_enforce_last_owner_role ON membership_roles;
+CREATE TRIGGER trg_enforce_last_owner_role
+  BEFORE DELETE OR UPDATE OF role ON membership_roles
+  FOR EACH ROW EXECUTE FUNCTION fn_enforce_last_owner_role();
+
 -- Enforce active dental chair quota
+-- Runs as SECURITY DEFINER so dpms_runtime needs ZERO direct privileges on tenant_licenses.
 CREATE OR REPLACE FUNCTION fn_enforce_chair_quota()
 RETURNS TRIGGER
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp AS $$
 DECLARE
   v_max_chairs SMALLINT;
   v_active     INTEGER;

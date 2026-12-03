@@ -1,6 +1,14 @@
 /**
  * Separate asynchronous outbox/BullMQ worker process (ADR-01 / TRD.md §4).
- * Polls `outbox_events` using `FOR UPDATE SKIP LOCKED` and dispatches scoped jobs to BullMQ.
+ *
+ * Durability & Redis-loss recovery contract:
+ * - PostgreSQL `outbox_events` is the durable authority (Redis/BullMQ is acceleration only).
+ * - Events move PENDING -> CLAIMED -> PUBLISHED (with a bounded processing lease in `claimed_until_utc`)
+ *   and reach terminal `PROCESSED` ONLY after a consumer atomically records `(tenant_id, consumer_name, event_id)`
+ *   in `consumer_inbox` via `acknowledgeOutboxProcessed`.
+ * - If Redis loses queued jobs or a worker crashes before acknowledgement, `claimed_until_utc` expires
+ *   and `dispatchOutboxBatch` regenerates the BullMQ job from PostgreSQL until acknowledged or `max_attempts`
+ *   moves the row to `DEAD_LETTER`.
  */
 import { Queue } from 'bullmq';
 import { Pool } from 'pg';
@@ -8,30 +16,89 @@ import { Pool } from 'pg';
 const REDIS_URL = process.env.REDIS_URL || 'redis://localhost:6379';
 const DATABASE_ADMIN_URL = process.env.DATABASE_ADMIN_URL || process.env.DATABASE_URL;
 
-export async function dispatchOutboxBatch(pool: Pool, queue: Queue, batchSize = 25): Promise<number> {
+export interface OutboxQueueLike {
+  add(name: string, data: Record<string, unknown>, opts?: Record<string, unknown>): Promise<unknown>;
+}
+
+export interface DispatchOptions {
+  batchSize?: number;
+  claimLeaseSeconds?: number;
+  publishAckTimeoutSeconds?: number;
+}
+
+export async function dispatchOutboxBatch(
+  pool: Pool,
+  queue: OutboxQueueLike,
+  options: DispatchOptions = {},
+): Promise<{ dispatched: number; deadLettered: number }> {
+  const batchSize = options.batchSize ?? 25;
+  const claimLeaseSeconds = options.claimLeaseSeconds ?? 60;
+  const publishAckTimeoutSeconds = options.publishAckTimeoutSeconds ?? 300;
+
   const client = await pool.connect();
+  let claimedRows: Array<{
+    id: string;
+    tenant_id: string;
+    aggregate_type: string;
+    aggregate_id: string;
+    aggregate_version: number;
+    event_type: string;
+    schema_version: number;
+    payload_json: Record<string, unknown>;
+    attempt_count: number;
+    max_attempts: number;
+    occurred_at_utc: string;
+  }> = [];
+  let deadLettered = 0;
+
   try {
     await client.query('BEGIN');
+
+    // Move rows that exhausted retries past their lease window to DEAD_LETTER
+    const deadRes = await client.query(
+      `UPDATE outbox_events
+          SET status = 'DEAD_LETTER',
+              last_error = COALESCE(last_error, 'Exceeded max_attempts without consumer acknowledgement')
+        WHERE status IN ('CLAIMED', 'PUBLISHED')
+          AND claimed_until_utc < now()
+          AND attempt_count >= max_attempts`,
+    );
+    deadLettered = deadRes.rowCount ?? 0;
+
+    // Claim eligible PENDING rows, expired CLAIMED rows, and unacknowledged PUBLISHED rows (Redis-loss recovery)
     const claimed = await client.query(
       `UPDATE outbox_events
           SET status = 'CLAIMED',
               attempt_count = attempt_count + 1,
-              claimed_until_utc = now() + INTERVAL '60 seconds'
+              claimed_until_utc = now() + ($2::text || ' seconds')::interval
         WHERE id IN (
           SELECT id
             FROM outbox_events
-           WHERE status = 'PENDING'
-              OR (status = 'CLAIMED' AND claimed_until_utc < now())
+           WHERE (
+             status = 'PENDING'
+             OR (status IN ('CLAIMED', 'PUBLISHED') AND claimed_until_utc < now())
+           )
+             AND attempt_count < max_attempts
            ORDER BY occurred_at_utc ASC
            LIMIT $1
            FOR UPDATE SKIP LOCKED
         )
-        RETURNING id, tenant_id, aggregate_type, aggregate_id, aggregate_version, event_type, schema_version, payload_json, occurred_at_utc`,
-      [batchSize],
+        RETURNING id, tenant_id, aggregate_type, aggregate_id, aggregate_version,
+                  event_type, schema_version, payload_json, attempt_count, max_attempts, occurred_at_utc`,
+      [batchSize, String(claimLeaseSeconds)],
     );
     await client.query('COMMIT');
+    claimedRows = claimed.rows;
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
 
-    for (const row of claimed.rows) {
+  let dispatched = 0;
+  for (const row of claimedRows) {
+    try {
       await queue.add(
         row.event_type,
         {
@@ -41,19 +108,82 @@ export async function dispatchOutboxBatch(pool: Pool, queue: Queue, batchSize = 
           aggregate_id: row.aggregate_id,
           aggregate_version: row.aggregate_version,
           schema_version: row.schema_version,
+          attempt: row.attempt_count,
           occurred_at: row.occurred_at_utc,
           payload: row.payload_json,
         },
         {
-          jobId: row.id, // logical deduplication in BullMQ
+          // Attempt-scoped jobId ensures Redis-loss/timeout re-dispatch never collides with stale BullMQ state;
+          // business effects remain deduplicated via consumer_inbox (tenant_id, consumer_name, event_id).
+          jobId: `${row.id}-a${row.attempt_count}`,
           attempts: 3,
           backoff: { type: 'exponential', delay: 2000 },
         },
       );
-      await pool.query("UPDATE outbox_events SET status = 'PUBLISHED' WHERE id = $1", [row.id]);
-    }
 
-    return claimed.rowCount ?? 0;
+      // Mark PUBLISHED with an explicit consumer-acknowledgement timeout; if unacknowledged (e.g. Redis flush),
+      // the row becomes eligible for regeneration once `claimed_until_utc` elapses.
+      await pool.query(
+        `UPDATE outbox_events
+            SET status = 'PUBLISHED',
+                dispatched_at_utc = now(),
+                claimed_until_utc = now() + ($2::text || ' seconds')::interval,
+                last_error = NULL
+          WHERE id = $1
+            AND status = 'CLAIMED'`,
+        [row.id, String(publishAckTimeoutSeconds)],
+      );
+      dispatched += 1;
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      await pool
+        .query(
+          `UPDATE outbox_events
+              SET last_error = $2,
+                  claimed_until_utc = now()
+            WHERE id = $1 AND status = 'CLAIMED'`,
+          [row.id, msg.slice(0, 500)],
+        )
+        .catch(() => {});
+    }
+  }
+
+  return { dispatched, deadLettered };
+}
+
+/**
+ * Durable consumer acknowledgement (TRD.md §4):
+ * Atomically records `(tenant_id, consumer_name, event_id)` in `consumer_inbox`
+ * and transitions `outbox_events.status` to terminal `PROCESSED`.
+ */
+export async function acknowledgeOutboxProcessed(
+  pool: Pool,
+  params: { tenantId: string; consumerName: string; eventId: string },
+): Promise<{ duplicate: boolean }> {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query("SELECT set_config('app.tenant_id', $1, true)", [params.tenantId]);
+
+    const inbox = await client.query(
+      `INSERT INTO consumer_inbox (tenant_id, consumer_name, event_id)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (tenant_id, consumer_name, event_id) DO NOTHING
+       RETURNING event_id`,
+      [params.tenantId, params.consumerName, params.eventId],
+    );
+
+    await client.query(
+      `UPDATE outbox_events
+          SET status = 'PROCESSED',
+              processed_at_utc = now(),
+              claimed_until_utc = NULL
+        WHERE tenant_id = $1 AND id = $2 AND status <> 'PROCESSED'`,
+      [params.tenantId, params.eventId],
+    );
+
+    await client.query('COMMIT');
+    return { duplicate: inbox.rowCount === 0 };
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {});
     throw err;
@@ -69,12 +199,12 @@ async function runWorker() {
   const pool = new Pool({ connectionString: DATABASE_ADMIN_URL, max: 5 });
   const queue = new Queue('dpms-domain-events', { connection: { url: REDIS_URL } });
 
-  console.log('DPMS R0 Outbox Worker started.');
+  console.log('DPMS R0 Outbox Worker started (with Redis-loss reconciliation).');
   const timer = setInterval(async () => {
     try {
-      const count = await dispatchOutboxBatch(pool, queue);
-      if (count > 0) {
-        console.log(`Dispatched ${count} outbox event(s) to BullMQ.`);
+      const { dispatched, deadLettered } = await dispatchOutboxBatch(pool, queue);
+      if (dispatched > 0 || deadLettered > 0) {
+        console.log(`Outbox cycle: dispatched=${dispatched}, deadLettered=${deadLettered}`);
       }
     } catch (err) {
       console.error('Outbox dispatch cycle failed:', err);

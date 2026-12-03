@@ -61,11 +61,37 @@ try {
     END $$;
   `);
 
+  // Explicit deny-by-default least-privilege grants for dpms_runtime:
+  // ZERO privileges on control-plane tables (platform_accounts, tenants, tenant_licenses, license_versions, schema_migrations).
   await client.query(`
+    REVOKE ALL ON ALL TABLES IN SCHEMA public FROM dpms_runtime;
+    REVOKE ALL ON SCHEMA public FROM dpms_runtime;
     GRANT USAGE ON SCHEMA public TO dpms_runtime;
-    GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO dpms_runtime;
-    REVOKE UPDATE, DELETE, TRUNCATE ON audit_events, license_versions, tenant_settings_versions FROM dpms_runtime;
-    REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON platform_accounts FROM dpms_runtime;
+
+    -- Read/write strictly on RLS-protected tenant-scoped operational tables
+    GRANT SELECT, INSERT, UPDATE, DELETE ON
+      legal_entities,
+      branches,
+      dental_chairs,
+      staff_accounts,
+      staff_memberships,
+      membership_roles,
+      membership_branches,
+      staff_invitations,
+      registered_devices,
+      offline_leases,
+      command_results,
+      outbox_events,
+      consumer_inbox,
+      usage_reservations,
+      usage_events
+    TO dpms_runtime;
+
+    -- Append-only RLS-protected tenant tables (SELECT + INSERT only; no UPDATE/DELETE/TRUNCATE)
+    GRANT SELECT, INSERT ON
+      audit_events,
+      tenant_settings_versions
+    TO dpms_runtime;
   `);
 
   console.log('Migrations and dpms_runtime least-privilege grants complete.');
