@@ -1,3 +1,5 @@
+> **Historical V4 source.** See the [proposed V4.1 baseline](../v4.1/README.md) and [story mapping](../v4.1/TRACEABILITY.md) before implementation. The V4.1 contracts supersede conflicting V4 rules when accepted.
+
 # Phase 0: Platform Foundation, Multi-Tenant SaaS Control Plane & Core Infrastructure
 
 **Phase Goal:** Establish a secure, multi-tenant, offline-tolerant SaaS foundation for Nepal dental clinics with atomic user-seat licensing, real-time per-tenant feature-flag gating, strict 6-role clinic RBAC + SaaS Super-Admin isolation, deterministic Bikram Sambat (BS) / Gregorian (AD) date infrastructure, and clinic-level operational configuration.

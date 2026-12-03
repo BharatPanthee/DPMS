@@ -1,3 +1,5 @@
+> **Historical V4 source.** See the [proposed V4.1 baseline](../v4.1/README.md) and [story mapping](../v4.1/TRACEABILITY.md) before implementation. The V4.1 contracts supersede conflicting V4 rules when accepted.
+
 # Phase 3: Chairside Clinical Care, Mixed-Dentition Charting, Perio, RVG & Safe Rx
 
 **Phase Goal:** Deliver a fast, clinically safe, gloved-hand-friendly chairside surgery workspace supporting 1-second 4-digit Quick PIN clinician handoffs on shared monitors, mandatory vital-sign & bilingual consent checks for invasive care, a 4-layer longitudinal Adult/Child/Mixed-Dentition FDI odontogram, 6-sextant BPE & 6-point periodontal tracking, 3-tier RVG X-ray ingestion, multi-visit treatment packages, and allergy-checked 1-click prescriptions with pre-printed letterhead alignment and auto-email delivery.

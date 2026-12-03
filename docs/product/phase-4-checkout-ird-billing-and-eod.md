@@ -1,3 +1,5 @@
+> **Historical V4 source.** See the [proposed V4.1 baseline](../v4.1/README.md) and [story mapping](../v4.1/TRACEABILITY.md) before implementation. The V4.1 contracts supersede conflicting V4 rules when accepted.
+
 # Phase 4: Checkout, Nepal IRD-Compliant Billing, Installments & Two-Stage Payment Reconciliation
 
 **Phase Goal:** Deliver a financially watertight Nepal IRD-compliant billing and checkout workflow separating editable Proforma drafts from immutable sequential PAN/VAT receipts, supporting multi-visit treatment package installments (`Udharo` & advances), split payments with Tier 1 Static QR & Tier 2 Dynamic QR webhooks (Fonepay, eSewa, Khalti), retail oral-care product sales, automated emailed receipts & 6-month recalls, two-stage end-of-day drawer/bank reconciliation, and immutable owner-approved IRD Credit Notes.

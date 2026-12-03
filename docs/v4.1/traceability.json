@@ -1,0 +1,1280 @@
+{
+  "version": "4.1",
+  "prepared": "2026-12-02",
+  "source_commit": "a7888fce8d77d97b9cec3bc1edaec507844049b0",
+  "status": "proposed; documentation mapping is not implementation completion",
+  "requirements": [
+    {
+      "id": "FR-PLAT-01",
+      "title": "Provisioning, seats and resource quotas",
+      "suite": "AT-PLAT-01"
+    },
+    {
+      "id": "FR-PLAT-02",
+      "title": "Isolation, permissions and audit",
+      "suite": "AT-PLAT-02"
+    },
+    {
+      "id": "FR-PLAT-03",
+      "title": "Entitlement lifecycle and continuity",
+      "suite": "AT-PLAT-03"
+    },
+    {
+      "id": "FR-PLAT-04",
+      "title": "Clinic configuration, dates and branding",
+      "suite": "AT-PLAT-04"
+    },
+    {
+      "id": "FR-PLAT-05",
+      "title": "Offline drafts and disaster continuity",
+      "suite": "AT-PLAT-05"
+    },
+    {
+      "id": "FR-ID-01",
+      "title": "Permanent identity, demographics and five-way search",
+      "suite": "AT-ID-01"
+    },
+    {
+      "id": "FR-ID-02",
+      "title": "Intake, duplicate review and QR staging",
+      "suite": "AT-ID-02"
+    },
+    {
+      "id": "FR-ID-03",
+      "title": "Household relationships and authorized communication",
+      "suite": "AT-ID-03"
+    },
+    {
+      "id": "FR-ID-04",
+      "title": "Patient portal authentication and self-service",
+      "suite": "AT-ID-04"
+    },
+    {
+      "id": "FR-COM-01",
+      "title": "Authorized multi-channel delivery",
+      "suite": "AT-COM-01"
+    },
+    {
+      "id": "FR-COM-02",
+      "title": "Reminders, recalls and calendar updates",
+      "suite": "AT-COM-02"
+    },
+    {
+      "id": "FR-COM-03",
+      "title": "Delivery operations and quotas",
+      "suite": "AT-COM-03"
+    },
+    {
+      "id": "FR-SCH-01",
+      "title": "Chairs, rosters and availability",
+      "suite": "AT-SCH-01"
+    },
+    {
+      "id": "FR-SCH-02",
+      "title": "Requests, holds and reservations",
+      "suite": "AT-SCH-02"
+    },
+    {
+      "id": "FR-SCH-03",
+      "title": "Confirmation and attendance",
+      "suite": "AT-SCH-03"
+    },
+    {
+      "id": "FR-SCH-04",
+      "title": "At-risk follow-up and waitlist recovery",
+      "suite": "AT-SCH-04"
+    },
+    {
+      "id": "FR-SCH-05",
+      "title": "Arrival, triage, chair occupancy and checkout",
+      "suite": "AT-SCH-05"
+    },
+    {
+      "id": "FR-CLI-01",
+      "title": "Workstation identity and clinician handoff",
+      "suite": "AT-CLI-01"
+    },
+    {
+      "id": "FR-CLI-02",
+      "title": "Encounter versions, consent and sign-off",
+      "suite": "AT-CLI-02"
+    },
+    {
+      "id": "FR-CLI-03",
+      "title": "FDI charting and periodontal records",
+      "suite": "AT-CLI-03"
+    },
+    {
+      "id": "FR-CLI-04",
+      "title": "Treatment plans, packages and sittings",
+      "suite": "AT-CLI-04"
+    },
+    {
+      "id": "FR-CLI-05",
+      "title": "Imaging and clinical sharing",
+      "suite": "AT-CLI-05"
+    },
+    {
+      "id": "FR-CLI-06",
+      "title": "Prescriptions and consent documents",
+      "suite": "AT-CLI-06"
+    },
+    {
+      "id": "FR-FIN-01",
+      "title": "Proforma, tax profile and immutable invoices",
+      "suite": "AT-FIN-01"
+    },
+    {
+      "id": "FR-FIN-02",
+      "title": "Receipts, installments, allocations and advances",
+      "suite": "AT-FIN-02"
+    },
+    {
+      "id": "FR-FIN-03",
+      "title": "Discounts, credits, refunds and reversals",
+      "suite": "AT-FIN-03"
+    },
+    {
+      "id": "FR-FIN-04",
+      "title": "Payment verification and settlement",
+      "suite": "AT-FIN-04"
+    },
+    {
+      "id": "FR-FIN-05",
+      "title": "Drawers, daily close and period lock",
+      "suite": "AT-FIN-05"
+    },
+    {
+      "id": "FR-FIN-06",
+      "title": "Financial reporting and accountant export",
+      "suite": "AT-FIN-06"
+    },
+    {
+      "id": "FR-OPS-01",
+      "title": "Internal lab tracking and restricted external collaboration",
+      "suite": "AT-OPS-01"
+    },
+    {
+      "id": "FR-OPS-02",
+      "title": "Procurement, inventory, wastage and transfers",
+      "suite": "AT-OPS-02"
+    },
+    {
+      "id": "FR-OPS-03",
+      "title": "Commission contracts, accrual and payout",
+      "suite": "AT-OPS-03"
+    },
+    {
+      "id": "FR-OPS-04",
+      "title": "Multi-branch operation",
+      "suite": "AT-OPS-04"
+    },
+    {
+      "id": "FR-OPS-05",
+      "title": "Owner pulse and defined analytics",
+      "suite": "AT-OPS-05"
+    }
+  ],
+  "stories": [
+    {
+      "source_story": "US-P0-001",
+      "source_title": "Provision New Clinic Tenant with Quotas & Feature Flags",
+      "source_path": "docs/product/phase-0-platform-foundation.md",
+      "requirements": [
+        "FR-PLAT-01",
+        "FR-PLAT-02"
+      ],
+      "suites": [
+        "AT-PLAT-01",
+        "AT-PLAT-02"
+      ],
+      "releases": [
+        "R0"
+      ],
+      "disposition": "Revised: legal entities, distinct staff identities and vendor quotas"
+    },
+    {
+      "source_story": "US-P0-002",
+      "source_title": "Live Seat & Feature-Flag Upgrade Without Downtime",
+      "source_path": "docs/product/phase-0-platform-foundation.md",
+      "requirements": [
+        "FR-PLAT-03"
+      ],
+      "suites": [
+        "AT-PLAT-03"
+      ],
+      "releases": [
+        "R0",
+        "R1"
+      ],
+      "disposition": "Revised: online versioned invalidation and downgrade continuity"
+    },
+    {
+      "source_story": "US-P0-003",
+      "source_title": "Atomic Active Staff Seat Quota Enforcement & Role-Cap Modes",
+      "source_path": "docs/product/phase-0-platform-foundation.md",
+      "requirements": [
+        "FR-PLAT-01"
+      ],
+      "suites": [
+        "AT-PLAT-01"
+      ],
+      "releases": [
+        "R0"
+      ],
+      "disposition": "Revised: multi-role distinct seats, missing-license denial, last-owner guard"
+    },
+    {
+      "source_story": "US-P0-004",
+      "source_title": "Monitor Consumable Usage Meters (S3 Storage & Monthly SMS Credits)",
+      "source_path": "docs/product/phase-0-platform-foundation.md",
+      "requirements": [
+        "FR-PLAT-01",
+        "FR-COM-03"
+      ],
+      "suites": [
+        "AT-PLAT-01",
+        "AT-COM-03"
+      ],
+      "releases": [
+        "R0",
+        "R1"
+      ],
+      "disposition": "Revised: quota reservation, retained bytes and billable SMS segments"
+    },
+    {
+      "source_story": "US-P0-005",
+      "source_title": "Individual Staff Authentication & Mandatory Admin MFA",
+      "source_path": "docs/product/phase-0-platform-foundation.md",
+      "requirements": [
+        "FR-PLAT-02"
+      ],
+      "suites": [
+        "AT-PLAT-02"
+      ],
+      "releases": [
+        "R0"
+      ],
+      "disposition": "Revised: separate account types and administrative MFA/recovery"
+    },
+    {
+      "source_story": "US-P0-006",
+      "source_title": "Enforce Dual-Layer Guard (`@RequireFeature` + `@RequireRoles`) & PostgreSQL RLS",
+      "source_path": "docs/product/phase-0-platform-foundation.md",
+      "requirements": [
+        "FR-PLAT-02",
+        "FR-PLAT-03"
+      ],
+      "suites": [
+        "AT-PLAT-02",
+        "AT-PLAT-03"
+      ],
+      "releases": [
+        "R0"
+      ],
+      "disposition": "Expanded: relationship/branch checks and scoped asynchronous execution"
+    },
+    {
+      "source_story": "US-P0-007",
+      "source_title": "Immutable Owner Accountability Log",
+      "source_path": "docs/product/phase-0-platform-foundation.md",
+      "requirements": [
+        "FR-PLAT-02"
+      ],
+      "suites": [
+        "AT-PLAT-02"
+      ],
+      "releases": [
+        "R0"
+      ],
+      "disposition": "Expanded: access/export audit and protected clinical-version evidence"
+    },
+    {
+      "source_story": "US-P0-008",
+      "source_title": "Configure Clinic OPD Prefix, Calendar Mode & Slot Defaults",
+      "source_path": "docs/product/phase-0-platform-foundation.md",
+      "requirements": [
+        "FR-PLAT-04"
+      ],
+      "suites": [
+        "AT-PLAT-04"
+      ],
+      "releases": [
+        "R0"
+      ],
+      "disposition": "Retained with versioned settings and permanent existing OPD IDs"
+    },
+    {
+      "source_story": "US-P0-009",
+      "source_title": "Configure Nepal IRD PAN/VAT Mode, Receipt Size & Pre-Printed Letterhead Margins",
+      "source_path": "docs/product/phase-0-platform-foundation.md",
+      "requirements": [
+        "FR-PLAT-04",
+        "FR-FIN-01"
+      ],
+      "suites": [
+        "AT-PLAT-04",
+        "AT-FIN-01"
+      ],
+      "releases": [
+        "R0",
+        "R1"
+      ],
+      "disposition": "Revised: effective-dated tax profile and approval gates"
+    },
+    {
+      "source_story": "US-P0-010",
+      "source_title": "Shared Deterministic BS (1970–2100) ↔ UTC Date Utility",
+      "source_path": "docs/product/phase-0-platform-foundation.md",
+      "requirements": [
+        "FR-PLAT-04"
+      ],
+      "suites": [
+        "AT-PLAT-04"
+      ],
+      "releases": [
+        "R0"
+      ],
+      "disposition": "Revised: dataset provenance, date-only values and local timezone"
+    },
+    {
+      "source_story": "US-P0-011",
+      "source_title": "Offline-Tolerant PWA Shell & Idempotent Sync Queue",
+      "source_path": "docs/product/phase-0-platform-foundation.md",
+      "requirements": [
+        "FR-PLAT-05"
+      ],
+      "suites": [
+        "AT-PLAT-05"
+      ],
+      "releases": [
+        "R0",
+        "R1"
+      ],
+      "disposition": "Revised: bounded offline drafts and explicit conflict handling"
+    },
+    {
+      "source_story": "US-P0-012",
+      "source_title": "Continuous PostgreSQL WAL Archiving & Automated DR Drills",
+      "source_path": "docs/product/phase-0-platform-foundation.md",
+      "requirements": [
+        "FR-PLAT-05"
+      ],
+      "suites": [
+        "AT-PLAT-05"
+      ],
+      "releases": [
+        "R0",
+        "R1"
+      ],
+      "disposition": "Expanded: objects/keys and external financial reconciliation on restore"
+    },
+    {
+      "source_story": "US-P0-013",
+      "source_title": "Configure & Upload Per-Tenant Clinic Logo & Brand Assets",
+      "source_path": "docs/product/phase-0-platform-foundation.md",
+      "requirements": [
+        "FR-PLAT-04"
+      ],
+      "suites": [
+        "AT-PLAT-04"
+      ],
+      "releases": [
+        "R0",
+        "R1"
+      ],
+      "disposition": "Revised: versioned raster branding; SVG deferred pending security validation"
+    },
+    {
+      "source_story": "US-P1-001",
+      "source_title": "Generate Permanent OPD Card ID & Non-Unique Contact Attributes",
+      "source_path": "docs/product/phase-1-patient-identity-and-comms.md",
+      "requirements": [
+        "FR-ID-01"
+      ],
+      "suites": [
+        "AT-ID-01"
+      ],
+      "releases": [
+        "R1"
+      ],
+      "disposition": "Retained: permanent identity independent from contacts"
+    },
+    {
+      "source_story": "US-P1-002",
+      "source_title": "Approximate Age to Estimated BS Birth Year & Baisakh 1 Auto-Aging",
+      "source_path": "docs/product/phase-1-patient-identity-and-comms.md",
+      "requirements": [
+        "FR-ID-01",
+        "FR-PLAT-04"
+      ],
+      "suites": [
+        "AT-ID-01",
+        "AT-PLAT-04"
+      ],
+      "releases": [
+        "R1"
+      ],
+      "disposition": "Revised: exact DOB precedence and explicit estimate precision"
+    },
+    {
+      "source_story": "US-P1-003",
+      "source_title": "Unified 5-Way Patient Lookup Bar",
+      "source_path": "docs/product/phase-1-patient-identity-and-comms.md",
+      "requirements": [
+        "FR-ID-01"
+      ],
+      "suites": [
+        "AT-ID-01"
+      ],
+      "releases": [
+        "R1"
+      ],
+      "disposition": "Expanded: missing-field search and Nepali quality benchmark"
+    },
+    {
+      "source_story": "US-P1-004",
+      "source_title": "60-Second Express Walk-In Registration with Optional Email & No-Phone Toggle",
+      "source_path": "docs/product/phase-1-patient-identity-and-comms.md",
+      "requirements": [
+        "FR-ID-02",
+        "FR-SCH-05"
+      ],
+      "suites": [
+        "AT-ID-02",
+        "AT-SCH-05"
+      ],
+      "releases": [
+        "R1"
+      ],
+      "disposition": "Revised: minimal urgent intake and auditable duplicate review"
+    },
+    {
+      "source_story": "US-P1-005",
+      "source_title": "Link Family Dependents with Shared Phone & Email Inheritance",
+      "source_path": "docs/product/phase-1-patient-identity-and-comms.md",
+      "requirements": [
+        "FR-ID-03"
+      ],
+      "suites": [
+        "AT-ID-03"
+      ],
+      "releases": [
+        "R1",
+        "R2"
+      ],
+      "disposition": "Revised: family relationship separated from delegation and delivery permission"
+    },
+    {
+      "source_story": "US-P1-006",
+      "source_title": "Patient Smartphone Self-Check-In via Waiting Room Wall QR Standee",
+      "source_path": "docs/product/phase-1-patient-identity-and-comms.md",
+      "requirements": [
+        "FR-ID-02",
+        "FR-PLAT-04"
+      ],
+      "suites": [
+        "AT-ID-02",
+        "AT-PLAT-04"
+      ],
+      "releases": [
+        "R2"
+      ],
+      "disposition": "Deferred automation: safe QR staging after staff intake is proven"
+    },
+    {
+      "source_story": "US-P1-007",
+      "source_title": "Reception Staging Queue Approval & Duplicate Verification",
+      "source_path": "docs/product/phase-1-patient-identity-and-comms.md",
+      "requirements": [
+        "FR-ID-02",
+        "FR-SCH-05"
+      ],
+      "suites": [
+        "AT-ID-02",
+        "AT-SCH-05"
+      ],
+      "releases": [
+        "R2"
+      ],
+      "disposition": "Revised: atomic approval and replay-safe token issuance"
+    },
+    {
+      "source_story": "US-P1-008",
+      "source_title": "Parallel Email Dispatch Engine with Automatic Guardian Fallback",
+      "source_path": "docs/product/phase-1-patient-identity-and-comms.md",
+      "requirements": [
+        "FR-COM-01",
+        "FR-COM-02",
+        "FR-COM-03"
+      ],
+      "suites": [
+        "AT-COM-01",
+        "AT-COM-02",
+        "AT-COM-03"
+      ],
+      "releases": [
+        "R1"
+      ],
+      "disposition": "Revised: verified recipients, authorized document delivery and durable intent"
+    },
+    {
+      "source_story": "US-P1-009",
+      "source_title": "Nepal Local SMS Gateway & 1-Click WhatsApp/Viber Deep-Link Support",
+      "source_path": "docs/product/phase-1-patient-identity-and-comms.md",
+      "requirements": [
+        "FR-COM-01",
+        "FR-COM-03"
+      ],
+      "suites": [
+        "AT-COM-01",
+        "AT-COM-03"
+      ],
+      "releases": [
+        "R1",
+        "R2"
+      ],
+      "disposition": "Split: local SMS/manual links R1; contracted messaging API R2"
+    },
+    {
+      "source_story": "US-P1-010",
+      "source_title": "Passwordless Mobile/Email OTP Login & Household Switcher",
+      "source_path": "docs/product/phase-1-patient-identity-and-comms.md",
+      "requirements": [
+        "FR-ID-03",
+        "FR-ID-04"
+      ],
+      "suites": [
+        "AT-ID-03",
+        "AT-ID-04"
+      ],
+      "releases": [
+        "R2"
+      ],
+      "disposition": "Deferred until explicit patient grants and underlying records exist"
+    },
+    {
+      "source_story": "US-P1-011",
+      "source_title": "Patient Portal Self-Service Views (Appointments, Treatment Plans, Rx, Consents, Receipts & X-Rays)",
+      "source_path": "docs/product/phase-1-patient-identity-and-comms.md",
+      "requirements": [
+        "FR-ID-04",
+        "FR-COM-02",
+        "FR-FIN-01",
+        "FR-CLI-05"
+      ],
+      "suites": [
+        "AT-ID-04",
+        "AT-COM-02",
+        "AT-FIN-01",
+        "AT-CLI-05"
+      ],
+      "releases": [
+        "R2"
+      ],
+      "disposition": "Revised: scoped views, issued-document records and revocable shares"
+    },
+    {
+      "source_story": "US-P2-001",
+      "source_title": "Manage Physical Dental Chairs Within Tenant Quota",
+      "source_path": "docs/product/phase-2-scheduling-confirmation-and-queue.md",
+      "requirements": [
+        "FR-PLAT-01",
+        "FR-SCH-01"
+      ],
+      "suites": [
+        "AT-PLAT-01",
+        "AT-SCH-01"
+      ],
+      "releases": [
+        "R1"
+      ],
+      "disposition": "Retained with future-booking reassignment on chair deactivation"
+    },
+    {
+      "source_story": "US-P2-002",
+      "source_title": "Configure Doctor Shift Templates, Leave Requests, Holidays & Visiting Specialist Contracts",
+      "source_path": "docs/product/phase-2-scheduling-confirmation-and-queue.md",
+      "requirements": [
+        "FR-SCH-01",
+        "FR-OPS-03"
+      ],
+      "suites": [
+        "AT-SCH-01",
+        "AT-OPS-03"
+      ],
+      "releases": [
+        "R1",
+        "R3"
+      ],
+      "disposition": "Split: roster/attendance R1; automated commission contract consumption R3"
+    },
+    {
+      "source_story": "US-P2-003",
+      "source_title": "Book Appointments with Dual-Resource Overlap Protection (Doctor + Chair)",
+      "source_path": "docs/product/phase-2-scheduling-confirmation-and-queue.md",
+      "requirements": [
+        "FR-SCH-02",
+        "FR-PLAT-04"
+      ],
+      "suites": [
+        "AT-SCH-02",
+        "AT-PLAT-04"
+      ],
+      "releases": [
+        "R1"
+      ],
+      "disposition": "Revised: requests distinct from reservations and explicit recurrence semantics"
+    },
+    {
+      "source_story": "US-P2-004",
+      "source_title": "Immediate Chair Gap Finder for Walk-In & Emergency Triage",
+      "source_path": "docs/product/phase-2-scheduling-confirmation-and-queue.md",
+      "requirements": [
+        "FR-SCH-02",
+        "FR-SCH-05"
+      ],
+      "suites": [
+        "AT-SCH-02",
+        "AT-SCH-05"
+      ],
+      "releases": [
+        "R1"
+      ],
+      "disposition": "Revised: pending holds, cleanup and live occupancy included"
+    },
+    {
+      "source_story": "US-P2-005",
+      "source_title": "Online/Portal Slot Request & Front-Desk Acknowledgement",
+      "source_path": "docs/product/phase-2-scheduling-confirmation-and-queue.md",
+      "requirements": [
+        "FR-SCH-02",
+        "FR-COM-01"
+      ],
+      "suites": [
+        "AT-SCH-02",
+        "AT-COM-01"
+      ],
+      "releases": [
+        "R1",
+        "R2"
+      ],
+      "disposition": "Split: reception/core requests R1; self-service portal surface R2"
+    },
+    {
+      "source_story": "US-P2-006",
+      "source_title": "Patient 1-Tap Confirmation, Reschedule Request & Verbal Phone Confirmation",
+      "source_path": "docs/product/phase-2-scheduling-confirmation-and-queue.md",
+      "requirements": [
+        "FR-SCH-03",
+        "FR-COM-02"
+      ],
+      "suites": [
+        "AT-SCH-03",
+        "AT-COM-02"
+      ],
+      "releases": [
+        "R1"
+      ],
+      "disposition": "Expanded: action/version nonce and no mutation on GET"
+    },
+    {
+      "source_story": "US-P2-007",
+      "source_title": "Automated T-24h Confirmation Reminder & T-4h Unconfirmed At-Risk Alert",
+      "source_path": "docs/product/phase-2-scheduling-confirmation-and-queue.md",
+      "requirements": [
+        "FR-SCH-03",
+        "FR-SCH-04",
+        "FR-COM-02"
+      ],
+      "suites": [
+        "AT-SCH-03",
+        "AT-SCH-04",
+        "AT-COM-02"
+      ],
+      "releases": [
+        "R1"
+      ],
+      "disposition": "Revised: late bookings and stale-job suppression"
+    },
+    {
+      "source_story": "US-P2-008",
+      "source_title": "Short-Notice Waitlist & 1-Click Multi-Channel Slot Recovery Blast",
+      "source_path": "docs/product/phase-2-scheduling-confirmation-and-queue.md",
+      "requirements": [
+        "FR-SCH-04",
+        "FR-COM-01"
+      ],
+      "suites": [
+        "AT-SCH-04",
+        "AT-COM-01"
+      ],
+      "releases": [
+        "R2"
+      ],
+      "disposition": "Revised: one winning new appointment; original patient history retained"
+    },
+    {
+      "source_story": "US-P2-009",
+      "source_title": "Real-Time 5-Stage Patient Workflow Board & Wait-Time Counter",
+      "source_path": "docs/product/phase-2-scheduling-confirmation-and-queue.md",
+      "requirements": [
+        "FR-SCH-05"
+      ],
+      "suites": [
+        "AT-SCH-05"
+      ],
+      "releases": [
+        "R1"
+      ],
+      "disposition": "Expanded: departures, chair overrun and checkout with dues"
+    },
+    {
+      "source_story": "US-P2-010",
+      "source_title": "Pain Score Triage & Red Emergency Priority Override",
+      "source_path": "docs/product/phase-2-scheduling-confirmation-and-queue.md",
+      "requirements": [
+        "FR-SCH-05"
+      ],
+      "suites": [
+        "AT-SCH-05"
+      ],
+      "releases": [
+        "R1"
+      ],
+      "disposition": "Revised: pain 0-10/unknown and clinician-reviewed priority"
+    },
+    {
+      "source_story": "US-P3-001",
+      "source_title": "Authorize & Bind Shared Surgery Workstation Device",
+      "source_path": "docs/product/phase-3-chairside-clinical-care.md",
+      "requirements": [
+        "FR-CLI-01",
+        "FR-PLAT-02"
+      ],
+      "suites": [
+        "AT-CLI-01",
+        "AT-PLAT-02"
+      ],
+      "releases": [
+        "R1"
+      ],
+      "disposition": "Revised: selected clinician + PIN, device and identity scopes"
+    },
+    {
+      "source_story": "US-P3-002",
+      "source_title": "1-Second 4-Digit Quick PIN Switch & Chairside Handoff Lock",
+      "source_path": "docs/product/phase-3-chairside-clinical-care.md",
+      "requirements": [
+        "FR-CLI-01",
+        "FR-PLAT-05"
+      ],
+      "suites": [
+        "AT-CLI-01",
+        "AT-PLAT-05"
+      ],
+      "releases": [
+        "R1"
+      ],
+      "disposition": "Revised: actor-preserving drafts and online handoff verification"
+    },
+    {
+      "source_story": "US-P3-003",
+      "source_title": "Pinned Medical Red-Flag Banner & Versioned Clinical Encounter Record",
+      "source_path": "docs/product/phase-3-chairside-clinical-care.md",
+      "requirements": [
+        "FR-CLI-02",
+        "FR-PLAT-05"
+      ],
+      "suites": [
+        "AT-CLI-02",
+        "AT-PLAT-05"
+      ],
+      "releases": [
+        "R1"
+      ],
+      "disposition": "Expanded: unknown/stale history, versioned drafts and signed addenda"
+    },
+    {
+      "source_story": "US-P3-004",
+      "source_title": "Enforce Mandatory Vitals & Signed Consent Before Invasive Encounter Sign-Off",
+      "source_path": "docs/product/phase-3-chairside-clinical-care.md",
+      "requirements": [
+        "FR-CLI-02"
+      ],
+      "suites": [
+        "AT-CLI-02"
+      ],
+      "releases": [
+        "R1"
+      ],
+      "disposition": "Revised: consent validity and policy-required observations, not UUID presence"
+    },
+    {
+      "source_story": "US-P3-005",
+      "source_title": "Age-Driven 2D FDI Odontogram (Adult 11–48, Child 51–85 & Unified Mixed-Dentition)",
+      "source_path": "docs/product/phase-3-chairside-clinical-care.md",
+      "requirements": [
+        "FR-CLI-03",
+        "FR-ID-01"
+      ],
+      "suites": [
+        "AT-CLI-03",
+        "AT-ID-01"
+      ],
+      "releases": [
+        "R1"
+      ],
+      "disposition": "Revised: valid FDI set, exact DOB and observed-dentition override"
+    },
+    {
+      "source_story": "US-P3-006",
+      "source_title": "Initialize Multi-Visit Treatment Packages with Standard Lab-Cost Reserve",
+      "source_path": "docs/product/phase-3-chairside-clinical-care.md",
+      "requirements": [
+        "FR-CLI-04",
+        "FR-FIN-02"
+      ],
+      "suites": [
+        "AT-CLI-04",
+        "AT-FIN-02"
+      ],
+      "releases": [
+        "R1"
+      ],
+      "disposition": "Expanded: versioned plans, performed instances and clinical/financial independence"
+    },
+    {
+      "source_story": "US-P3-007",
+      "source_title": "Gloved-Hand 6-Sextant BPE & 6-Point Periodontal Pocket Charting",
+      "source_path": "docs/product/phase-3-chairside-clinical-care.md",
+      "requirements": [
+        "FR-CLI-03"
+      ],
+      "suites": [
+        "AT-CLI-03"
+      ],
+      "releases": [
+        "R1"
+      ],
+      "disposition": "Expanded: explicit missing observations and denominator rules"
+    },
+    {
+      "source_story": "US-P3-008",
+      "source_title": "Graphical Gum Progression Chart & Patient Chairside Education View",
+      "source_path": "docs/product/phase-3-chairside-clinical-care.md",
+      "requirements": [
+        "FR-CLI-03",
+        "FR-OPS-05"
+      ],
+      "suites": [
+        "AT-CLI-03",
+        "AT-OPS-05"
+      ],
+      "releases": [
+        "R2"
+      ],
+      "disposition": "Deferred presentation: core measurements R1, advanced trends R2"
+    },
+    {
+      "source_story": "US-P3-009",
+      "source_title": "Local Watched-Folder RVG Bridge, Clipboard Paste & Mobile QR Camera Companion",
+      "source_path": "docs/product/phase-3-chairside-clinical-care.md",
+      "requirements": [
+        "FR-CLI-05"
+      ],
+      "suites": [
+        "AT-CLI-05"
+      ],
+      "releases": [
+        "R1",
+        "R2"
+      ],
+      "disposition": "Split: manual/clipboard R1; capture-bound phone/watcher R2"
+    },
+    {
+      "source_story": "US-P3-010",
+      "source_title": "Bilingual (Nepali/English) Digital Treatment Consent & Refusal Workflow",
+      "source_path": "docs/product/phase-3-chairside-clinical-care.md",
+      "requirements": [
+        "FR-CLI-02",
+        "FR-CLI-06",
+        "FR-COM-01"
+      ],
+      "suites": [
+        "AT-CLI-02",
+        "AT-CLI-06",
+        "AT-COM-01"
+      ],
+      "releases": [
+        "R1"
+      ],
+      "disposition": "Revised: consent/refusal distinction, signer capacity and authorized delivery"
+    },
+    {
+      "source_story": "US-P3-011",
+      "source_title": "Allergy-Checked 1-Click Prescription (Rx) with Pre-Printed Letterhead Alignment & Auto-Email",
+      "source_path": "docs/product/phase-3-chairside-clinical-care.md",
+      "requirements": [
+        "FR-CLI-06",
+        "FR-COM-01"
+      ],
+      "suites": [
+        "AT-CLI-06",
+        "AT-COM-01"
+      ],
+      "releases": [
+        "R1"
+      ],
+      "disposition": "Expanded: formulary/policy version, unknown-history review and signed replacements"
+    },
+    {
+      "source_story": "US-P4-001",
+      "source_title": "Editable Proforma Draft Checkout Bill with Discounts & Retail Oral-Care Add-Ons",
+      "source_path": "docs/product/phase-4-checkout-ird-billing-and-eod.md",
+      "requirements": [
+        "FR-FIN-01",
+        "FR-FIN-03",
+        "FR-OPS-02"
+      ],
+      "suites": [
+        "AT-FIN-01",
+        "AT-FIN-03",
+        "AT-OPS-02"
+      ],
+      "releases": [
+        "R1",
+        "R3"
+      ],
+      "disposition": "Split: proforma/retail catalog R1; automatic stock effects R3"
+    },
+    {
+      "source_story": "US-P4-002",
+      "source_title": "Multi-Visit Treatment Package Installment Billing, Advances & Udharo Ledger",
+      "source_path": "docs/product/phase-4-checkout-ird-billing-and-eod.md",
+      "requirements": [
+        "FR-FIN-02",
+        "FR-CLI-04"
+      ],
+      "suites": [
+        "AT-FIN-02",
+        "AT-CLI-04"
+      ],
+      "releases": [
+        "R1"
+      ],
+      "disposition": "Revised: receipts, allocations, unbilled commitments and advances"
+    },
+    {
+      "source_story": "US-P4-003",
+      "source_title": "Finalize Immutable Sequential Nepal IRD PAN/VAT Invoice",
+      "source_path": "docs/product/phase-4-checkout-ird-billing-and-eod.md",
+      "requirements": [
+        "FR-FIN-01"
+      ],
+      "suites": [
+        "AT-FIN-01"
+      ],
+      "releases": [
+        "R1"
+      ],
+      "disposition": "Revised: full snapshot immutability, transactional counter, fiscal approval gates"
+    },
+    {
+      "source_story": "US-P4-004",
+      "source_title": "IRD Reprint Counter & Automatic `COPY OF ORIGINAL` Watermarking",
+      "source_path": "docs/product/phase-4-checkout-ird-billing-and-eod.md",
+      "requirements": [
+        "FR-FIN-01"
+      ],
+      "suites": [
+        "AT-FIN-01"
+      ],
+      "releases": [
+        "R1"
+      ],
+      "disposition": "Revised: issuance events and concurrent original/copy policy"
+    },
+    {
+      "source_story": "US-P4-005",
+      "source_title": "Record Split Payment Modes & Tier 1 Static QR Standee Reference/Screenshot",
+      "source_path": "docs/product/phase-4-checkout-ird-billing-and-eod.md",
+      "requirements": [
+        "FR-FIN-02",
+        "FR-FIN-04"
+      ],
+      "suites": [
+        "AT-FIN-02",
+        "AT-FIN-04"
+      ],
+      "releases": [
+        "R1"
+      ],
+      "disposition": "Revised: provisional static claims versus verified receipts and settlement"
+    },
+    {
+      "source_story": "US-P4-006",
+      "source_title": "Tier 2 Dynamic Merchant QR Generation & Auto-Verified Gateway Webhooks",
+      "source_path": "docs/product/phase-4-checkout-ird-billing-and-eod.md",
+      "requirements": [
+        "FR-FIN-04"
+      ],
+      "suites": [
+        "AT-FIN-04"
+      ],
+      "releases": [
+        "R2"
+      ],
+      "disposition": "Deferred until merchant-specific contract and sandbox verification"
+    },
+    {
+      "source_story": "US-P4-007",
+      "source_title": "Automatic Parallel Email & WhatsApp PDF Receipt Dispatch + Next-Visit / 6-Month Recall",
+      "source_path": "docs/product/phase-4-checkout-ird-billing-and-eod.md",
+      "requirements": [
+        "FR-COM-01",
+        "FR-COM-02",
+        "FR-FIN-01"
+      ],
+      "suites": [
+        "AT-COM-01",
+        "AT-COM-02",
+        "AT-FIN-01"
+      ],
+      "releases": [
+        "R1"
+      ],
+      "disposition": "Revised: authorized delivery and recall task rather than automatic booking"
+    },
+    {
+      "source_story": "US-P4-008",
+      "source_title": "Stage 1 — Reception 2-Minute End-of-Day Cash Drawer & QR Count",
+      "source_path": "docs/product/phase-4-checkout-ird-billing-and-eod.md",
+      "requirements": [
+        "FR-FIN-05"
+      ],
+      "suites": [
+        "AT-FIN-05"
+      ],
+      "releases": [
+        "R1"
+      ],
+      "disposition": "Expanded: float, refunds, expenses and frozen count versions"
+    },
+    {
+      "source_story": "US-P4-009",
+      "source_title": "Stage 2 — Owner Bank QR Settlement Verification & Daily Ledger Lock",
+      "source_path": "docs/product/phase-4-checkout-ird-billing-and-eod.md",
+      "requirements": [
+        "FR-FIN-05"
+      ],
+      "suites": [
+        "AT-FIN-05"
+      ],
+      "releases": [
+        "R1"
+      ],
+      "disposition": "Revised: close with exceptions and separate accounting period lock"
+    },
+    {
+      "source_story": "US-P4-010",
+      "source_title": "Request & Issue Immutable Sequential IRD Credit Note (Sales Return)",
+      "source_path": "docs/product/phase-4-checkout-ird-billing-and-eod.md",
+      "requirements": [
+        "FR-FIN-03",
+        "FR-OPS-03"
+      ],
+      "suites": [
+        "AT-FIN-03",
+        "AT-OPS-03"
+      ],
+      "releases": [
+        "R1",
+        "R3"
+      ],
+      "disposition": "Split: credits/refunds R1; cumulative commission adjustment hook R3"
+    },
+    {
+      "source_story": "US-P5-001",
+      "source_title": "Submit Digital Dental Lab Work Order Linked to Parent Treatment Package",
+      "source_path": "docs/product/phase-5-lab-inventory-commissions-and-bi.md",
+      "requirements": [
+        "FR-OPS-01",
+        "FR-CLI-04"
+      ],
+      "suites": [
+        "AT-OPS-01",
+        "AT-CLI-04"
+      ],
+      "releases": [
+        "R1",
+        "R3"
+      ],
+      "disposition": "Split: internal manual case/cost tracking R1; portal submission R3"
+    },
+    {
+      "source_story": "US-P5-002",
+      "source_title": "Zero-PII External Dental Lab Partner Portal (Status, CAD Previews & Digital Lab Invoice)",
+      "source_path": "docs/product/phase-5-lab-inventory-commissions-and-bi.md",
+      "requirements": [
+        "FR-OPS-01",
+        "FR-PLAT-02"
+      ],
+      "suites": [
+        "AT-OPS-01",
+        "AT-PLAT-02"
+      ],
+      "releases": [
+        "R3"
+      ],
+      "disposition": "Revised: minimum-necessary sharing, vendor assignment and attachment review"
+    },
+    {
+      "source_story": "US-P5-003",
+      "source_title": "Reception Physical Delivery Verification & Automated Patient Fitting Confirmation",
+      "source_path": "docs/product/phase-5-lab-inventory-commissions-and-bi.md",
+      "requirements": [
+        "FR-OPS-01",
+        "FR-OPS-03",
+        "FR-COM-01"
+      ],
+      "suites": [
+        "AT-OPS-01",
+        "AT-OPS-03",
+        "AT-COM-01"
+      ],
+      "releases": [
+        "R1",
+        "R3"
+      ],
+      "disposition": "Split: manual receipt/cost evidence R1; automated multi-case true-up R3"
+    },
+    {
+      "source_story": "US-P5-004",
+      "source_title": "Manage Dental Suppliers, Purchase Orders (POs) & Batch/Expiry GRNs",
+      "source_path": "docs/product/phase-5-lab-inventory-commissions-and-bi.md",
+      "requirements": [
+        "FR-OPS-02"
+      ],
+      "suites": [
+        "AT-OPS-02"
+      ],
+      "releases": [
+        "R3"
+      ],
+      "disposition": "Expanded: partial receipt, units, quarantine and invoice matching"
+    },
+    {
+      "source_story": "US-P5-005",
+      "source_title": "Chairside BOM Auto-Deduction, `+1 Repeat / Wastage` Tap & Monthly Stock-Take Valuation",
+      "source_path": "docs/product/phase-5-lab-inventory-commissions-and-bi.md",
+      "requirements": [
+        "FR-OPS-02"
+      ],
+      "suites": [
+        "AT-OPS-02"
+      ],
+      "releases": [
+        "R3"
+      ],
+      "disposition": "Revised: FEFO picking/FIFO costing; weighted average explicitly deferred"
+    },
+    {
+      "source_story": "US-P5-006",
+      "source_title": "Configure Specialist Commission Contracts & Discount Sharing Policies",
+      "source_path": "docs/product/phase-5-lab-inventory-commissions-and-bi.md",
+      "requirements": [
+        "FR-OPS-03"
+      ],
+      "suites": [
+        "AT-OPS-03"
+      ],
+      "releases": [
+        "R3"
+      ],
+      "disposition": "Expanded: snapshotted precedence, discounts, fixed fee and vesting modes"
+    },
+    {
+      "source_story": "US-P5-007",
+      "source_title": "Deterministic Lab-Cost Reserve Escrow, GRN True-Up & Credit-Note Reversal",
+      "source_path": "docs/product/phase-5-lab-inventory-commissions-and-bi.md",
+      "requirements": [
+        "FR-OPS-03"
+      ],
+      "suites": [
+        "AT-OPS-03"
+      ],
+      "releases": [
+        "R3"
+      ],
+      "disposition": "Corrected: cumulative target and partial-collection true-up"
+    },
+    {
+      "source_story": "US-P5-008",
+      "source_title": "Generate, Print & Auto-Email Itemized Specialist Payout Statements",
+      "source_path": "docs/product/phase-5-lab-inventory-commissions-and-bi.md",
+      "requirements": [
+        "FR-OPS-03"
+      ],
+      "suites": [
+        "AT-OPS-03"
+      ],
+      "releases": [
+        "R3"
+      ],
+      "disposition": "Revised: statement generation distinct from disbursement and recovery"
+    },
+    {
+      "source_story": "US-P5-009",
+      "source_title": "Multi-Branch Warehouses, Fee Tiers, Cross-Branch Rosters & Inter-Branch Stock Transfers",
+      "source_path": "docs/product/phase-5-lab-inventory-commissions-and-bi.md",
+      "requirements": [
+        "FR-OPS-04",
+        "FR-OPS-02"
+      ],
+      "suites": [
+        "AT-OPS-04",
+        "AT-OPS-02"
+      ],
+      "releases": [
+        "R3"
+      ],
+      "disposition": "Expanded: multi-branch memberships, fiscal entities and transfer conservation"
+    },
+    {
+      "source_story": "US-P5-010",
+      "source_title": "Live Clinic Owner Pulse Dashboard (Anywhere Mobile & Web Access)",
+      "source_path": "docs/product/phase-5-lab-inventory-commissions-and-bi.md",
+      "requirements": [
+        "FR-OPS-05",
+        "FR-FIN-06"
+      ],
+      "suites": [
+        "AT-OPS-05",
+        "AT-FIN-06"
+      ],
+      "releases": [
+        "R1",
+        "R3"
+      ],
+      "disposition": "Moved core owner pulse to R1; consolidated view R3"
+    },
+    {
+      "source_story": "US-P5-011",
+      "source_title": "Executive BI Suite — Retention/Recall, Procedure Net Profitability & Doctor/Chair Utilization",
+      "source_path": "docs/product/phase-5-lab-inventory-commissions-and-bi.md",
+      "requirements": [
+        "FR-OPS-05",
+        "FR-FIN-06"
+      ],
+      "suites": [
+        "AT-OPS-05",
+        "AT-FIN-06"
+      ],
+      "releases": [
+        "R3"
+      ],
+      "disposition": "Revised: defined denominators and contribution/missing-cost basis"
+    }
+  ]
+}

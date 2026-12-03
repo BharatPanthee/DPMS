@@ -1,3 +1,5 @@
+> **Historical V4 source.** See the [proposed V4.1 baseline](../v4.1/README.md) and [story mapping](../v4.1/TRACEABILITY.md) before implementation. The V4.1 contracts supersede conflicting V4 rules when accepted.
+
 # Phase 1: Patient Identity, 5-Way Lookup, Rapid Intake, Patient Portal & Parallel Communications
 
 **Phase Goal:** Eliminate paper OPD registers and duplicate patient folders by establishing permanent OPD IDs, sub-50 ms 5-way phonetic/auto-aged patient lookup, 60-second walk-in registration, family/guardian linking, lobby Wall QR self-check-in staging, a 24/7 Patient Portal, and an event-driven Parallel Multi-Channel Notification Engine (SMS, WhatsApp/Viber, and automatic Email).

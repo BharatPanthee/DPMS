@@ -1,3 +1,5 @@
+> **Historical V4 source.** See the [proposed V4.1 baseline](../v4.1/README.md) and [story mapping](../v4.1/TRACEABILITY.md) before implementation. The V4.1 contracts supersede conflicting V4 rules when accepted.
+
 # Phase 2: Dual-Resource Scheduling, 2-Way Visit Confirmation, Live Waiting Queue & HR Roster
 
 **Phase Goal:** Eliminate double-booked chairs and reduce appointment no-shows through dual-resource BS/AD scheduling (Doctor Roster + Physical Chair `1..N`), an auditable 2-Way Scheduled Visit Acknowledgement & 1-Tap Confirmation state machine with 4-hour at-risk waitlist recovery, a real-time Waiting Room Token Queue with Emergency Priority Override, and staff shift/attendance/specialist contract management.

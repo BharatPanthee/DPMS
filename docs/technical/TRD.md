@@ -1,3 +1,5 @@
+> **Historical V4 engineering source.** The [proposed V4.1 TRD](../v4.1/TRD.md) and [data contracts](../v4.1/DATA-MODEL.md) replace the partial schema and conflicting rules below when accepted. Do not treat this V4 DDL as a production migration.
+
 # Technology Requirements Document (TRD): Unified Cloud Dental Practice Management System (Nepal Edition — V4)
 
 **Document Version:** 4.0 (Engineering Implementation Baseline)  
