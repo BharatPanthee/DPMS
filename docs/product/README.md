@@ -108,4 +108,3 @@ This directory contains the complete, phase-grouped **Product Requirements Docum
 | **UC-9** | Online Appointment Request, Clinic Acknowledgement & 2-Way Confirmation Loop | Phases 1, 2 |
 | **UC-10** | Multi-Tenant Onboarding, Seat License Enforcement (5 vs. 10 Seats) & Feature Upgrade | Phase 0 |
 
-

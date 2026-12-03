@@ -189,4 +189,3 @@ Digital RVG sensors in Nepal (Woodpecker, Vatech, Carestream, Acteon) rely on na
   4. On clinician approval, if patient/guardian email exists and `FEAT_PARALLEL_EMAIL_ENGINE` is enabled, automatically dispatches the digital Rx PDF via email and makes it downloadable in the Patient Portal.
 - **Technical Notes:** Covers Use Cases 1 (step 5) & 2 (step 5); TRD Section 7.1.
 
-

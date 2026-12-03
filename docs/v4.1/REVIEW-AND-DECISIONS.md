@@ -10,6 +10,8 @@ The business journey is coherent. The principal weakness is that happy-path desc
 
 ## Findings and disposition
 
+There are 29 active findings. F28 is retained as a withdrawn entry so existing review references remain stable.
+
 | ID / priority | V4 evidence | Failure or ambiguity | V4.1 resolution |
 | --- | --- | --- | --- |
 | F01 / critical | Engineering TRD §4.6 `fn_prevent_ird_mutation` | Only selected fields are compared; patient, tenant/branch, issuer, fiscal year and issue time can change | Entire invoice/header/lines immutable; separate document issuance events; FR-FIN-01 |
@@ -39,7 +41,7 @@ The business journey is coherent. The principal weakness is that happy-path desc
 | F25 / medium | Phase 1 portal; Phase 5 core dashboard | Portal depends on clinical/billing modules delivered later; core owner view delayed | R1 complete clinic journey and basic owner dashboard; R2 portal/engagement |
 | F26 / medium | TRD Node.js 20 and slash-separated stack choices | EOL runtime and unresolved deployment choices | Node.js 24 LTS baseline proposal, explicit architecture decisions |
 | F27 / medium | FRD p11 reminders; Phase 2 defaults | T-2h reminder mentioned only in PDF; T-4h is a risk evaluation rather than a reminder | T-24h confirmation reminder, T-4h risk flag; optional configured T-2h courtesy reminder |
-| F28 / medium | Repeated PRD IDs in Phase 0 and Phase 4 | Same PRD number used for different headings; nominal counts mask duplicate headings | Stable FR IDs; keep source story IDs unchanged; automated coverage validation |
+| F28 / withdrawn | All six phase files at the reviewed V4 commit | Correction: the earlier duplicate-PRD claim confused PRD and Epic namespaces. All 19 PRD, 32 Epic and 66 story IDs are unique; repeated boilerplate subheadings are expected | No source defect or renumbering required. Validator checks identifier uniqueness separately for each namespace |
 | F29 / high | US-P0-012, TRD DR | DB WAL recovery does not cover objects, keys, configuration or committed invoice reconciliation after restore | Full recovery runbook and external-ledger reconciliation gate |
 | F30 / high | V4 sign-off, medical history and Rx narratives | Amendments, stale allergies, unverified history, and declined procedures insufficiently modeled | Versioned clinical records and addenda; explicit uncertainty and clinical-owner review |
 

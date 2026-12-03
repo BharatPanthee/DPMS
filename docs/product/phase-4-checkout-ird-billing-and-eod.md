@@ -176,4 +176,3 @@ Recording a QR payment at the front desk does not guarantee the money actually s
   4. Issuing a Credit Note updates patient balance/refund ledger, triggers proportional specialist commission reversal (Phase 5 hook), prints/auto-emails the Credit Note PDF, and writes to the Owner Accountability Log.
 - **Technical Notes:** Enforces Rule 5.1.14; TRD Section 4.4 & 6.
 
-

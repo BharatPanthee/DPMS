@@ -17,15 +17,19 @@ Python 3 standard library is sufficient. The validator reads the preserved V4 ph
 | Check | Scope |
 | --- | --- |
 | Source coverage | Exactly 66 distinct source story IDs, matching all six original phase documents |
+| Source identifiers | 19 PRD, 32 Epic and 66 story heading IDs; uniqueness checked separately within each namespace |
 | Requirement coverage | 34 defined functional groups, each mapped from source stories and to an acceptance suite |
 | Acceptance registry | 34 defined suite IDs; no missing/duplicate source mappings or invalid release labels |
+| Markdown/JSON consistency | Exactly 66 story rows; titles, requirement IDs, full acceptance-suite IDs, releases and dispositions match the registry |
 | Documentation structure | Canonical local links exist, headings unique within files, code fences balanced, no author placeholders |
 | Financial examples | 24 independent Decimal fixtures: percentage/fixed-fee/discount commissions, allocations/advances/refunds, drawer and settlement |
 | Commission arithmetic | 1,000 deterministic sequences of 20 state changes verify cumulative target/delta conservation; not database/event concurrency |
 | V4 counterexample | Collections 1,000, reserve 4,500 → actual cost 3,500, split 40%: old true-up gives +400 while cumulative entitlement change is 0 |
 | FDI domain | Exactly 52 valid values: 32 permanent and 20 primary; invalid range values rejected |
 
-The first validation pass identified two links to this not-yet-created report. The report was then added and the full validator rerun. Final result on 2026-12-02: **PASS** for all checks above, including 47 canonical local links, all 24 financial fixtures and all 1,000 arithmetic sequences. An additional comparison verified that all eight historical Markdown bodies were preserved verbatim beneath the new notice. Any future edit should rerun the command.
+Review follow-up result: **PASS** for all checks above, including 47 canonical local links, all 24 financial fixtures and all 1,000 arithmetic sequences. The F28 duplicate-PRD claim was withdrawn after checking the source namespaces separately. All 66 Markdown story rows now use full acceptance-suite IDs and are cross-checked against JSON.
+
+Additional checks outside the validator compared all eight historical Markdown bodies byte-for-byte with base64-decoded GitHub files at source commit `a7888fce8d77d97b9cec3bc1edaec507844049b0`, verifying each source Git blob hash. The extra EOF newline in the initial proposal was removed; each historical file now differs only by its two-line notice. Mutation checks in a temporary copy verified rejection of a shorthand suite ID, changed requirement, title, release or disposition, missing/duplicate story row, and duplicate source PRD identifier. Any future edit should rerun the command.
 
 ## Manual editorial review
 

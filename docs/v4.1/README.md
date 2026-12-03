@@ -48,6 +48,8 @@ The proposed default is a single-branch pilot with at most 25 active staff per t
 
 Accepting V4.1 requires product approval of scope and commercial behavior, clinical approval of consent/prescribing workflows, finance approval of posting/commission policies, security approval of access/offline controls, and evidence for the applicable compliance gates. The unresolved items and suggested owners are in the decision register. Engineering can begin foundation work while those decisions are resolved.
 
+Merging these documents as a proposal does not record those approvals or authorize production use. Product approval must explicitly cover the R0–R3 release sequence and initial raster-only logo uploads (SVG deferred). D01–D12 gate the affected production capabilities at the points listed in the decision register; they do not prevent merging the proposal or beginning R0 foundation work.
+
 ## Historical sources
 
 - [FRD V4 PDF](https://github.com/BharatPanthee/DPMS/blob/a7888fce8d77d97b9cec3bc1edaec507844049b0/Unified%20Cloud%20Dental%20PMS%20%20Functional%20Specification%20%20Use%20CasesV4.pdf), 26 pages.

@@ -26,8 +26,19 @@ def heading_anchor(text):
 
 registry = json.loads((HERE/'traceability.json').read_text())
 source_stories = set()
+source_texts = []
 for path in (ROOT/'docs/product').glob('phase-*.md'):
-    source_stories.update(re.findall(r'^#### (US-P\d-\d{3}):', path.read_text(), re.M))
+    source_texts.append(path.read_text())
+    source_stories.update(re.findall(r'^#### (US-P\d-\d{3}):', source_texts[-1], re.M))
+for pattern, expected_count, namespace in [
+    (r'^## (PRD-P\d-\d+):', 19, 'PRD'),
+    (r'^### (EPIC-P\d-\d+):', 32, 'Epic'),
+    (r'^#### (US-P\d-\d{3}):', 66, 'story'),
+]:
+    ids = re.findall(pattern, '\n'.join(source_texts), re.M)
+    check(len(ids) == len(set(ids)) == expected_count,
+          f'{expected_count} unique V4 {namespace} identifiers')
+checks.append('V4 source identifiers: 19 PRDs, 32 Epics and 66 stories, each unique within its namespace')
 mapped = [s['source_story'] for s in registry['stories']]
 check(len(mapped) == len(set(mapped)) == 66, '66 unique source story mappings')
 check(set(mapped) == source_stories, 'Source-story coverage exactly matches original headings')
@@ -45,6 +56,27 @@ for story in registry['stories']:
     covered.update(story['requirements'])
 check(covered == requirements, 'Every V4.1 requirement linked to source story')
 checks.append('66/66 V4 stories; 34/34 FR groups; 34/34 acceptance suites; no duplicate or orphan mappings')
+
+# Verify the human-readable story table independently against every registry field.
+table_rows = [line for line in (HERE/'TRACEABILITY.md').read_text().splitlines()
+              if re.match(r'^\|\s*US-', line)]
+expected_rows = {}
+for story in registry['stories']:
+    expected_rows[story['source_story']] = [
+        story['source_story'] + ' — ' + story['source_title'],
+        ', '.join(story['requirements']) + '; Acceptance suites: ' + ', '.join(story['suites']),
+        ', '.join(story['releases']), story['disposition'],
+    ]
+table_ids = []
+for row in table_rows:
+    cells = [cell.strip() for cell in row.strip('|').split('|')]
+    sid = cells[0].split(' — ', 1)[0]
+    table_ids.append(sid)
+    check(sid in expected_rows, f'TRACEABILITY.md known story: {sid}')
+    check(cells == expected_rows.get(sid), f'TRACEABILITY.md row matches registry: {sid}')
+check(len(table_ids) == len(set(table_ids)) == 66 and set(table_ids) == set(expected_rows),
+      'TRACEABILITY.md has exactly one row per registry story')
+checks.append('66 Markdown story rows match JSON titles, requirements, full acceptance-suite IDs, releases and dispositions')
 
 link_count=0
 mdfiles=list(HERE.glob('*.md'))+[ROOT/'README.md']

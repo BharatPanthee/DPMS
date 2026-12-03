@@ -202,4 +202,3 @@ Clinic owners managing one or multiple branches need real-time visibility from a
   3. **Doctor Productivity & Chair Utilization BI:** Revenue per chair hour, procedures completed per clinician, actual vs. scheduled treatment duration variance, and side-by-side multi-branch performance comparisons.
   4. All BI tables support CSV/PDF export for clinic accountants and partners.
 
-

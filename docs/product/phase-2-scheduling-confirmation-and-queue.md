@@ -177,4 +177,3 @@ Clinics handle a mix of confirmed scheduled visits, routine walk-ins, and acute 
   3. Emergency overrides are recorded in the audit trail.
 - **Technical Notes:** Enforces Rule 5.1.3; covers Use Case 2 (step 3).
 
-

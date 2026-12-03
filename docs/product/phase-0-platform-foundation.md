@@ -198,4 +198,3 @@ Nepali dental clinics operate using Bikram Sambat (BS) dates (including Shrawanâ
   1. Continuous WAL shipping archives transaction logs every `< 5 minutes` with AES-256 encryption at rest.
   2. Daily automated restore drill verifies snapshot integrity, RLS policies, and recovery time `< 30 minutes`, alerting engineering on failure.
 
-

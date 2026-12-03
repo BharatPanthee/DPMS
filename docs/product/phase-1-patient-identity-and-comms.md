@@ -193,4 +193,3 @@ Patients increasingly expect self-service access to appointments, prescriptions,
   4. Patients can view only X-rays/photos explicitly marked `shared_with_patient = TRUE` by the clinician, served via time-limited signed S3/R2 URLs.
   5. Patients can update their own optional email address in profile settings.
 
-
