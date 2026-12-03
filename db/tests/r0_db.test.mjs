@@ -13,7 +13,7 @@ import pg from 'pg';
 
 const require = createRequire(import.meta.url);
 const { IdempotencyService } = require('../../apps/api/dist/common/idempotency/idempotency.service.js');
-const { dispatchOutboxBatch, acknowledgeOutboxProcessed } = require('../../apps/api/dist/worker.js');
+const { dispatchOutboxBatch, processOutboxEventAtomically } = require('../../apps/api/dist/worker.js');
 
 const adminUrl = process.env.DATABASE_ADMIN_URL;
 const runtimeUrl = process.env.DATABASE_URL;
@@ -250,9 +250,10 @@ if (!adminUrl || !runtimeUrl) {
     );
   });
 
-  test('P1 fix: Outbox reconciles unacknowledged PUBLISHED events after Redis loss and stops after PROCESSED ack', async () => {
+  test('P1 fix: Outbox consumer crash rolls back business effect + ack, Redis-loss regenerates job, and retry commits effect exactly once', async () => {
     const t = await provisionTenant('outbox', 5);
     const eventId = crypto.randomUUID();
+    const sourceRef = `outbox-effect-${eventId}`;
     await withTenant(runtimePool, t.tenantId, (c) =>
       c.query(
         `INSERT INTO outbox_events (id, tenant_id, aggregate_type, aggregate_id, aggregate_version, event_type, payload_json)
@@ -268,12 +269,43 @@ if (!adminUrl || !runtimeUrl) {
       },
     };
 
-    // 1. Initial dispatch marks PUBLISHED with an ack timeout
+    const countEffects = () =>
+      withTenant(runtimePool, t.tenantId, async (c) => {
+        const res = await c.query(
+          'SELECT COUNT(*)::int AS cnt FROM usage_events WHERE tenant_id = $1 AND source_ref = $2',
+          [t.tenantId, sourceRef],
+        );
+        return res.rows[0].cnt;
+      });
+
+    // 1. Initial dispatch marks PUBLISHED with an ack lease
     const first = await dispatchOutboxBatch(adminPool, fakeQueue, { publishAckTimeoutSeconds: 60 });
     assert.ok(first.dispatched >= 1);
     assert.equal(enqueued.filter((j) => j.data.event_id === eventId).length, 1);
 
-    // 2. Simulate Redis losing the job before consumer acknowledgement (lease expires)
+    // 2. Simulate consumer writing its business effect then crashing before COMMIT
+    await assert.rejects(
+      processOutboxEventAtomically(
+        runtimePool,
+        { tenantId: t.tenantId, consumerName: 'usage-projector', eventId },
+        async (client) => {
+          await client.query(
+            `INSERT INTO usage_events (tenant_id, meter_type, delta_quantity, source_ref, billing_period)
+             VALUES ($1, 'SMS_SEGMENTS', 1, $2, '2083-08')`,
+            [t.tenantId, sourceRef],
+          );
+          throw new Error('SIMULATED_CONSUMER_CRASH');
+        },
+      ),
+      /SIMULATED_CONSUMER_CRASH/,
+    );
+
+    // Neither business effect nor PROCESSED ack may persist after crash rollback
+    assert.equal(await countEffects(), 0, 'Business effect must roll back on consumer crash');
+    const postCrashStatus = await adminPool.query('SELECT status FROM outbox_events WHERE id = $1', [eventId]);
+    assert.equal(postCrashStatus.rows[0].status, 'PUBLISHED');
+
+    // 3. Simulate Redis losing the job (lease expires) -> dispatcher regenerates from PostgreSQL
     await adminPool.query(
       "UPDATE outbox_events SET claimed_until_utc = now() - INTERVAL '5 seconds' WHERE id = $1",
       [eventId],
@@ -284,29 +316,46 @@ if (!adminUrl || !runtimeUrl) {
     assert.equal(matches.length, 2, 'Unacknowledged PUBLISHED event must be regenerated from PostgreSQL');
     assert.notEqual(matches[0].opts.jobId, matches[1].opts.jobId);
 
-    // 3. Consumer acknowledges processing atomically into consumer_inbox + PROCESSED
-    const ack1 = await acknowledgeOutboxProcessed(runtimePool, {
-      tenantId: t.tenantId,
-      consumerName: 'entitlement-projector',
-      eventId,
-    });
-    assert.equal(ack1.duplicate, false);
-
-    // Duplicate acknowledgement is idempotent
-    const ack2 = await acknowledgeOutboxProcessed(runtimePool, {
-      tenantId: t.tenantId,
-      consumerName: 'entitlement-projector',
-      eventId,
-    });
-    assert.equal(ack2.duplicate, true);
-
-    // Even if time passes, PROCESSED events are never re-dispatched
-    const third = await dispatchOutboxBatch(adminPool, fakeQueue, { publishAckTimeoutSeconds: 60 });
-    assert.equal(
-      enqueued.filter((j) => j.data.event_id === eventId).length,
-      2,
-      `PROCESSED event must not re-dispatch (batch dispatched=${third.dispatched})`,
+    // 4. Retry succeeds: business effect + consumer_inbox + PROCESSED commit atomically
+    let handlerRuns = 0;
+    const okRun = await processOutboxEventAtomically(
+      runtimePool,
+      { tenantId: t.tenantId, consumerName: 'usage-projector', eventId },
+      async (client) => {
+        handlerRuns += 1;
+        await client.query(
+          `INSERT INTO usage_events (tenant_id, meter_type, delta_quantity, source_ref, billing_period)
+           VALUES ($1, 'SMS_SEGMENTS', 1, $2, '2083-08')`,
+          [t.tenantId, sourceRef],
+        );
+        return { applied: true };
+      },
     );
+    assert.equal(okRun.duplicate, false);
+    assert.deepEqual(okRun.result, { applied: true });
+    assert.equal(handlerRuns, 1);
+    assert.equal(await countEffects(), 1, 'Business effect must commit exactly once');
+
+    // 5. Duplicate redelivery skips handler and leaves business effect count at 1
+    const dupRun = await processOutboxEventAtomically(
+      runtimePool,
+      { tenantId: t.tenantId, consumerName: 'usage-projector', eventId },
+      async (client) => {
+        handlerRuns += 1;
+        await client.query(
+          `INSERT INTO usage_events (tenant_id, meter_type, delta_quantity, source_ref, billing_period)
+           VALUES ($1, 'SMS_SEGMENTS', 1, $2, '2083-08')`,
+          [t.tenantId, sourceRef],
+        );
+      },
+    );
+    assert.equal(dupRun.duplicate, true);
+    assert.equal(handlerRuns, 1, 'Duplicate delivery must never re-run business handler');
+    assert.equal(await countEffects(), 1, 'Duplicate delivery must not duplicate business effect');
+
+    // 6. PROCESSED event is never re-dispatched
+    await dispatchOutboxBatch(adminPool, fakeQueue, { publishAckTimeoutSeconds: 60 });
+    assert.equal(enqueued.filter((j) => j.data.event_id === eventId).length, 2);
   });
 
   test('P2 fix: Concurrent identical idempotent commands execute handler once and both callers receive committed response', async () => {

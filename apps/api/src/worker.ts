@@ -11,7 +11,7 @@
  *   moves the row to `DEAD_LETTER`.
  */
 import { Queue } from 'bullmq';
-import { Pool } from 'pg';
+import { Pool, PoolClient } from 'pg';
 
 const REDIS_URL = process.env.REDIS_URL || 'redis://localhost:6379';
 const DATABASE_ADMIN_URL = process.env.DATABASE_ADMIN_URL || process.env.DATABASE_URL;
@@ -152,38 +152,68 @@ export async function dispatchOutboxBatch(
 }
 
 /**
- * Durable consumer acknowledgement (TRD.md §4):
- * Atomically records `(tenant_id, consumer_name, event_id)` in `consumer_inbox`
- * and transitions `outbox_events.status` to terminal `PROCESSED`.
+ * Records `(tenant_id, consumer_name, event_id)` in `consumer_inbox` and marks the outbox row
+ * `PROCESSED` inside the caller's existing database transaction (`client`).
+ *
+ * Caller MUST execute their business effect on the exact same `client` before committing so
+ * the business effect, inbox deduplication entry, and outbox acknowledgement commit or roll back
+ * atomically (TRD.md §4).
  */
-export async function acknowledgeOutboxProcessed(
-  pool: Pool,
+export async function acknowledgeOutboxProcessedInTx(
+  client: PoolClient,
   params: { tenantId: string; consumerName: string; eventId: string },
 ): Promise<{ duplicate: boolean }> {
+  const inbox = await client.query(
+    `INSERT INTO consumer_inbox (tenant_id, consumer_name, event_id)
+     VALUES ($1, $2, $3)
+     ON CONFLICT (tenant_id, consumer_name, event_id) DO NOTHING
+     RETURNING event_id`,
+    [params.tenantId, params.consumerName, params.eventId],
+  );
+
+  await client.query(
+    `UPDATE outbox_events
+        SET status = 'PROCESSED',
+            processed_at_utc = now(),
+            claimed_until_utc = NULL
+      WHERE tenant_id = $1 AND id = $2 AND status <> 'PROCESSED'`,
+    [params.tenantId, params.eventId],
+  );
+
+  return { duplicate: inbox.rowCount === 0 };
+}
+
+/**
+ * Atomic transactional consumer wrapper (TRD.md §4):
+ * Runs `consumer_inbox` deduplication, the consumer's business-effect `handler(client)`,
+ * and `outbox_events.status = 'PROCESSED'` in ONE tenant-scoped PostgreSQL transaction.
+ *
+ * - If `handler` throws (crash/DB error), the entire transaction rolls back: neither the business
+ *   effect nor the inbox/outbox acknowledgement commits, so retry safely re-executes.
+ * - If the event was already committed for `(tenantId, consumerName, eventId)`, `handler` is skipped
+ *   and `{ duplicate: true }` is returned without repeating the business effect.
+ */
+export async function processOutboxEventAtomically<T>(
+  pool: Pool,
+  params: { tenantId: string; consumerName: string; eventId: string },
+  handler: (client: PoolClient) => Promise<T>,
+): Promise<{ duplicate: boolean; result?: T }> {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
     await client.query("SELECT set_config('app.tenant_id', $1, true)", [params.tenantId]);
 
-    const inbox = await client.query(
-      `INSERT INTO consumer_inbox (tenant_id, consumer_name, event_id)
-       VALUES ($1, $2, $3)
-       ON CONFLICT (tenant_id, consumer_name, event_id) DO NOTHING
-       RETURNING event_id`,
-      [params.tenantId, params.consumerName, params.eventId],
-    );
+    // Insert into consumer_inbox first: serializes concurrent duplicate deliveries on the PK
+    // and guarantees rollback removes it if `handler` crashes before COMMIT.
+    const { duplicate } = await acknowledgeOutboxProcessedInTx(client, params);
+    if (duplicate) {
+      await client.query('COMMIT');
+      return { duplicate: true };
+    }
 
-    await client.query(
-      `UPDATE outbox_events
-          SET status = 'PROCESSED',
-              processed_at_utc = now(),
-              claimed_until_utc = NULL
-        WHERE tenant_id = $1 AND id = $2 AND status <> 'PROCESSED'`,
-      [params.tenantId, params.eventId],
-    );
-
+    const result = await handler(client);
     await client.query('COMMIT');
-    return { duplicate: inbox.rowCount === 0 };
+    return { duplicate: false, result };
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {});
     throw err;
