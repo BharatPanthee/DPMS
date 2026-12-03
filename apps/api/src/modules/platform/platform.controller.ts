@@ -1,0 +1,260 @@
+import {
+  BadRequestException,
+  Body,
+  Controller,
+  Param,
+  Patch,
+  Post,
+  Req,
+} from '@nestjs/common';
+import { z } from 'zod';
+import { LICENSE_STATUSES } from '@dpms/shared';
+import { DatabaseService } from '../../common/db/database.service';
+import { EntitlementCacheService } from '../../common/cache/entitlement-cache.service';
+import {
+  AuthenticatedRequest,
+  RequireMfa,
+  RequireRoles,
+} from '../../common/guards/access-control.guard';
+import { OutboxService } from '../../common/outbox/outbox.service';
+import { AuditService } from '../audit/audit.service';
+
+const provisionTenantSchema = z.object({
+  slug: z.string().regex(/^[a-z0-9-]{3,64}$/),
+  name: z.string().min(2).max(160),
+  legalName: z.string().min(2).max(200),
+  initialBranchName: z.string().min(2).max(140).default('Main Branch'),
+  initialBranchCode: z.string().regex(/^[A-Z0-9_-]{2,24}$/).default('MAIN'),
+  planTier: z.enum(['CLINIC_STARTER', 'POLYCLINIC_PRO', 'ENTERPRISE_CUSTOM']).default('CLINIC_STARTER'),
+  maxActiveUsers: z.number().int().min(1).max(250),
+  roleSeatLimits: z.record(z.enum(['CLINIC_OWNER_ADMIN', 'DENTIST_SPECIALIST', 'HYGIENIST', 'RECEPTIONIST']), z.number().int().min(0)).nullable().optional(),
+  maxBranches: z.number().int().min(1).max(50).default(1),
+  maxDentalChairs: z.number().int().min(1).max(100).default(2),
+  maxExternalLabPartners: z.number().int().min(0).max(50).default(2),
+  featureFlags: z.record(z.string(), z.boolean()).default({ FEAT_CORE_PMS_5WAY_LOOKUP: true }),
+});
+
+const updateLicenseSchema = z.object({
+  licenseStatus: z.enum(LICENSE_STATUSES).optional(),
+  maxActiveUsers: z.number().int().min(1).max(250).optional(),
+  roleSeatLimits: z.record(z.enum(['CLINIC_OWNER_ADMIN', 'DENTIST_SPECIALIST', 'HYGIENIST', 'RECEPTIONIST']), z.number().int().min(0)).nullable().optional(),
+  maxBranches: z.number().int().min(1).max(50).optional(),
+  maxDentalChairs: z.number().int().min(1).max(100).optional(),
+  featureFlags: z.record(z.string(), z.boolean()).optional(),
+  reason: z.string().min(3).max(500),
+});
+
+/**
+ * Platform Control Plane endpoints (TRD.md §5 / FR-PLAT-01 & FR-PLAT-03).
+ * Strictly limited to MFA-verified SAAS_SUPER_ADMIN principals.
+ */
+@Controller('platform/tenants')
+@RequireRoles('SAAS_SUPER_ADMIN')
+@RequireMfa()
+export class PlatformController {
+  constructor(
+    private readonly db: DatabaseService,
+    private readonly entitlementCache: EntitlementCacheService,
+    private readonly outbox: OutboxService,
+    private readonly audit: AuditService,
+  ) {}
+
+  @Post()
+  async provisionTenant(@Body() rawBody: unknown, @Req() req: AuthenticatedRequest) {
+    const parsed = provisionTenantSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new BadRequestException({
+        code: 'VALIDATION_ERROR',
+        message: 'Invalid tenant provisioning payload.',
+        details: parsed.error.flatten(),
+      });
+    }
+    const dto = parsed.data;
+    const requestId = req.id || 'req-unknown';
+
+    const created = await this.db.withPlatformTransaction(async (client) => {
+      const tenantRes = await client.query(
+        'INSERT INTO tenants (slug, name) VALUES ($1, $2) RETURNING id, slug, name, created_at_utc',
+        [dto.slug, dto.name],
+      );
+      const tenantId = tenantRes.rows[0].id as string;
+
+      await client.query(
+        `INSERT INTO tenant_licenses
+           (tenant_id, plan_tier, max_active_users, role_seat_limits, max_branches,
+            max_dental_chairs, max_external_lab_partners, feature_flags)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+        [
+          tenantId,
+          dto.planTier,
+          dto.maxActiveUsers,
+          dto.roleSeatLimits ? JSON.stringify(dto.roleSeatLimits) : null,
+          dto.maxBranches,
+          dto.maxDentalChairs,
+          dto.maxExternalLabPartners,
+          JSON.stringify({ FEAT_CORE_PMS_5WAY_LOOKUP: true, ...dto.featureFlags }),
+        ],
+      );
+
+      await client.query(
+        `INSERT INTO license_versions (tenant_id, license_version, snapshot_json, reason)
+         VALUES ($1, 1, $2, 'Initial tenant provisioning')`,
+        [tenantId, JSON.stringify(dto)],
+      );
+
+      // Set transaction-local tenant context to seed legal entity, initial branch & audit
+      await client.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
+      const leRes = await client.query(
+        'INSERT INTO legal_entities (tenant_id, legal_name) VALUES ($1, $2) RETURNING id',
+        [tenantId, dto.legalName],
+      );
+      const branchRes = await client.query(
+        `INSERT INTO branches (tenant_id, legal_entity_id, name, code)
+         VALUES ($1, $2, $3, $4) RETURNING id`,
+        [tenantId, leRes.rows[0].id, dto.initialBranchName, dto.initialBranchCode],
+      );
+
+      await this.audit.record(client, {
+        tenantId,
+        actorId: req.principal?.principalId ?? null,
+        actorRole: 'SAAS_SUPER_ADMIN',
+        requestId,
+        entityType: 'tenant',
+        entityId: tenantId,
+        operation: 'PROVISION_TENANT',
+        change: { planTier: dto.planTier, maxActiveUsers: dto.maxActiveUsers },
+      });
+
+      await this.outbox.append(client, {
+        tenantId,
+        aggregateType: 'tenant_license',
+        aggregateId: tenantId,
+        aggregateVersion: 1,
+        eventType: 'entitlement.changed',
+        payload: { licenseVersion: 1, planTier: dto.planTier },
+      });
+
+      return {
+        tenantId,
+        slug: dto.slug,
+        legalEntityId: leRes.rows[0].id as string,
+        initialBranchId: branchRes.rows[0].id as string,
+      };
+    });
+
+    await this.entitlementCache.invalidate(created.tenantId, 1);
+    return { data: created, meta: { request_id: requestId }, error: null };
+  }
+
+  @Patch(':id/license')
+  async updateLicense(
+    @Param('id') tenantId: string,
+    @Body() rawBody: unknown,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    const parsed = updateLicenseSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new BadRequestException({
+        code: 'VALIDATION_ERROR',
+        message: 'Invalid license update payload.',
+        details: parsed.error.flatten(),
+      });
+    }
+    const dto = parsed.data;
+    const requestId = req.id || 'req-unknown';
+
+    const updated = await this.db.withPlatformTransaction(async (client) => {
+      const cur = await client.query(
+        'SELECT * FROM tenant_licenses WHERE tenant_id = $1 FOR UPDATE',
+        [tenantId],
+      );
+      if (cur.rowCount === 0) {
+        throw new BadRequestException({ code: 'TENANT_NOT_FOUND', message: 'Tenant license not found.' });
+      }
+      const row = cur.rows[0];
+      const nextVersion = Number(row.license_version) + 1;
+
+      await client.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
+
+      // FR-PLAT-03: Reject quota reductions below active usage
+      const nextMaxUsers = dto.maxActiveUsers ?? Number(row.max_active_users);
+      const activeUsers = await client.query(
+        'SELECT COUNT(*)::int AS cnt FROM staff_memberships WHERE tenant_id = $1 AND is_active = TRUE',
+        [tenantId],
+      );
+      if (nextMaxUsers < activeUsers.rows[0].cnt) {
+        throw new BadRequestException({
+          code: 'QUOTA_BELOW_ACTIVE_USAGE',
+          message: `Cannot lower max_active_users to ${nextMaxUsers}; ${activeUsers.rows[0].cnt} staff seats are currently active.`,
+        });
+      }
+
+      const nextFlags = dto.featureFlags
+        ? { ...(row.feature_flags || {}), ...dto.featureFlags }
+        : row.feature_flags;
+      const nextStatus = dto.licenseStatus ?? row.license_status;
+      const nextRoleCaps = dto.roleSeatLimits !== undefined ? dto.roleSeatLimits : row.role_seat_limits;
+      const nextMaxBranches = dto.maxBranches ?? Number(row.max_branches);
+      const nextMaxChairs = dto.maxDentalChairs ?? Number(row.max_dental_chairs);
+
+      await client.query(
+        `UPDATE tenant_licenses
+            SET license_status = $2,
+                license_version = $3,
+                max_active_users = $4,
+                role_seat_limits = $5,
+                max_branches = $6,
+                max_dental_chairs = $7,
+                feature_flags = $8,
+                updated_at_utc = now()
+          WHERE tenant_id = $1`,
+        [
+          tenantId,
+          nextStatus,
+          nextVersion,
+          nextMaxUsers,
+          nextRoleCaps ? JSON.stringify(nextRoleCaps) : null,
+          nextMaxBranches,
+          nextMaxChairs,
+          JSON.stringify(nextFlags),
+        ],
+      );
+
+      await client.query(
+        `INSERT INTO license_versions (tenant_id, license_version, snapshot_json, reason)
+         VALUES ($1, $2, $3, $4)`,
+        [
+          tenantId,
+          nextVersion,
+          JSON.stringify({ nextStatus, nextMaxUsers, nextRoleCaps, nextMaxBranches, nextMaxChairs, nextFlags }),
+          dto.reason,
+        ],
+      );
+
+      await this.audit.record(client, {
+        tenantId,
+        actorId: req.principal?.principalId ?? null,
+        actorRole: 'SAAS_SUPER_ADMIN',
+        requestId,
+        entityType: 'tenant_license',
+        entityId: tenantId,
+        operation: 'UPDATE_LICENSE',
+        change: { fromVersion: row.license_version, toVersion: nextVersion, reason: dto.reason },
+      });
+
+      await this.outbox.append(client, {
+        tenantId,
+        aggregateType: 'tenant_license',
+        aggregateId: tenantId,
+        aggregateVersion: nextVersion,
+        eventType: 'entitlement.changed',
+        payload: { licenseVersion: nextVersion, licenseStatus: nextStatus },
+      });
+
+      return { tenantId, licenseVersion: nextVersion, licenseStatus: nextStatus };
+    });
+
+    await this.entitlementCache.invalidate(tenantId, updated.licenseVersion);
+    return { data: updated, meta: { request_id: requestId }, error: null };
+  }
+}

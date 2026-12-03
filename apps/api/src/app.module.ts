@@ -1,0 +1,33 @@
+import { Module } from '@nestjs/common';
+import { APP_GUARD } from '@nestjs/core';
+import { DatabaseService } from './common/db/database.service';
+import { EntitlementCacheService } from './common/cache/entitlement-cache.service';
+import { AccessControlGuard } from './common/guards/access-control.guard';
+import { IdempotencyService } from './common/idempotency/idempotency.service';
+import { OutboxService } from './common/outbox/outbox.service';
+import { AuditService } from './modules/audit/audit.service';
+import { HealthController } from './modules/health/health.controller';
+import { PlatformController } from './modules/platform/platform.controller';
+import { StaffController } from './modules/staff/staff.controller';
+import { TenantSettingsController } from './modules/tenant-settings/tenant-settings.controller';
+
+@Module({
+  controllers: [
+    HealthController,
+    PlatformController,
+    StaffController,
+    TenantSettingsController,
+  ],
+  providers: [
+    DatabaseService,
+    EntitlementCacheService,
+    IdempotencyService,
+    OutboxService,
+    AuditService,
+    {
+      provide: APP_GUARD,
+      useClass: AccessControlGuard,
+    },
+  ],
+})
+export class AppModule {}
