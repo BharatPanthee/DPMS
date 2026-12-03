@@ -153,8 +153,8 @@ if (!adminUrl || !runtimeUrl) {
       DENTIST_SPECIALIST: 2,
     });
 
-    await withTenant(runtimePool, t.tenantId, async (c) => {
-      const addActive = async (email, role) => {
+    const addActive = (email, role) =>
+      withTenant(runtimePool, t.tenantId, async (c) => {
         const acc = crypto.randomUUID();
         const mem = crypto.randomUUID();
         await c.query(
@@ -169,13 +169,12 @@ if (!adminUrl || !runtimeUrl) {
           'INSERT INTO membership_roles (tenant_id, membership_id, role) VALUES ($1,$2,$3)',
           [t.tenantId, mem, role],
         );
-      };
+      });
 
-      await addActive('r1@clinic.np', 'RECEPTIONIST');
-      await addActive('r2@clinic.np', 'RECEPTIONIST');
-      await assert.rejects(addActive('r3@clinic.np', 'RECEPTIONIST'), /ROLE_SEAT_QUOTA_EXCEEDED/);
-      await assert.rejects(addActive('h1@clinic.np', 'HYGIENIST'), /ROLE_DISALLOWED_BY_LICENSE/);
-    });
+    await addActive('r1@clinic.np', 'RECEPTIONIST');
+    await addActive('r2@clinic.np', 'RECEPTIONIST');
+    await assert.rejects(addActive('r3@clinic.np', 'RECEPTIONIST'), /ROLE_SEAT_QUOTA_EXCEEDED/);
+    await assert.rejects(addActive('h1@clinic.np', 'HYGIENIST'), /ROLE_DISALLOWED_BY_LICENSE/);
   });
 
   test('AT-PLAT-02: audit_events rejects UPDATE and DELETE for runtime role and trigger', async () => {
