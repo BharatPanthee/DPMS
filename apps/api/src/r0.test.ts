@@ -262,6 +262,271 @@ test('P1/P2 fixes: Malformed JWT yields 401 (never 500) and pre-MFA JWT (mfa:fal
   assert.equal(resolvedPlat.mfaVerified, false);
 });
 
+test('P1 fix (Concurrent Burst Rate Limit): 20 concurrent platform/staff logins & MFA verifies allow only 5 verifications and return 15x 429', async () => {
+  const cfg = loadAuthConfig({ NODE_ENV: 'test' });
+  const burstInput = { valid: randomUUID(), wrong: randomUUID() };
+  const sampleHash = await hashPassword(burstInput.valid);
+  const totpSecret = generateTotpSecretBase32();
+  const totpEnc = encryptMfaSecret(totpSecret, cfg.mfaEncryptionKey);
+
+  // In-memory model of PostgreSQL row-locked auth_rate_limits table (serializes FOR UPDATE transactions)
+  const rateRows = new Map<
+    string,
+    { attempt_count: number; window_started_at_utc: Date; locked_until_utc: Date | null }
+  >();
+  let rateMutex = Promise.resolve();
+  const withRateLock = async <T>(fn: () => Promise<T>): Promise<T> => {
+    const prev = rateMutex;
+    let release!: () => void;
+    rateMutex = new Promise<void>((res) => {
+      release = res;
+    });
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  };
+
+  let platformVerifyCount = 0;
+  let staffVerifyCount = 0;
+  let mfaVerifyCount = 0;
+
+  const tenantId = '11111111-1111-1111-1111-111111111111';
+  const accountId = '22222222-2222-2222-2222-222222222222';
+  const membershipId = '33333333-3333-3333-3333-333333333333';
+  const sessionId = '44444444-4444-4444-4444-444444444444';
+  const familyId = '55555555-5555-5555-5555-555555555555';
+
+  const makeRateClient = () => ({
+    query: async (sql: string, params: unknown[] = []) => {
+      const now = new Date();
+      if (sql.includes('INSERT INTO auth_rate_limits')) {
+        const key = params[0] as string;
+        if (!rateRows.has(key)) {
+          rateRows.set(key, { attempt_count: 0, window_started_at_utc: now, locked_until_utc: null });
+        }
+        return { rowCount: 1, rows: [] };
+      }
+      if (sql.includes('FROM auth_rate_limits') && sql.includes('FOR UPDATE')) {
+        const keys = [...(params[0] as string[])].sort();
+        const rows = keys
+          .filter((k) => rateRows.has(k))
+          .map((k) => ({
+            bucket_key: k,
+            ...rateRows.get(k)!,
+            db_now: now,
+          }));
+        return { rowCount: rows.length, rows };
+      }
+      if (sql.includes('UPDATE auth_rate_limits') && sql.includes('SET attempt_count = $2')) {
+        const key = params[0] as string;
+        const nextCount = params[1] as number;
+        const resetWindow = params[2] as boolean;
+        const lockSecs = params[3] as number | null;
+        const existing = rateRows.get(key)!;
+        rateRows.set(key, {
+          attempt_count: nextCount,
+          window_started_at_utc: resetWindow ? now : existing.window_started_at_utc,
+          locked_until_utc: lockSecs !== null ? new Date(now.getTime() + lockSecs * 1000) : null,
+        });
+        return { rowCount: 1, rows: [] };
+      }
+      if (sql.includes('FROM tenants WHERE slug = $1')) {
+        return { rowCount: 1, rows: [{ id: tenantId }] };
+      }
+      if (sql.includes('FROM platform_accounts') && sql.includes('WHERE lower(email)')) {
+        platformVerifyCount += 1;
+        // Simulate async DB/network latency so all 20 callers overlap in flight
+        await new Promise((r) => setTimeout(r, 15));
+        return {
+          rowCount: 1,
+          rows: [
+            {
+              id: accountId,
+              email: 'burst-plat@dpms.np',
+              password_hash: sampleHash,
+              mfa_enabled: false,
+              mfa_secret_enc: null,
+              mfa_last_used_step: null,
+              is_active: true,
+              revocation_version: 1,
+            },
+          ],
+        };
+      }
+      return { rowCount: 0, rows: [] };
+    },
+  });
+
+  const fakeDb = {
+    withPlatformTransaction: async <T>(fn: (client: unknown) => Promise<T>): Promise<T> => {
+      const client = makeRateClient();
+      // Serialize auth_rate_limits transactions just like PostgreSQL row locks, while leaving
+      // verification transactions concurrent so a check-then-act bug would immediately fail!
+      const wrappedClient = {
+        query: async (sql: string, params?: unknown[]) => client.query(sql, params),
+      };
+      // Detect whether this transaction touches auth_rate_limits by running inside withRateLock only for rate ops
+      let locked = false;
+      let result!: T;
+      const proxyClient = {
+        query: async (sql: string, params?: unknown[]) => {
+          if (sql.includes('auth_rate_limits') && !locked) {
+            throw new Error('UNEXPECTED_UNLOCKED_RATE_OP');
+          }
+          return wrappedClient.query(sql, params);
+        },
+      };
+      // Probe: run rate-limit transactions under withRateLock; run other platform queries concurrently
+      const fnStr = fn.toString();
+      if (fnStr.includes('auth_rate_limits')) {
+        return withRateLock(async () => {
+          locked = true;
+          result = await fn(proxyClient);
+          return result;
+        });
+      }
+      return fn(wrappedClient);
+    },
+    withTenantTransaction: async <T>(_tid: string, fn: (client: unknown) => Promise<T>): Promise<T> => {
+      const tenantClient = {
+        query: async (sql: string) => {
+          if (sql.includes('FROM staff_accounts sa') && sql.includes('lower(sa.email)')) {
+            staffVerifyCount += 1;
+            await new Promise((r) => setTimeout(r, 15));
+            return {
+              rowCount: 1,
+              rows: [
+                {
+                  account_id: accountId,
+                  email: 'burst-staff@auth.np',
+                  password_hash: sampleHash,
+                  mfa_enabled: false,
+                  mfa_secret_enc: null,
+                  mfa_last_used_step: null,
+                  membership_id: membershipId,
+                  is_active: true,
+                  revocation_version: 1,
+                },
+              ],
+            };
+          }
+          if (sql.includes('SELECT sa.mfa_enabled, sa.mfa_secret_enc')) {
+            mfaVerifyCount += 1;
+            await new Promise((r) => setTimeout(r, 15));
+            return {
+              rowCount: 1,
+              rows: [
+                {
+                  mfa_enabled: false,
+                  mfa_secret_enc: totpEnc,
+                  mfa_last_used_step: null,
+                  revocation_version: 1,
+                },
+              ],
+            };
+          }
+          if (sql.includes('SELECT id, token_family_id') && sql.includes('staff_sessions')) {
+            return { rowCount: 1, rows: [{ id: sessionId, token_family_id: familyId }] };
+          }
+          if (sql.includes('SELECT id, revoked_at_utc, rotated_at_utc')) {
+            return {
+              rowCount: 1,
+              rows: [
+                {
+                  id: sessionId,
+                  revoked_at_utc: null,
+                  rotated_at_utc: null,
+                  expires_at_utc: new Date(Date.now() + 60_000).toISOString(),
+                },
+              ],
+            };
+          }
+          return { rowCount: 0, rows: [] };
+        },
+      };
+      return fn(tenantClient);
+    },
+  };
+
+  const authService = new AuthService(fakeDb as never, new AuditService());
+
+  // 1. 20 concurrent platform logins -> exactly 5 reach verification (401), 15 blocked with 429
+  const platBurst = await Promise.allSettled(
+    Array.from({ length: 20 }, () =>
+      authService.loginPlatform({
+        email: 'burst-plat@dpms.np',
+        password: burstInput.wrong,
+      }),
+    ),
+  );
+  assert.equal(platformVerifyCount, 5, 'At most 5 concurrent platform login requests may reach password verification');
+  assert.equal(
+    platBurst.filter((r) => r.status === 'rejected' && r.reason?.getStatus?.() === 401).length,
+    5,
+  );
+  assert.equal(
+    platBurst.filter((r) => r.status === 'rejected' && r.reason?.getStatus?.() === 429).length,
+    15,
+  );
+
+  // 2. 20 concurrent staff logins -> exactly 5 reach verification (401), 15 blocked with 429
+  const staffBurst = await Promise.allSettled(
+    Array.from({ length: 20 }, (_, i) =>
+      authService.loginStaff({
+        tenantSlug: 'burst-clinic',
+        email: 'burst-staff@auth.np',
+        password: burstInput.wrong,
+        requestId: `req-unit-staff-burst-${i}`,
+      }),
+    ),
+  );
+  assert.equal(staffVerifyCount, 5, 'At most 5 concurrent staff login requests may reach password verification');
+  assert.equal(
+    staffBurst.filter((r) => r.status === 'rejected' && r.reason?.getStatus?.() === 401).length,
+    5,
+  );
+  assert.equal(
+    staffBurst.filter((r) => r.status === 'rejected' && r.reason?.getStatus?.() === 429).length,
+    15,
+  );
+
+  // 3. 20 concurrent pre-MFA verifications -> exactly 5 reach TOTP verification (401), 15 blocked with 429
+  const step = Math.floor(Date.now() / 1000 / 30);
+  const validCodes = new Set([
+    computeTotpForStep(totpSecret, step - 1),
+    computeTotpForStep(totpSecret, step),
+    computeTotpForStep(totpSecret, step + 1),
+  ]);
+  const badTotp = ['000000', '111111', '222222', '333333'].find((c) => !validCodes.has(c))!;
+  const principal = {
+    principalId: accountId,
+    accountType: 'staff' as const,
+    tenantId,
+    membershipId,
+    sessionId,
+    branchIds: [],
+    roles: ['CLINIC_OWNER_ADMIN' as const],
+    mfaVerified: false,
+  };
+  const mfaBurst = await Promise.allSettled(
+    Array.from({ length: 20 }, (_, i) =>
+      authService.verifyAndActivateMfa(principal, badTotp, `req-unit-mfa-burst-${i}`),
+    ),
+  );
+  assert.equal(mfaVerifyCount, 5, 'At most 5 concurrent MFA verify requests may reach TOTP verification');
+  assert.equal(
+    mfaBurst.filter((r) => r.status === 'rejected' && r.reason?.getStatus?.() === 401).length,
+    5,
+  );
+  assert.equal(
+    mfaBurst.filter((r) => r.status === 'rejected' && r.reason?.getStatus?.() === 429).length,
+    15,
+  );
+});
+
 test('SECURITY-AND-OFFLINE §2: RFC 6238 TOTP verifies skew window, blocks replay, and encrypts secrets with AES-256-GCM', () => {
   const cfg = loadAuthConfig({ NODE_ENV: 'test' });
   const secret = generateTotpSecretBase32();

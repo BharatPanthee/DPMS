@@ -831,7 +831,7 @@ if (!adminUrl || !runtimeUrl) {
     }
   });
 
-  test('P1 fix (Rate Limiting): Repeated login and pre-MFA TOTP failures trigger shared 429 TOO_MANY_ATTEMPTS cooldowns', async () => {
+  test('P1 fix (Rate Limiting): Concurrent 20-request bursts on staff login, platform login, and pre-MFA verify allow exactly 5 verifications and return 15x 429', async () => {
     const dbService = new DatabaseService();
     const authService = new AuthService(dbService, new AuditService());
 
@@ -877,19 +877,42 @@ if (!adminUrl || !runtimeUrl) {
         [limitCreds.platform.email, platHash],
       );
 
-      // 1. Staff login brute force: 5 wrong passwords -> 6th attempt (even with right password) blocked with 429
-      for (let i = 0; i < 5; i++) {
-        await assert.rejects(
+      // 1. Staff login 20-request concurrent burst: exactly 5 reach Argon2id (401) & 15 blocked with 429
+      const staffBurst = await Promise.allSettled(
+        Array.from({ length: 20 }, (_, i) =>
           authService.loginStaff({
             tenantSlug,
             email: limitCreds.staff.email,
             password: limitCreds.wrongInput,
             ipAddress: '198.51.100.10',
-            requestId: `req-rl-staff-${i}`,
+            requestId: `req-rl-staff-burst-${i}`,
           }),
-          (err) => err?.getStatus?.() === 401 && err?.getResponse?.()?.code === 'INVALID_CREDENTIALS',
-        );
-      }
+        ),
+      );
+      assert.equal(
+        staffBurst.filter((r) => r.status === 'rejected' && r.reason?.getStatus?.() === 401).length,
+        5,
+        'Staff login burst must allow exactly 5 verification attempts',
+      );
+      assert.equal(
+        staffBurst.filter(
+          (r) =>
+            r.status === 'rejected' &&
+            r.reason?.getStatus?.() === 429 &&
+            r.reason?.getResponse?.()?.code === 'TOO_MANY_ATTEMPTS',
+        ).length,
+        15,
+        'Staff login burst must reject 15 excess concurrent requests with 429',
+      );
+      const staffBurstAudits = await withTenant(runtimePool, t.tenantId, (c) =>
+        c.query(
+          "SELECT COUNT(*)::int AS cnt FROM audit_events WHERE tenant_id = $1 AND request_id LIKE 'req-rl-staff-burst-%' AND outcome = 'DENIED'",
+          [t.tenantId],
+        ),
+      );
+      assert.equal(staffBurstAudits.rows[0].cnt, 5, 'Exactly 5 denied login audits must be recorded');
+
+      // Subsequent attempt even with the CORRECT password stays blocked with 429
       await assert.rejects(
         authService.loginStaff({
           tenantSlug,
@@ -904,17 +927,31 @@ if (!adminUrl || !runtimeUrl) {
           Number(err?.getResponse?.()?.retryAfterSeconds) > 0,
       );
 
-      // 2. Platform login brute force: 5 wrong passwords -> 6th attempt blocked with 429
-      for (let i = 0; i < 5; i++) {
-        await assert.rejects(
+      // 2. Platform login 20-request concurrent burst: exactly 5 reach Argon2id (401) & 15 blocked with 429
+      const platBurst = await Promise.allSettled(
+        Array.from({ length: 20 }, () =>
           authService.loginPlatform({
             email: limitCreds.platform.email,
             password: limitCreds.wrongInput,
             ipAddress: '198.51.100.11',
           }),
-          (err) => err?.getStatus?.() === 401 && err?.getResponse?.()?.code === 'INVALID_CREDENTIALS',
-        );
-      }
+        ),
+      );
+      assert.equal(
+        platBurst.filter((r) => r.status === 'rejected' && r.reason?.getStatus?.() === 401).length,
+        5,
+        'Platform login burst must allow exactly 5 verification attempts',
+      );
+      assert.equal(
+        platBurst.filter(
+          (r) =>
+            r.status === 'rejected' &&
+            r.reason?.getStatus?.() === 429 &&
+            r.reason?.getResponse?.()?.code === 'TOO_MANY_ATTEMPTS',
+        ).length,
+        15,
+        'Platform login burst must reject 15 excess concurrent requests with 429',
+      );
       await assert.rejects(
         authService.loginPlatform({
           email: limitCreds.platform.email,
@@ -927,7 +964,7 @@ if (!adminUrl || !runtimeUrl) {
           Number(err?.getResponse?.()?.retryAfterSeconds) > 0,
       );
 
-      // 3. Pre-MFA TOTP brute force on verifyAndActivateMfa: 5 wrong codes -> 6th attempt (even valid code) blocked with 429
+      // 3. Pre-MFA TOTP 20-request concurrent burst on verifyAndActivateMfa: exactly 5 reach TOTP (401) & 15 blocked with 429
       const ownerLogin = await authService.loginStaff({
         tenantSlug,
         email: limitCreds.mfaOwner.email,
@@ -944,14 +981,28 @@ if (!adminUrl || !runtimeUrl) {
       ]);
       const badTotp = ['000000', '111111', '222222', '333333'].find((c) => !validCodes.has(c));
 
-      for (let i = 0; i < 5; i++) {
-        await assert.rejects(
-          authService.verifyAndActivateMfa(ownerLogin.principal, badTotp, `req-rl-mfa-bad-${i}`, {
+      const mfaBurst = await Promise.allSettled(
+        Array.from({ length: 20 }, (_, i) =>
+          authService.verifyAndActivateMfa(ownerLogin.principal, badTotp, `req-rl-mfa-burst-${i}`, {
             ipAddress: '198.51.100.12',
           }),
-          (err) => err?.getStatus?.() === 401 && err?.getResponse?.()?.code === 'INVALID_MFA_CODE',
-        );
-      }
+        ),
+      );
+      assert.equal(
+        mfaBurst.filter((r) => r.status === 'rejected' && r.reason?.getStatus?.() === 401).length,
+        5,
+        'Pre-MFA verify burst must allow exactly 5 verification attempts',
+      );
+      assert.equal(
+        mfaBurst.filter(
+          (r) =>
+            r.status === 'rejected' &&
+            r.reason?.getStatus?.() === 429 &&
+            r.reason?.getResponse?.()?.code === 'TOO_MANY_ATTEMPTS',
+        ).length,
+        15,
+        'Pre-MFA verify burst must reject 15 excess concurrent requests with 429',
+      );
 
       const realCode = computeTotpForStep(enrolled.secretBase32, step);
       await assert.rejects(

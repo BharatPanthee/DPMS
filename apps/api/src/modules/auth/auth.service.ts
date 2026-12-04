@@ -185,80 +185,169 @@ export class AuthService {
   }
 
   /**
-   * Checks shared PostgreSQL-backed rate limit buckets BEFORE running Argon2id or TOTP checks.
+   * Atomically checks AND reserves 1 unit of attempt capacity across all buckets in a single
+   * platform transaction BEFORE running Argon2id or TOTP verification.
+   * Serializes concurrent bursts per bucket using deterministic `ORDER BY bucket_key FOR UPDATE`
+   * locking so at most `maxAttempts` concurrent requests can ever reach credential verification.
    */
-  private async assertNotRateLimited(buckets: RateLimitBucket[]): Promise<void> {
-    if (buckets.length === 0) return;
-    const keys = buckets.map((b) => b.key);
-    const lockedUntil = await this.db.withPlatformTransaction(async (client) => {
-      const res = await client.query(
-        `SELECT MAX(locked_until_utc) AS locked_until
-           FROM auth_rate_limits
-          WHERE bucket_key = ANY($1::varchar[])
-            AND locked_until_utc > now()`,
-        [keys],
-      );
-      return res.rows[0]?.locked_until ? new Date(res.rows[0].locked_until) : null;
-    });
-
-    if (lockedUntil) {
-      const retryAfterSeconds = Math.max(1, Math.ceil((lockedUntil.getTime() - Date.now()) / 1000));
-      throw new TooManyAttemptsException(retryAfterSeconds);
-    }
-  }
-
-  /**
-   * Atomically increments failed attempt counters in deterministic key order and sets cooldown
-   * once a bucket reaches its configured attempt budget.
-   */
-  private async recordRateLimitFailure(buckets: RateLimitBucket[]): Promise<void> {
+  private async reserveRateLimitAttempt(buckets: RateLimitBucket[]): Promise<void> {
     if (buckets.length === 0) return;
     const ordered = [...buckets].sort((a, b) => a.key.localeCompare(b.key));
-    await this.db.withPlatformTransaction(async (client) => {
+    const keys = ordered.map((b) => b.key);
+    const bucketByKey = new Map(ordered.map((b) => [b.key, b]));
+
+    const decision = await this.db.withPlatformTransaction(async (client) => {
       for (const b of ordered) {
         await client.query(
           `INSERT INTO auth_rate_limits
              (bucket_key, attempt_count, window_started_at_utc, locked_until_utc, updated_at_utc)
-           VALUES (
-             $1,
-             1,
-             now(),
-             CASE WHEN $2 <= 1 THEN now() + make_interval(secs => $4) ELSE NULL END,
-             now()
-           )
-           ON CONFLICT (bucket_key) DO UPDATE SET
-             attempt_count = CASE
-               WHEN auth_rate_limits.locked_until_utc IS NOT NULL AND auth_rate_limits.locked_until_utc <= now() THEN 1
-               WHEN auth_rate_limits.window_started_at_utc + make_interval(secs => $3) <= now() THEN 1
-               ELSE auth_rate_limits.attempt_count + 1
-             END,
-             window_started_at_utc = CASE
-               WHEN (auth_rate_limits.locked_until_utc IS NOT NULL AND auth_rate_limits.locked_until_utc <= now())
-                 OR (auth_rate_limits.window_started_at_utc + make_interval(secs => $3) <= now())
-                 THEN now()
-               ELSE auth_rate_limits.window_started_at_utc
-             END,
-             locked_until_utc = CASE
-               WHEN (
-                 CASE
-                   WHEN auth_rate_limits.locked_until_utc IS NOT NULL AND auth_rate_limits.locked_until_utc <= now() THEN 1
-                   WHEN auth_rate_limits.window_started_at_utc + make_interval(secs => $3) <= now() THEN 1
-                   ELSE auth_rate_limits.attempt_count + 1
-                 END
-               ) >= $2 THEN now() + make_interval(secs => $4)
-               ELSE auth_rate_limits.locked_until_utc
-             END,
-             updated_at_utc = now()`,
-          [b.key, b.maxAttempts, b.windowSeconds, b.lockoutSeconds],
+           VALUES ($1, 0, now(), NULL, now())
+           ON CONFLICT (bucket_key) DO NOTHING`,
+          [b.key],
+        );
+      }
+
+      const res = await client.query(
+        `SELECT bucket_key, attempt_count, window_started_at_utc, locked_until_utc, now() AS db_now
+           FROM auth_rate_limits
+          WHERE bucket_key = ANY($1::varchar[])
+          ORDER BY bucket_key
+            FOR UPDATE`,
+        [keys],
+      );
+
+      let maxBlockedMs = 0;
+      const nextStates: Array<{
+        key: string;
+        nextCount: number;
+        resetWindow: boolean;
+        lockSeconds: number | null;
+      }> = [];
+
+      for (const row of res.rows) {
+        const bucket = bucketByKey.get(row.bucket_key as string);
+        if (!bucket) continue;
+        const nowMs = new Date(row.db_now).getTime();
+        const lockedMs = row.locked_until_utc ? new Date(row.locked_until_utc).getTime() : null;
+        const windowStartMs = new Date(row.window_started_at_utc).getTime();
+
+        if (lockedMs !== null && lockedMs > nowMs) {
+          maxBlockedMs = Math.max(maxBlockedMs, lockedMs - nowMs);
+          continue;
+        }
+
+        const expired =
+          (lockedMs !== null && lockedMs <= nowMs) ||
+          windowStartMs + bucket.windowSeconds * 1000 <= nowMs;
+        const currentCount = expired ? 0 : Number(row.attempt_count);
+
+        if (currentCount >= bucket.maxAttempts) {
+          await client.query(
+            `UPDATE auth_rate_limits
+                SET locked_until_utc = now() + make_interval(secs => $2),
+                    updated_at_utc = now()
+              WHERE bucket_key = $1`,
+            [bucket.key, bucket.lockoutSeconds],
+          );
+          maxBlockedMs = Math.max(maxBlockedMs, bucket.lockoutSeconds * 1000);
+          continue;
+        }
+
+        const nextCount = currentCount + 1;
+        nextStates.push({
+          key: bucket.key,
+          nextCount,
+          resetWindow: expired || currentCount === 0,
+          lockSeconds: nextCount >= bucket.maxAttempts ? bucket.lockoutSeconds : null,
+        });
+      }
+
+      if (maxBlockedMs > 0) {
+        return {
+          allowed: false as const,
+          retryAfterSeconds: Math.max(1, Math.ceil(maxBlockedMs / 1000)),
+        };
+      }
+
+      for (const s of nextStates) {
+        await client.query(
+          `UPDATE auth_rate_limits
+              SET attempt_count = $2,
+                  window_started_at_utc = CASE WHEN $3 THEN now() ELSE window_started_at_utc END,
+                  locked_until_utc = CASE WHEN $4::int IS NOT NULL THEN now() + make_interval(secs => $4) ELSE NULL END,
+                  updated_at_utc = now()
+            WHERE bucket_key = $1`,
+          [s.key, s.nextCount, s.resetWindow, s.lockSeconds],
+        );
+      }
+
+      return { allowed: true as const };
+    });
+
+    if (!decision.allowed) {
+      throw new TooManyAttemptsException(decision.retryAfterSeconds);
+    }
+  }
+
+  /**
+   * Refunds 1 reserved unit (e.g., IP bucket on legitimate success, or step-1 MFA challenge).
+   * Uses the same deterministic `ORDER BY bucket_key FOR UPDATE` lock order as reservation.
+   */
+  private async refundRateLimitAttempt(buckets: RateLimitBucket[]): Promise<void> {
+    if (buckets.length === 0) return;
+    const ordered = [...buckets].sort((a, b) => a.key.localeCompare(b.key));
+    const keys = ordered.map((b) => b.key);
+    const bucketByKey = new Map(ordered.map((b) => [b.key, b]));
+
+    await this.db.withPlatformTransaction(async (client) => {
+      const res = await client.query(
+        `SELECT bucket_key, attempt_count
+           FROM auth_rate_limits
+          WHERE bucket_key = ANY($1::varchar[])
+          ORDER BY bucket_key
+            FOR UPDATE`,
+        [keys],
+      );
+      for (const row of res.rows) {
+        const bucket = bucketByKey.get(row.bucket_key as string);
+        if (!bucket) continue;
+        const nextCount = Math.max(0, Number(row.attempt_count) - 1);
+        await client.query(
+          `UPDATE auth_rate_limits
+              SET attempt_count = $2,
+                  locked_until_utc = CASE WHEN $2 < $3 THEN NULL ELSE locked_until_utc END,
+                  updated_at_utc = now()
+            WHERE bucket_key = $1`,
+          [bucket.key, nextCount, bucket.maxAttempts],
         );
       }
     });
   }
 
+  /**
+   * Resets account/session throttle buckets in place (never DELETEs rows mid-flight) on full auth success.
+   */
   private async clearRateLimitBuckets(keys: string[]): Promise<void> {
     if (keys.length === 0) return;
+    const orderedKeys = [...keys].sort();
     await this.db.withPlatformTransaction(async (client) => {
-      await client.query('DELETE FROM auth_rate_limits WHERE bucket_key = ANY($1::varchar[])', [keys]);
+      await client.query(
+        `SELECT bucket_key
+           FROM auth_rate_limits
+          WHERE bucket_key = ANY($1::varchar[])
+          ORDER BY bucket_key
+            FOR UPDATE`,
+        [orderedKeys],
+      );
+      await client.query(
+        `UPDATE auth_rate_limits
+            SET attempt_count = 0,
+                locked_until_utc = NULL,
+                window_started_at_utc = now(),
+                updated_at_utc = now()
+          WHERE bucket_key = ANY($1::varchar[])`,
+        [orderedKeys],
+      );
     });
   }
 
@@ -392,7 +481,7 @@ export class AuthService {
     requestId: string;
   }): Promise<LoginResult> {
     const rateBuckets = this.buildStaffLoginBuckets(params.tenantSlug, params.email, params.ipAddress);
-    await this.assertNotRateLimited(rateBuckets);
+    await this.reserveRateLimitAttempt(rateBuckets);
 
     // Resolve tenantSlug via narrow platform lookup so dpms_runtime needs zero access to tenants table
     const tenantId = await this.db.withPlatformTransaction(async (client) => {
@@ -402,7 +491,6 @@ export class AuthService {
 
     if (!tenantId) {
       await verifyAgainstDummyPassword(params.password);
-      await this.recordRateLimitFailure(rateBuckets);
       throw new UnauthorizedException({ code: 'INVALID_CREDENTIALS', message: 'Invalid credentials.' });
     }
 
@@ -586,24 +674,26 @@ export class AuthService {
     });
 
     if (outcome.kind === 'mfa_required') {
+      await this.refundRateLimitAttempt(rateBuckets);
       throw new UnauthorizedException({
         code: 'MFA_CHALLENGE_REQUIRED',
         message: 'TOTP or recovery code is required.',
       });
     }
     if (outcome.kind === 'invalid_mfa') {
-      await this.recordRateLimitFailure(rateBuckets);
       throw new UnauthorizedException({
         code: 'INVALID_MFA_CODE',
         message: 'Invalid or replayed MFA code.',
       });
     }
     if (outcome.kind !== 'ok') {
-      await this.recordRateLimitFailure(rateBuckets);
       throw new UnauthorizedException({ code: 'INVALID_CREDENTIALS', message: 'Invalid credentials.' });
     }
 
     await this.clearRateLimitBuckets([rateBuckets[0].key]);
+    if (rateBuckets.length > 1) {
+      await this.refundRateLimitAttempt(rateBuckets.slice(1));
+    }
     return outcome.result;
   }
 
@@ -616,7 +706,7 @@ export class AuthService {
     userAgent?: string;
   }): Promise<LoginResult> {
     const rateBuckets = this.buildPlatformLoginBuckets(params.email, params.ipAddress);
-    await this.assertNotRateLimited(rateBuckets);
+    await this.reserveRateLimitAttempt(rateBuckets);
 
     const outcome = await this.db.withPlatformTransaction(async (client) => {
       const accRes = await client.query(
@@ -736,24 +826,26 @@ export class AuthService {
     });
 
     if (outcome.kind === 'mfa_required') {
+      await this.refundRateLimitAttempt(rateBuckets);
       throw new UnauthorizedException({
         code: 'MFA_CHALLENGE_REQUIRED',
         message: 'TOTP or recovery code is required.',
       });
     }
     if (outcome.kind === 'invalid_mfa') {
-      await this.recordRateLimitFailure(rateBuckets);
       throw new UnauthorizedException({
         code: 'INVALID_MFA_CODE',
         message: 'Invalid or replayed MFA code.',
       });
     }
     if (outcome.kind !== 'ok') {
-      await this.recordRateLimitFailure(rateBuckets);
       throw new UnauthorizedException({ code: 'INVALID_CREDENTIALS', message: 'Invalid credentials.' });
     }
 
     await this.clearRateLimitBuckets([rateBuckets[0].key]);
+    if (rateBuckets.length > 1) {
+      await this.refundRateLimitAttempt(rateBuckets.slice(1));
+    }
     return outcome.result;
   }
 
@@ -1195,7 +1287,7 @@ export class AuthService {
     meta?: { ipAddress?: string; userAgent?: string },
   ): Promise<MfaActivationResult> {
     const rateBuckets = this.buildMfaVerifyBuckets(principal, meta?.ipAddress);
-    await this.assertNotRateLimited(rateBuckets);
+    await this.reserveRateLimitAttempt(rateBuckets);
 
     const recoveryPairs = generateRecoveryCodes(8);
 
@@ -1342,11 +1434,13 @@ export class AuthService {
         });
       }
       if (outcome.kind === 'invalid_mfa') {
-        await this.recordRateLimitFailure(rateBuckets);
         throw new UnauthorizedException({ code: 'INVALID_MFA_CODE', message: 'Invalid or replayed TOTP code.' });
       }
 
       await this.clearRateLimitBuckets([rateBuckets[0].key, rateBuckets[1].key]);
+      if (rateBuckets.length > 2) {
+        await this.refundRateLimitAttempt(rateBuckets.slice(2));
+      }
       return outcome.result;
     }
 
@@ -1524,11 +1618,13 @@ export class AuthService {
       });
     }
     if (outcome.kind === 'invalid_mfa') {
-      await this.recordRateLimitFailure(rateBuckets);
       throw new UnauthorizedException({ code: 'INVALID_MFA_CODE', message: 'Invalid or replayed TOTP code.' });
     }
 
     await this.clearRateLimitBuckets([rateBuckets[0].key, rateBuckets[1].key]);
+    if (rateBuckets.length > 2) {
+      await this.refundRateLimitAttempt(rateBuckets.slice(2));
+    }
     return outcome.result;
   }
 }
