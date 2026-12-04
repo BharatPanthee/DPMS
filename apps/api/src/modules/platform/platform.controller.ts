@@ -2,6 +2,8 @@ import {
   BadRequestException,
   Body,
   Controller,
+  Get,
+  NotFoundException,
   Param,
   Patch,
   Post,
@@ -18,6 +20,7 @@ import {
 } from '../../common/guards/access-control.guard';
 import { OutboxService } from '../../common/outbox/outbox.service';
 import { AuditService } from '../audit/audit.service';
+import { UsageMeterService } from '../usage/usage-meter.service';
 import { validateLicenseQuotaDowngrade } from './license-downgrade.validator';
 
 const provisionTenantSchema = z.object({
@@ -41,6 +44,8 @@ const updateLicenseSchema = z.object({
   roleSeatLimits: z.record(z.enum(['CLINIC_OWNER_ADMIN', 'DENTIST_SPECIALIST', 'HYGIENIST', 'RECEPTIONIST']), z.number().int().min(0)).nullable().optional(),
   maxBranches: z.number().int().min(1).max(50).optional(),
   maxDentalChairs: z.number().int().min(1).max(100).optional(),
+  storageQuotaGb: z.number().int().min(1).max(10_000).optional(),
+  monthlySmsCredits: z.number().int().min(0).max(1_000_000).optional(),
   featureFlags: z.record(z.string(), z.boolean()).optional(),
   reason: z.string().min(3).max(500),
 });
@@ -58,7 +63,23 @@ export class PlatformController {
     private readonly entitlementCache: EntitlementCacheService,
     private readonly outbox: OutboxService,
     private readonly audit: AuditService,
+    private readonly usageMeters: UsageMeterService,
   ) {}
+
+  @Get(':id/license')
+  async getLicense(@Param('id') tenantId: string, @Req() req: AuthenticatedRequest) {
+    const ent = await this.entitlementCache.getEntitlements(tenantId);
+    if (!ent) {
+      throw new NotFoundException({ code: 'TENANT_NOT_FOUND', message: 'Tenant license not found.' });
+    }
+    return { data: ent, meta: { request_id: req.id || 'req-unknown' }, error: null };
+  }
+
+  @Get(':id/usage')
+  async getTenantUsage(@Param('id') tenantId: string, @Req() req: AuthenticatedRequest) {
+    const summary = await this.usageMeters.getTenantUsageSummary(tenantId);
+    return { data: summary, meta: { request_id: req.id || 'req-unknown' }, error: null };
+  }
 
   @Post()
   async provisionTenant(@Body() rawBody: unknown, @Req() req: AuthenticatedRequest) {
@@ -187,6 +208,8 @@ export class PlatformController {
       const nextRoleCaps = dto.roleSeatLimits !== undefined ? dto.roleSeatLimits : row.role_seat_limits;
       const nextMaxBranches = dto.maxBranches ?? Number(row.max_branches);
       const nextMaxChairs = dto.maxDentalChairs ?? Number(row.max_dental_chairs);
+      const nextStorageQuotaGb = dto.storageQuotaGb ?? Number(row.storage_quota_gb);
+      const nextMonthlySmsCredits = dto.monthlySmsCredits ?? Number(row.monthly_sms_credits);
 
       const [activeUsersRes, activeBranchesRes, activeChairsRes, activeRolesRes] = await Promise.all([
         client.query(
@@ -248,7 +271,9 @@ export class PlatformController {
                 role_seat_limits = $5,
                 max_branches = $6,
                 max_dental_chairs = $7,
-                feature_flags = $8,
+                storage_quota_gb = $8,
+                monthly_sms_credits = $9,
+                feature_flags = $10,
                 updated_at_utc = now()
           WHERE tenant_id = $1`,
         [
@@ -259,6 +284,8 @@ export class PlatformController {
           nextRoleCaps ? JSON.stringify(nextRoleCaps) : null,
           nextMaxBranches,
           nextMaxChairs,
+          nextStorageQuotaGb,
+          nextMonthlySmsCredits,
           JSON.stringify(nextFlags),
         ],
       );
@@ -269,7 +296,16 @@ export class PlatformController {
         [
           tenantId,
           nextVersion,
-          JSON.stringify({ nextStatus, nextMaxUsers, nextRoleCaps, nextMaxBranches, nextMaxChairs, nextFlags }),
+          JSON.stringify({
+            nextStatus,
+            nextMaxUsers,
+            nextRoleCaps,
+            nextMaxBranches,
+            nextMaxChairs,
+            nextStorageQuotaGb,
+            nextMonthlySmsCredits,
+            nextFlags,
+          }),
           dto.reason,
         ],
       );

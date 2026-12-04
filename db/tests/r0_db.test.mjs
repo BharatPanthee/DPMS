@@ -20,6 +20,9 @@ const { AuthService } = require('../../apps/api/dist/modules/auth/auth.service.j
 const { hashPassword, computeTotpForStep } = require('../../apps/api/dist/modules/auth/crypto.util.js');
 const { ObjectStorageService, loadObjectStorageConfig } = require('../../apps/api/dist/common/storage/object-storage.service.js');
 const { TenantBrandingService } = require('../../apps/api/dist/modules/tenant-settings/branding.service.js');
+const { UsageMeterService } = require('../../apps/api/dist/modules/usage/usage-meter.service.js');
+const { TenantTaxPrintService } = require('../../apps/api/dist/modules/tenant-settings/tax-print.service.js');
+const { EntitlementCacheService } = require('../../apps/api/dist/common/cache/entitlement-cache.service.js');
 
 const adminUrl = process.env.DATABASE_ADMIN_URL;
 const runtimeUrl = process.env.DATABASE_URL;
@@ -1147,6 +1150,232 @@ if (!adminUrl || !runtimeUrl) {
         (err) => err?.getStatus?.() === 403 && err?.getResponse?.()?.code === 'STORAGE_QUOTA_EXCEEDED',
       );
     } finally {
+      await dbService.onModuleDestroy();
+    }
+  });
+
+  test('US-P0-004 / FR-PLAT-01 & FR-COM-03: UsageMeterService enforces Unicode SMS billing, critical OTP reserve, 80%/95% alerts, unmetered channels, and retention-safe storage reclaim', async () => {
+    const dbService = new DatabaseService();
+    const usageService = new UsageMeterService(dbService, new AuditService());
+
+    try {
+      const t = await provisionTenant('usage-meters', 5);
+      // Configure small monthly SMS quota (100 credits -> 50 critical OTP reserve, 50 promotional ceiling)
+      await adminPool.query('UPDATE tenant_licenses SET monthly_sms_credits = 100 WHERE tenant_id = $1', [t.tenantId]);
+
+      // 1. Email & WhatsApp deep-links consume 0 SMS credits
+      const emailRes = await usageService.reserveSmsCredits({
+        tenantId: t.tenantId,
+        channel: 'EMAIL',
+        messageBody: 'Appointment confirmation email',
+        priorityClass: 'OPERATIONAL_CONFIRM',
+        requestId: 'req-email-unmetered',
+      });
+      assert.equal(emailRes.unmetered, true);
+      assert.equal(emailRes.billableSegments, 0);
+
+      // 2. Nepali Unicode multipart SMS (>70 chars) reserves & commits 2 billable segments
+      const nepaliMsg =
+        'नमस्ते! तपाईंको दाँतको अपोइन्टमेन्ट भोलि बिहान १० बजे छ। कृपया १५ मिनेट अगाडि क्लिनिकमा उपस्थित हुनुहोला। धन्यवाद!';
+      const smsRes = await usageService.reserveSmsCredits({
+        tenantId: t.tenantId,
+        channel: 'SMS',
+        messageBody: nepaliMsg,
+        priorityClass: 'OPERATIONAL_CONFIRM',
+        idempotencyKey: `sms-np-${crypto.randomUUID()}`,
+        requestId: 'req-sms-np',
+      });
+      assert.equal(smsRes.encoding, 'UCS_2_UNICODE');
+      assert.equal(smsRes.billableSegments, 2);
+      await usageService.commitSmsReservation({
+        tenantId: t.tenantId,
+        reservationId: smsRes.reservationId,
+        providerMessageRef: 'sparrow-msg-001',
+        billingPeriod: smsRes.billingPeriod,
+      });
+
+      // 3. Seed 48 more committed segments -> 50/100 used -> promotional recall SMS now blocked to protect 50-credit OTP reserve!
+      await withTenant(runtimePool, t.tenantId, (c) =>
+        c.query(
+          `INSERT INTO usage_events (tenant_id, meter_type, delta_quantity, source_ref, billing_period)
+           VALUES ($1, 'SMS_SEGMENTS', 48, 'seed-sms', $2)`,
+          [t.tenantId, smsRes.billingPeriod],
+        ),
+      );
+
+      await assert.rejects(
+        usageService.reserveSmsCredits({
+          tenantId: t.tenantId,
+          channel: 'SMS',
+          messageBody: '6-month dental recall promotion',
+          priorityClass: 'PROMOTIONAL_RECALL',
+          requestId: 'req-sms-promo-blocked',
+        }),
+        (err) => err?.getStatus?.() === 403 && err?.getResponse?.()?.code === 'SMS_PROMOTIONAL_RESERVE_PROTECTED',
+      );
+
+      // Critical OTP still succeeds within the protected reserve
+      const otpRes = await usageService.reserveSmsCredits({
+        tenantId: t.tenantId,
+        channel: 'SMS',
+        messageBody: 'Your DPMS OTP is 482910',
+        priorityClass: 'CRITICAL_OTP',
+        requestId: 'req-sms-otp-ok',
+      });
+      assert.equal(otpRes.billableSegments, 1);
+      await usageService.commitSmsReservation({
+        tenantId: t.tenantId,
+        reservationId: otpRes.reservationId,
+        providerMessageRef: 'sparrow-otp-001',
+        billingPeriod: otpRes.billingPeriod,
+      });
+
+      // 4. Push usage to 96/100 -> QUOTA_95_PERCENT warning on Owner Dashboard summary
+      await withTenant(runtimePool, t.tenantId, (c) =>
+        c.query(
+          `INSERT INTO usage_events (tenant_id, meter_type, delta_quantity, source_ref, billing_period)
+           VALUES ($1, 'SMS_SEGMENTS', 45, 'seed-sms-96', $2)`,
+          [t.tenantId, smsRes.billingPeriod],
+        ),
+      );
+      const summary = await usageService.getTenantUsageSummary(t.tenantId);
+      assert.equal(summary.sms.usedSegments, 96);
+      assert.equal(summary.sms.warning, 'QUOTA_95_PERCENT');
+      assert.deepEqual(summary.unmeteredChannels, ['EMAIL', 'WHATSAPP_DEEPLINK', 'VIBER_DEEPLINK']);
+
+      // 5. Storage reclaim respects active retention hold before allowing decrement
+      await withTenant(runtimePool, t.tenantId, (c) =>
+        c.query(
+          `INSERT INTO usage_events (tenant_id, meter_type, delta_quantity, source_ref, billing_period)
+           VALUES ($1, 'STORAGE_BYTES', 5000, 'rvg-001.png', $2)`,
+          [t.tenantId, smsRes.billingPeriod],
+        ),
+      );
+      await assert.rejects(
+        usageService.recordStorageReclaim({
+          tenantId: t.tenantId,
+          actorId: null,
+          bytesReclaimed: 2000,
+          sourceRef: 'rvg-001.png',
+          retentionHoldActive: true,
+          requestId: 'req-reclaim-blocked',
+        }),
+        (err) => err?.getStatus?.() === 403 && err?.getResponse?.()?.code === 'RETENTION_HOLD_ACTIVE',
+      );
+      await usageService.recordStorageReclaim({
+        tenantId: t.tenantId,
+        actorId: null,
+        bytesReclaimed: 2000,
+        sourceRef: 'rvg-001.png',
+        retentionHoldActive: false,
+        requestId: 'req-reclaim-ok',
+      });
+      const afterReclaim = await usageService.getTenantUsageSummary(t.tenantId);
+      assert.equal(afterReclaim.storage.usedBytes, 3000);
+    } finally {
+      await dbService.onModuleDestroy();
+    }
+  });
+
+  test('US-P0-009 / FR-PLAT-04: Effective-dated Nepal IRD tax profile enforces 9-digit PAN/VAT & D01/D02 gate, and per-branch Rx letterhead margins resolve with tenant fallback', async () => {
+    const dbService = new DatabaseService();
+    const taxPrint = new TenantTaxPrintService(dbService, new AuditService());
+
+    try {
+      const t = await provisionTenant('irdtax', 5);
+      const branch2Id = crypto.randomUUID();
+      await withTenant(runtimePool, t.tenantId, (c) =>
+        c.query(
+          'INSERT INTO branches (id, tenant_id, legal_entity_id, name, code) VALUES ($1,$2,$3,$4,$5)',
+          [branch2Id, t.tenantId, t.legalEntityId, 'Pokhara Branch', 'PKR'],
+        ),
+      );
+
+      // 1. VAT_13_PCT without a valid 9-digit PAN/VAT number is rejected
+      await assert.rejects(
+        taxPrint.updateTaxProfile({
+          tenantId: t.tenantId,
+          actorId: null,
+          legalName: 'Himalayan Smiles Pvt. Ltd.',
+          taxIdentifier: '12345',
+          taxMode: 'VAT_13_PCT',
+          requestId: 'req-bad-pan',
+        }),
+        (err) => err?.getStatus?.() === 400 && err?.getResponse?.()?.code === 'INVALID_PAN_VAT_NUMBER',
+      );
+
+      // 2. Valid 9-digit VAT profile persists to legal_entities + immutable settings v1 with PENDING_D01_D02_APPROVAL
+      const savedTax = await taxPrint.updateTaxProfile({
+        tenantId: t.tenantId,
+        actorId: null,
+        legalName: 'Himalayan Smiles Dental Pvt. Ltd.',
+        taxIdentifier: '301234567',
+        taxMode: 'VAT_13_PCT',
+        effectiveFromBsDate: '2083-04-01',
+        requestId: 'req-good-pan',
+      });
+      assert.equal(savedTax.settingsVersion, 1);
+      assert.equal(savedTax.taxProfile.taxProfileStatus, 'PENDING_D01_D02_APPROVAL');
+      assert.equal(savedTax.taxProfile.effectiveFromAdDate, '2026-07-17');
+
+      // 3. Per-branch letterhead margin override applies to Branch 2 while Main falls back to tenant defaults
+      const brPrint = await taxPrint.updateBranchPrintConfig({
+        tenantId: t.tenantId,
+        branchId: branch2Id,
+        actorId: null,
+        receiptPaperSize: 'A5_HALF_SHEET',
+        rxPrintMode: 'PREPRINTED_LETTERHEAD_OVERLAY',
+        rxPaperSize: 'A4',
+        letterheadTopMarginMm: 42,
+        letterheadBottomMarginMm: 25,
+        requestId: 'req-br-print',
+      });
+      assert.equal(brPrint.settingsVersion, 2);
+      assert.equal(brPrint.printLayout.cssVariables['--rx-top-margin-mm'], '42mm');
+      assert.equal(brPrint.printLayout.cssVariables['--rx-bottom-margin-mm'], '25mm');
+
+      const resolvedBranch2 = await taxPrint.getResolvedSettings(t.tenantId, branch2Id);
+      const resolvedMain = await taxPrint.getResolvedSettings(t.tenantId, t.branchId);
+      assert.equal(resolvedBranch2.printLayout.source, 'BRANCH_OVERRIDE');
+      assert.equal(resolvedBranch2.printLayout.letterheadTopMarginMm, 42);
+      assert.equal(resolvedMain.printLayout.source, 'TENANT_DEFAULT');
+      assert.equal(resolvedMain.printLayout.letterheadTopMarginMm, 38);
+      assert.equal(resolvedMain.taxProfile.taxIdentifier, '301234567');
+    } finally {
+      await dbService.onModuleDestroy();
+    }
+  });
+
+  test('US-P0-002 / FR-PLAT-03: Live seat & feature-flag upgrade refreshes Redis entitlement cache immediately without relogin', async () => {
+    const dbService = new DatabaseService();
+    const entitlementCache = new EntitlementCacheService(dbService);
+
+    try {
+      const t = await provisionTenant('liveupg', 5);
+      const v1 = await entitlementCache.getEntitlements(t.tenantId);
+      assert.ok(v1);
+      assert.equal(v1.licenseVersion, 1);
+      assert.equal(v1.maxActiveUsers, 5);
+      assert.equal(Boolean(v1.featureFlags.FEAT_EXTERNAL_LAB_PORTAL), false);
+
+      // Simulate live platform upgrade to 7 seats + FEAT_EXTERNAL_LAB_PORTAL enabled
+      await adminPool.query(
+        `UPDATE tenant_licenses
+            SET license_version = 2,
+                max_active_users = 7,
+                feature_flags = feature_flags || '{"FEAT_EXTERNAL_LAB_PORTAL": true}'::jsonb
+          WHERE tenant_id = $1`,
+        [t.tenantId],
+      );
+      await entitlementCache.invalidate(t.tenantId, 2);
+
+      const v2 = await entitlementCache.getEntitlements(t.tenantId);
+      assert.ok(v2);
+      assert.equal(v2.licenseVersion, 2);
+      assert.equal(v2.maxActiveUsers, 7);
+      assert.equal(v2.featureFlags.FEAT_EXTERNAL_LAB_PORTAL, true);
+    } finally {
+      await entitlementCache.onModuleDestroy();
       await dbService.onModuleDestroy();
     }
   });

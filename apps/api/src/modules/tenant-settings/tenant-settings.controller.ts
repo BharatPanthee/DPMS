@@ -6,6 +6,7 @@ import {
   ForbiddenException,
   Get,
   NotFoundException,
+  Param,
   Patch,
   Post,
   Query,
@@ -14,6 +15,7 @@ import {
 } from '@nestjs/common';
 import type { FastifyReply } from 'fastify';
 import { z } from 'zod';
+import { EntitlementCacheService } from '../../common/cache/entitlement-cache.service';
 import { DatabaseService } from '../../common/db/database.service';
 import { ObjectStorageService } from '../../common/storage/object-storage.service';
 import {
@@ -24,7 +26,9 @@ import {
   RequireRoles,
 } from '../../common/guards/access-control.guard';
 import { AuditService } from '../audit/audit.service';
+import { UsageMeterService } from '../usage/usage-meter.service';
 import { TenantBrandingService } from './branding.service';
+import { TenantTaxPrintService } from './tax-print.service';
 
 const updateSettingsSchema = z.object({
   opdPrefix: z.string().regex(/^[A-Z0-9]{2,8}$/).optional(),
@@ -32,10 +36,29 @@ const updateSettingsSchema = z.object({
   defaultSlotMinutes: z.enum(['15', '20', '30']).or(z.number().int().min(10).max(120)).optional(),
   receiptPaperSize: z.enum(['80MM_THERMAL', 'A5_HALF_SHEET']).optional(),
   rxPrintMode: z.enum(['FULL_BRANDED_HEADER', 'PREPRINTED_LETTERHEAD_OVERLAY']).optional(),
+  rxPaperSize: z.enum(['A4', 'A5']).optional(),
   letterheadTopMarginMm: z.number().min(0).max(100).optional(),
   letterheadBottomMarginMm: z.number().min(0).max(100).optional(),
+  smsSenderId: z.string().regex(/^[A-Za-z0-9_-]{3,11}$/).optional(),
+  replyToEmail: z.string().email().max(160).optional(),
   confirmReminderLeadHours: z.number().int().min(1).max(72).optional(),
   unconfirmedAtRiskCutoffHours: z.number().int().min(1).max(24).optional(),
+});
+
+const updateTaxProfileSchema = z.object({
+  legalName: z.string().min(2).max(200),
+  taxIdentifier: z.string().regex(/^\d{9}$/).nullable().optional(),
+  taxMode: z.enum(['PAN_EXEMPT', 'VAT_13_PCT']),
+  effectiveFromBsDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  cbmsReportingStatus: z.enum(['NOT_REQUIRED', 'SANDBOX', 'PENDING_IRD_APPROVAL']).optional(),
+});
+
+const updateBranchPrintSchema = z.object({
+  receiptPaperSize: z.enum(['80MM_THERMAL', 'A5_HALF_SHEET']).optional(),
+  rxPrintMode: z.enum(['FULL_BRANDED_HEADER', 'PREPRINTED_LETTERHEAD_OVERLAY']).optional(),
+  rxPaperSize: z.enum(['A4', 'A5']).optional(),
+  letterheadTopMarginMm: z.number().min(0).max(100).optional(),
+  letterheadBottomMarginMm: z.number().min(0).max(100).optional(),
 });
 
 const brandingUploadSchema = z.object({
@@ -58,7 +81,136 @@ export class TenantSettingsController {
     private readonly audit: AuditService,
     private readonly branding: TenantBrandingService,
     private readonly storage: ObjectStorageService,
+    private readonly entitlementCache: EntitlementCacheService,
+    private readonly usageMeters: UsageMeterService,
+    private readonly taxPrint: TenantTaxPrintService,
   ) {}
+
+  /**
+   * Live per-tenant entitlements endpoint (US-P0-002 / #4).
+   * Allows active PWA sessions to refresh seat caps & feature flags immediately without relogin.
+   */
+  @Get('entitlements')
+  async getEntitlements(
+    @Req() req: AuthenticatedRequest,
+    @Res({ passthrough: true }) reply: FastifyReply,
+  ) {
+    const tenantId = req.principal?.tenantId;
+    if (!tenantId) {
+      throw new ForbiddenException({ code: 'TENANT_CONTEXT_REQUIRED', message: 'Tenant context missing.' });
+    }
+    const ent = await this.entitlementCache.getEntitlements(tenantId);
+    if (!ent) {
+      throw new NotFoundException({ code: 'LICENSE_MISSING', message: 'Tenant license not found.' });
+    }
+    reply
+      .header('Cache-Control', 'no-store')
+      .header('X-DPMS-License-Version', String(ent.licenseVersion));
+    return { data: ent, meta: { request_id: req.id || 'req-unknown' }, error: null };
+  }
+
+  /**
+   * Owner Dashboard consumable usage meters endpoint (US-P0-004 / #6).
+   */
+  @Get('usage')
+  @RequireRoles('CLINIC_OWNER_ADMIN')
+  @RequireMfa()
+  async getUsageSummary(
+    @Req() req: AuthenticatedRequest,
+    @Res({ passthrough: true }) reply: FastifyReply,
+  ) {
+    const tenantId = req.principal?.tenantId;
+    if (!tenantId) {
+      throw new ForbiddenException({ code: 'TENANT_CONTEXT_REQUIRED', message: 'Tenant context missing.' });
+    }
+    reply.header('Cache-Control', 'no-store');
+    const summary = await this.usageMeters.getTenantUsageSummary(tenantId);
+    return { data: summary, meta: { request_id: req.id || 'req-unknown' }, error: null };
+  }
+
+  /**
+   * Resolved clinic operational, IRD tax profile, and per-branch print alignment settings (US-P0-008/009 / #14).
+   */
+  @Get('settings')
+  @RequireFeature('FEAT_CORE_PMS_5WAY_LOOKUP', 'HISTORICAL_READ_EXPORT')
+  async getSettings(
+    @Query('branchId') branchId: string | undefined,
+    @Req() req: AuthenticatedRequest,
+    @Res({ passthrough: true }) reply: FastifyReply,
+  ) {
+    const tenantId = req.principal?.tenantId;
+    if (!tenantId) {
+      throw new ForbiddenException({ code: 'TENANT_CONTEXT_REQUIRED', message: 'Tenant context missing.' });
+    }
+    if (branchId && !uuidSchema.safeParse(branchId).success) {
+      throw new BadRequestException({ code: 'VALIDATION_ERROR', message: 'Invalid branchId UUID.' });
+    }
+    reply.header('Cache-Control', 'no-store');
+    const data = await this.taxPrint.getResolvedSettings(tenantId, branchId);
+    return { data, meta: { request_id: req.id || 'req-unknown' }, error: null };
+  }
+
+  @Patch('tax-profile')
+  @RequireRoles('CLINIC_OWNER_ADMIN')
+  @RequireMfa()
+  @RequireFeature('FEAT_CORE_PMS_5WAY_LOOKUP', 'NEW_WORK')
+  async updateTaxProfile(@Body() rawBody: unknown, @Req() req: AuthenticatedRequest) {
+    const tenantId = req.principal?.tenantId;
+    if (!tenantId) {
+      throw new ForbiddenException({ code: 'TENANT_CONTEXT_REQUIRED', message: 'Tenant context missing.' });
+    }
+    const parsed = updateTaxProfileSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new BadRequestException({
+        code: 'VALIDATION_ERROR',
+        message: 'Invalid IRD tax profile payload.',
+        details: parsed.error.flatten(),
+      });
+    }
+    const requestId = req.id || 'req-unknown';
+    const data = await this.taxPrint.updateTaxProfile({
+      tenantId,
+      actorId: req.principal?.principalId ?? null,
+      ...parsed.data,
+      requestId,
+    });
+    return { data, meta: { request_id: requestId }, error: null };
+  }
+
+  @Patch('branches/:branchId/print-config')
+  @RequireRoles('CLINIC_OWNER_ADMIN')
+  @RequireMfa()
+  @RequireFeature('FEAT_CORE_PMS_5WAY_LOOKUP', 'NEW_WORK')
+  async updateBranchPrintConfig(
+    @Param('branchId') branchId: string,
+    @Body() rawBody: unknown,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    const tenantId = req.principal?.tenantId;
+    if (!tenantId) {
+      throw new ForbiddenException({ code: 'TENANT_CONTEXT_REQUIRED', message: 'Tenant context missing.' });
+    }
+    if (!uuidSchema.safeParse(branchId).success) {
+      throw new BadRequestException({ code: 'VALIDATION_ERROR', message: 'Invalid branchId UUID.' });
+    }
+    const parsed = updateBranchPrintSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new BadRequestException({
+        code: 'VALIDATION_ERROR',
+        message: 'Invalid branch print configuration payload.',
+        details: parsed.error.flatten(),
+      });
+    }
+    const requestId = req.id || 'req-unknown';
+    const data = await this.taxPrint.updateBranchPrintConfig({
+      tenantId,
+      branchId,
+      actorId: req.principal?.principalId ?? null,
+      ...parsed.data,
+      requestId,
+    });
+    return { data, meta: { request_id: requestId }, error: null };
+  }
 
   @Get('branding')
   @RequireFeature('FEAT_CORE_PMS_5WAY_LOOKUP', 'HISTORICAL_READ_EXPORT')

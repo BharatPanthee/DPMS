@@ -13,7 +13,9 @@ import { HealthController } from './modules/health/health.controller';
 import { PlatformController } from './modules/platform/platform.controller';
 import { StaffController } from './modules/staff/staff.controller';
 import { TenantBrandingService } from './modules/tenant-settings/branding.service';
+import { TenantTaxPrintService } from './modules/tenant-settings/tax-print.service';
 import { TenantSettingsController } from './modules/tenant-settings/tenant-settings.controller';
+import { UsageMeterService } from './modules/usage/usage-meter.service';
 
 @Module({
   controllers: [
@@ -32,6 +34,8 @@ import { TenantSettingsController } from './modules/tenant-settings/tenant-setti
     AuditService,
     AuthService,
     TenantBrandingService,
+    TenantTaxPrintService,
+    UsageMeterService,
     {
       provide: APP_GUARD,
       useClass: AccessControlGuard,

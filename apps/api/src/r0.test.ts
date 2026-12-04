@@ -15,6 +15,11 @@ import {
   signAwsV4PresignedGet,
 } from './common/storage/object-storage.service';
 import {
+  calculateBillableSmsSegments,
+  computeCriticalSmsReserve,
+  computeQuotaWarning,
+} from './modules/usage/usage-meter.service';
+import {
   computeTotpForStep,
   decryptMfaSecret,
   encryptMfaSecret,
@@ -158,6 +163,40 @@ test('SECURITY-AND-OFFLINE §8 / US-P0-013: ObjectStorageService clamps presigne
   assert.equal(storage.verifyLocalDownloadSignature(key, exp, sig), true);
   assert.equal(storage.verifyLocalDownloadSignature(key, exp, `${sig.slice(0, -1)}X`), false);
   assert.equal(storage.verifyLocalDownloadSignature(key, exp, sig, (exp + 10) * 1000), false);
+});
+
+test('US-P0-004 / FR-COM-03: SMS segment calculator counts GSM-7 & Nepali Unicode multipart accurately and leaves email/WhatsApp unmetered', () => {
+  // GSM-7 single & multipart
+  assert.deepEqual(calculateBillableSmsSegments('Your dental visit is confirmed for tomorrow at 10 AM.', 'SMS'), {
+    encoding: 'GSM_7',
+    billableSegments: 1,
+    charUnits: 53,
+  });
+  assert.equal(calculateBillableSmsSegments('A'.repeat(160), 'SMS').billableSegments, 1);
+  assert.equal(calculateBillableSmsSegments('A'.repeat(161), 'SMS').billableSegments, 2);
+
+  // Nepali Devanagari Unicode (UCS-2): 70 single / 67 multipart
+  const nepaliShort = 'नमस्ते! तपाईंको दाँतको अपोइन्टमेन्ट भोलि बिहान १० बजे छ।';
+  const shortCalc = calculateBillableSmsSegments(nepaliShort, 'SMS');
+  assert.equal(shortCalc.encoding, 'UCS_2_UNICODE');
+  assert.equal(shortCalc.billableSegments, 1);
+
+  const nepaliLong = `${nepaliShort} कृपया १५ मिनेट अगाडि क्लिनिकमा उपस्थित हुनुहोला। धन्यवाद!`;
+  const longCalc = calculateBillableSmsSegments(nepaliLong, 'SMS');
+  assert.equal(longCalc.encoding, 'UCS_2_UNICODE');
+  assert.equal(longCalc.billableSegments, 2);
+
+  // Email and WhatsApp / Viber deep-links are strictly unmetered (0 SMS credits)
+  assert.equal(calculateBillableSmsSegments(nepaliLong, 'EMAIL').billableSegments, 0);
+  assert.equal(calculateBillableSmsSegments(nepaliLong, 'WHATSAPP_DEEPLINK').billableSegments, 0);
+  assert.equal(calculateBillableSmsSegments(nepaliLong, 'VIBER_DEEPLINK').billableSegments, 0);
+
+  // Soft-threshold warnings (80% / 95%) & critical OTP reserve
+  assert.equal(computeQuotaWarning(790, 1000).warning, null);
+  assert.equal(computeQuotaWarning(800, 1000).warning, 'QUOTA_80_PERCENT');
+  assert.equal(computeQuotaWarning(950, 1000).warning, 'QUOTA_95_PERCENT');
+  assert.equal(computeCriticalSmsReserve(1000), 100);
+  assert.equal(computeCriticalSmsReserve(200), 50);
 });
 
 test('Idempotency request fingerprint is canonical regardless of JSON key ordering', () => {

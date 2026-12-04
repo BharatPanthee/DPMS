@@ -41,16 +41,32 @@ export class EntitlementCacheService implements OnModuleDestroy {
     return authoritative;
   }
 
-  async invalidate(tenantId: string, licenseVersion: number): Promise<void> {
+  async invalidate(tenantId: string, licenseVersion: number): Promise<TenantEntitlements | null> {
     try {
       await this.redis.del(this.cacheKey(tenantId));
+    } catch {
+      // Non-fatal: DB remains authoritative
+    }
+
+    // Warm-refresh cache immediately so active reads converge within < 1s without thundering herd
+    const refreshed = await this.loadFromDatabase(tenantId);
+    if (refreshed) {
+      await this.cacheEntitlements(refreshed);
+    }
+
+    try {
       await this.redis.publish(
         ENTITLEMENT_INVALIDATION_CHANNEL,
-        JSON.stringify({ tenantId, licenseVersion, invalidatedAt: new Date().toISOString() }),
+        JSON.stringify({
+          tenantId,
+          licenseVersion: refreshed?.licenseVersion ?? licenseVersion,
+          invalidatedAt: new Date().toISOString(),
+        }),
       );
     } catch {
       // Non-fatal: TTL + DB authority guarantees convergence
     }
+    return refreshed;
   }
 
   async ping(): Promise<boolean> {
