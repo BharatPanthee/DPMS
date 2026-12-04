@@ -12,6 +12,7 @@ import { DatabaseService } from '../../common/db/database.service';
 import {
   AuthenticatedRequest,
   RequireFeature,
+  RequireMfa,
   RequireRoles,
 } from '../../common/guards/access-control.guard';
 import { AuditService } from '../audit/audit.service';
@@ -41,6 +42,7 @@ const brandingUploadSchema = z.object({
  */
 @Controller('tenant')
 @RequireRoles('CLINIC_OWNER_ADMIN')
+@RequireMfa()
 export class TenantSettingsController {
   constructor(
     private readonly db: DatabaseService,

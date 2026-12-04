@@ -11,6 +11,7 @@ import { DatabaseService } from '../../common/db/database.service';
 import {
   AuthenticatedRequest,
   RequireFeature,
+  RequireMfa,
   RequireRoles,
 } from '../../common/guards/access-control.guard';
 import { OutboxService } from '../../common/outbox/outbox.service';
@@ -22,6 +23,7 @@ import { AuditService } from '../audit/audit.service';
  */
 @Controller('staff')
 @RequireRoles('CLINIC_OWNER_ADMIN')
+@RequireMfa()
 export class StaffController {
   constructor(
     private readonly db: DatabaseService,
