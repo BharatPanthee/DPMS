@@ -53,6 +53,7 @@ export interface LocalDraftRecord {
   entityType: 'ENCOUNTER_DRAFT' | 'VITALS_DRAFT' | 'CHART_DRAFT' | 'PROFORMA_DRAFT';
   entityId: string;
   baseVersion: number;
+  lastMutationUuid?: string;
   payloadJson: string;
   syncState: DraftSyncState;
   addendumToDraftId?: string;

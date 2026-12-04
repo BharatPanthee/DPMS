@@ -31,6 +31,7 @@ import {
 } from './offline/syncQueue';
 import {
   PersistedWorkstationBinding,
+  isWorkstationBindingActive,
   loadWorkstationBinding,
   resolveOfflineDbNamespace,
   saveWorkstationBinding,
@@ -124,8 +125,11 @@ export function App() {
     workstationBinding && workstationBinding.tenantId === activeTenantId
       ? workstationBinding
       : loadWorkstationBinding(activeTenantId);
-  const boundDeviceId = effectiveBinding?.deviceId ?? null;
-  const activeDeviceId = boundDeviceId || WORKSTATION_DEVICE_ID;
+  // Separate local DB identity (retained on expiry for draft recovery) from active authorization
+  const activeBinding = isWorkstationBindingActive(effectiveBinding) ? effectiveBinding : null;
+  const workstationBindingExpired = Boolean(effectiveBinding && !activeBinding);
+  const boundDeviceId = activeBinding?.deviceId ?? null;
+  const activeDeviceId = activeBinding?.deviceId || effectiveBinding?.deviceId || WORKSTATION_DEVICE_ID;
   const activeLeaseScope = useMemo(
     () =>
       principal?.tenantId && activeBranchId && boundDeviceId
@@ -172,9 +176,12 @@ export function App() {
     void refreshLocalQueue();
   }, [refreshLocalQueue]);
 
-  // Restore and cryptographically verify any persisted offline lease for this bound workstation & actor
+  // Restore and cryptographically verify any persisted offline lease ONLY while workstation binding is active
   useEffect(() => {
-    if (!activeLeaseScope || !effectiveBinding) {
+    if (!activeLeaseScope || !activeBinding) {
+      if (workstationBindingExpired) {
+        setOfflineLease(null, false);
+      }
       return;
     }
     let cancelled = false;
@@ -195,7 +202,7 @@ export function App() {
           const check = await verifyOfflineLease(
             candidate,
             activeLeaseScope,
-            effectiveBinding.leasePublicKeyJwk,
+            activeBinding.leasePublicKeyJwk,
           );
           if (check.valid && !cancelled) {
             setOfflineLease(candidate, true);
@@ -207,7 +214,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [offlineDb, activeLeaseScope, effectiveBinding, setOfflineLease]);
+  }, [offlineDb, activeLeaseScope, activeBinding, workstationBindingExpired, setOfflineLease]);
 
   // Load cached branding snapshot from IndexedDB when offline or before server fetch
   useEffect(() => {
@@ -478,22 +485,24 @@ export function App() {
       return;
     }
     try {
-      let binding = effectiveBinding;
+      let binding = activeBinding;
       if (!binding || binding.branchId !== activeBranchId) {
         const bound = await clinicApi.bindWorkstationDevice(accessToken, {
           branchId: activeBranchId,
           deviceName: 'Clinic PWA Workstation',
         });
-        binding = {
+        // Preserve existing localDbNamespaceDeviceId so rebinding an expired workstation keeps saved drafts accessible
+        binding = saveWorkstationBinding({
           tenantId: principal.tenantId,
           branchId: bound.branchId,
           deviceId: bound.deviceId,
+          localDbNamespaceDeviceId:
+            effectiveBinding?.localDbNamespaceDeviceId || effectiveBinding?.deviceId || bound.deviceId,
           deviceName: bound.deviceName,
           deviceCredential: bound.deviceCredential,
           leasePublicKeyJwk: bound.leasePublicKeyJwk,
           expiresAtUtc: bound.expiresAtUtc,
-        };
-        saveWorkstationBinding(binding);
+        });
         setWorkstationBinding(binding);
       }
 
@@ -549,11 +558,11 @@ export function App() {
       const existingDraft = await offlineStorage.getDraft(existingDraftId);
       const nextBaseVersion = existingDraft ? existingDraft.baseVersion : 0;
 
-      const { command, draft } = await saveLocalDraftAndEnqueue({
+      const { command, draft, coalesced } = await saveLocalDraftAndEnqueue({
         storage: offlineStorage,
         isOnline,
-        offlineLease,
-        trustedLeasePublicKeyJwk: effectiveBinding?.leasePublicKeyJwk ?? null,
+        offlineLease: activeBinding ? offlineLease : null,
+        trustedLeasePublicKeyJwk: activeBinding?.leasePublicKeyJwk ?? null,
         tenantId: activeTenantId,
         branchId: activeBranchId || 'branch-main',
         deviceId: activeDeviceId,
@@ -572,7 +581,9 @@ export function App() {
       setOfflineFeedback(
         draft.addendumToDraftId
           ? `Saved addendum draft locally (${command.mutationUuid.slice(0, 8)}…) without overwriting prior clinician's draft.`
-          : `Saved locally to IndexedDB (0 ms) and queued idempotent command ${command.mutationUuid.slice(0, 8)}…`,
+          : coalesced
+            ? `Updated pending queued draft locally (${command.mutationUuid.slice(0, 8)}…) without creating a duplicate conflicting command.`
+            : `Saved locally to IndexedDB (0 ms) and queued idempotent command ${command.mutationUuid.slice(0, 8)}…`,
       );
     } catch (err) {
       setOfflineError(
@@ -923,10 +934,14 @@ export function App() {
                 <button
                   type="button"
                   className="dpms-btn-secondary"
-                  disabled={!isOnline || !accessToken || !activeBranchId || (!boundDeviceId && !isOwnerMfa)}
+                  disabled={!isOnline || !accessToken || !activeBranchId || (!activeBinding && !isOwnerMfa)}
                   onClick={() => void handleBindWorkstationAndLease()}
                 >
-                  {boundDeviceId ? 'Request Server Offline Lease' : 'Bind Workstation & Issue Lease'}
+                  {activeBinding
+                    ? 'Request Server Offline Lease'
+                    : workstationBindingExpired
+                      ? 'Rebind Expired Workstation & Issue Lease'
+                      : 'Bind Workstation & Issue Lease'}
                 </button>
                 <button
                   type="button"
@@ -938,6 +953,11 @@ export function App() {
                 </button>
               </div>
             </div>
+            {workstationBindingExpired && (
+              <p className="dpms-alert dpms-alert-warn" role="status">
+                Workstation binding expired — existing local drafts remain accessible for recovery, but Clinic Owner rebinding is required before issuing new offline leases.
+              </p>
+            )}
             {offlineFeedback && (
               <p className="dpms-alert dpms-alert-ok" role="status" aria-live="polite">
                 {offlineFeedback}

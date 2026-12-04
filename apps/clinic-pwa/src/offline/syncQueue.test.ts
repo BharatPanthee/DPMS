@@ -18,6 +18,8 @@ import {
 import {
   type KeyValueStorage,
   clearWorkstationBinding,
+  isWorkstationBindingActive,
+  loadActiveWorkstationBinding,
   loadWorkstationBinding,
   resolveOfflineDbNamespace,
   saveWorkstationBinding,
@@ -250,44 +252,283 @@ test('FR-PLAT-05 / P1 fix (ES256 Cryptographic Lease Verification): Rejects fabr
   );
 });
 
-test('P1 fix (Workstation Binding Persistence): Page reload restores persisted deviceId and opens the identical IndexedDB namespace', async () => {
+test('P1 fix (Workstation Binding Persistence & Expiry Recovery): Reload and expiry preserve IndexedDB namespace while rejecting expired authorization', async () => {
   const kv = makeMemoryKvStorage();
   const now = new Date('2026-12-04T12:00:00Z');
   const { publicKeyJwk } = await createTestEs256Signer();
 
-  const binding = {
-    tenantId: 'tenant-a',
-    branchId: 'branch-1',
-    deviceId: 'device-bound-uuid-001',
-    deviceName: 'Chair 1 iPad',
-    deviceCredential: 'workstation-secret-credential-0123456789abcdef',
-    leasePublicKeyJwk: publicKeyJwk,
-    expiresAtUtc: new Date(now.getTime() + 30 * 86400_000).toISOString(),
-  };
-
-  saveWorkstationBinding(binding, kv);
+  const binding = saveWorkstationBinding(
+    {
+      tenantId: 'tenant-a',
+      branchId: 'branch-1',
+      deviceId: 'device-bound-uuid-001',
+      deviceName: 'Chair 1 iPad',
+      deviceCredential: 'workstation-secret-credential-0123456789abcdef',
+      leasePublicKeyJwk: publicKeyJwk,
+      expiresAtUtc: new Date(now.getTime() + 30 * 86400_000).toISOString(),
+    },
+    kv,
+  );
   const nsBeforeReload = resolveOfflineDbNamespace('tenant-a', binding);
 
-  // Simulate full browser reload: fresh load from persistent storage before DB selection
-  const restored = loadWorkstationBinding('tenant-a', kv, now);
+  // 1. Normal reload restores identical namespace and active authorization
+  const restored = loadWorkstationBinding('tenant-a', kv);
   assert.ok(restored, 'Bound workstation identity must be restored after page reload');
-  assert.equal(restored.deviceId, binding.deviceId);
-  assert.equal(restored.deviceCredential, binding.deviceCredential);
-  assert.equal(
-    resolveOfflineDbNamespace('tenant-a', restored),
-    nsBeforeReload,
-    'Reloaded app must open the exact same IndexedDB namespace so drafts are never stranded',
-  );
+  assert.equal(isWorkstationBindingActive(restored, now), true);
+  assert.equal(loadActiveWorkstationBinding('tenant-a', kv, now)?.deviceId, binding.deviceId);
+  assert.equal(resolveOfflineDbNamespace('tenant-a', restored), nsBeforeReload);
 
   // Other tenants do not inherit tenant-a's workstation binding
-  assert.equal(loadWorkstationBinding('tenant-b', kv, now), null);
+  assert.equal(loadWorkstationBinding('tenant-b', kv), null);
 
-  // Expired binding is ignored
+  // 2. After expiry: authorization is REJECTED, yet local DB namespace is RETAINED so saved drafts are never stranded!
   const afterExpiry = new Date(now.getTime() + 31 * 86400_000);
-  assert.equal(loadWorkstationBinding('tenant-a', kv, afterExpiry), null);
+  assert.equal(isWorkstationBindingActive(restored, afterExpiry), false);
+  assert.equal(loadActiveWorkstationBinding('tenant-a', kv, afterExpiry), null);
+  const retainedIdentity = loadWorkstationBinding('tenant-a', kv);
+  assert.ok(retainedIdentity, 'Expired workstation identity must remain loadable for local draft recovery');
+  assert.equal(
+    resolveOfflineDbNamespace('tenant-a', retainedIdentity),
+    nsBeforeReload,
+    'Expired binding must NOT fall back to unbound-workstation namespace',
+  );
+
+  // 3. Rebinding with a new server deviceId preserves the original local DB namespace
+  const rebound = saveWorkstationBinding(
+    {
+      tenantId: 'tenant-a',
+      branchId: 'branch-1',
+      deviceId: 'device-bound-uuid-002',
+      deviceName: 'Chair 1 iPad (Rebound)',
+      deviceCredential: 'new-workstation-secret-credential-0123456789abcd',
+      leasePublicKeyJwk: publicKeyJwk,
+      expiresAtUtc: new Date(afterExpiry.getTime() + 30 * 86400_000).toISOString(),
+    },
+    kv,
+  );
+  assert.equal(rebound.deviceId, 'device-bound-uuid-002');
+  assert.equal(
+    resolveOfflineDbNamespace('tenant-a', rebound),
+    nsBeforeReload,
+    'Rebinding an expired workstation must preserve local IndexedDB namespace so old drafts stay accessible',
+  );
 
   clearWorkstationBinding('tenant-a', kv);
-  assert.equal(loadWorkstationBinding('tenant-a', kv, now), null);
+  assert.equal(loadWorkstationBinding('tenant-a', kv), null);
+});
+
+test('P1 fix (Repeated Offline Saves): Coalescing and dependent version chaining eliminate false self-conflicts', async () => {
+  const storage = new InMemoryOfflineStorageAdapter();
+  const t0 = new Date('2026-12-04T10:00:00Z');
+  const { publicKeyJwk, signLease } = await createTestEs256Signer();
+  const lease = await signLease(t0);
+
+  // Part A: Repeated saves of the same new draft (baseVersion: 0) coalesce into 1 pending command
+  const save1 = await saveLocalDraftAndEnqueue({
+    storage,
+    isOnline: false,
+    offlineLease: lease,
+    trustedLeasePublicKeyJwk: publicKeyJwk,
+    tenantId: 'tenant-1',
+    branchId: 'branch-1',
+    deviceId: 'chair-1',
+    authorId: 'doc-a',
+    entityType: 'ENCOUNTER_DRAFT',
+    entityId: 'enc-repeat',
+    baseVersion: 0,
+    operation: 'SAVE_UNSIGNED_ENCOUNTER_DRAFT',
+    payload: { note: 'Initial offline draft' },
+    now: t0,
+  });
+  const save2 = await saveLocalDraftAndEnqueue({
+    storage,
+    isOnline: false,
+    offlineLease: lease,
+    trustedLeasePublicKeyJwk: publicKeyJwk,
+    tenantId: 'tenant-1',
+    branchId: 'branch-1',
+    deviceId: 'chair-1',
+    authorId: 'doc-a',
+    entityType: 'ENCOUNTER_DRAFT',
+    entityId: 'enc-repeat',
+    baseVersion: 0,
+    operation: 'SAVE_UNSIGNED_ENCOUNTER_DRAFT',
+    payload: { note: 'Updated offline draft before reconnect' },
+    now: new Date(t0.getTime() + 5000),
+  });
+  assert.equal(save1.coalesced, false);
+  assert.equal(save2.coalesced, true);
+  assert.equal(save2.command.mutationUuid, save1.command.mutationUuid);
+  const queuedAfterRepeat = (await storage.listCommands('tenant-1')).filter((c) => c.status === 'QUEUED');
+  assert.equal(queuedAfterRepeat.length, 1, 'Repeated offline saves must coalesce into one pending command');
+
+  let strictServerVersion = 0;
+  let serverSavedNote = '';
+  const strictReplay = await replayQueuedCommands({
+    storage,
+    tenantId: 'tenant-1',
+    currentActorId: 'doc-a',
+    dispatch: async (cmd) => {
+      if (cmd.baseVersion !== strictServerVersion) {
+        return { status: 'CONFLICT', reason: `Version conflict: expected ${strictServerVersion}, got ${cmd.baseVersion}`, serverVersion: strictServerVersion };
+      }
+      strictServerVersion += 1;
+      serverSavedNote = JSON.parse(cmd.payloadJson).note;
+      return { status: 'APPLIED', serverVersion: strictServerVersion };
+    },
+  });
+  assert.equal(strictReplay.applied, 1);
+  assert.equal(strictReplay.conflicts, 0);
+  assert.equal(serverSavedNote, 'Updated offline draft before reconnect');
+
+  // Part B: Two separate non-coalesced commands both queued with baseVersion=0 chain serverVersion cleanly (0 -> 1 -> 2)
+  const storageChain = new InMemoryOfflineStorageAdapter();
+  await saveLocalDraftAndEnqueue({
+    storage: storageChain,
+    isOnline: false,
+    offlineLease: lease,
+    trustedLeasePublicKeyJwk: publicKeyJwk,
+    tenantId: 'tenant-1',
+    branchId: 'branch-1',
+    deviceId: 'chair-1',
+    authorId: 'doc-a',
+    entityType: 'ENCOUNTER_DRAFT',
+    entityId: 'enc-chain',
+    baseVersion: 0,
+    operation: 'SAVE_UNSIGNED_ENCOUNTER_DRAFT',
+    payload: { note: 'Step 1' },
+    coalesceQueued: false,
+    now: t0,
+  });
+  await saveLocalDraftAndEnqueue({
+    storage: storageChain,
+    isOnline: false,
+    offlineLease: lease,
+    trustedLeasePublicKeyJwk: publicKeyJwk,
+    tenantId: 'tenant-1',
+    branchId: 'branch-1',
+    deviceId: 'chair-1',
+    authorId: 'doc-a',
+    entityType: 'ENCOUNTER_DRAFT',
+    entityId: 'enc-chain',
+    baseVersion: 0,
+    operation: 'SAVE_UNSIGNED_ENCOUNTER_DRAFT',
+    payload: { note: 'Step 2' },
+    coalesceQueued: false,
+    now: new Date(t0.getTime() + 1000),
+  });
+  let chainServerVer = 0;
+  const seenBaseVersions: number[] = [];
+  const chainRes = await replayQueuedCommands({
+    storage: storageChain,
+    tenantId: 'tenant-1',
+    currentActorId: 'doc-a',
+    dispatch: async (cmd) => {
+      seenBaseVersions.push(cmd.baseVersion);
+      if (cmd.baseVersion !== chainServerVer) {
+        return { status: 'CONFLICT', reason: 'Version mismatch', serverVersion: chainServerVer };
+      }
+      chainServerVer += 1;
+      return { status: 'APPLIED', serverVersion: chainServerVer };
+    },
+  });
+  assert.deepEqual(seenBaseVersions, [0, 1], 'Dependent queued command must advance baseVersion from 0 to 1');
+  assert.equal(chainRes.applied, 2);
+  assert.equal(chainRes.conflicts, 0);
+});
+
+test('P1 fix (In-Flight Edit Preservation): Replay acknowledgement preserves edits made while request is in-flight and keeps draft LOCAL_ONLY until newer command syncs', async () => {
+  const storage = new InMemoryOfflineStorageAdapter();
+  const t0 = new Date('2026-12-04T11:00:00Z');
+  const { publicKeyJwk, signLease } = await createTestEs256Signer();
+  const lease = await signLease(t0);
+
+  const first = await saveLocalDraftAndEnqueue({
+    storage,
+    isOnline: false,
+    offlineLease: lease,
+    trustedLeasePublicKeyJwk: publicKeyJwk,
+    tenantId: 'tenant-1',
+    branchId: 'branch-1',
+    deviceId: 'chair-1',
+    authorId: 'doc-a',
+    entityType: 'ENCOUNTER_DRAFT',
+    entityId: 'enc-inflight',
+    baseVersion: 0,
+    operation: 'SAVE_UNSIGNED_ENCOUNTER_DRAFT',
+    payload: { note: 'First version sent over network' },
+    now: t0,
+  });
+
+  let serverVer = 0;
+  let secondMutationUuid = '';
+
+  // Replay #1: While cmd1 is IN_FLIGHT inside dispatch(), clinician saves a newer local edit!
+  const r1 = await replayQueuedCommands({
+    storage,
+    tenantId: 'tenant-1',
+    currentActorId: 'doc-a',
+    dispatch: async (cmd) => {
+      const editedDuringFlight = await saveLocalDraftAndEnqueue({
+        storage,
+        isOnline: false,
+        offlineLease: lease,
+        trustedLeasePublicKeyJwk: publicKeyJwk,
+        tenantId: 'tenant-1',
+        branchId: 'branch-1',
+        deviceId: 'chair-1',
+        authorId: 'doc-a',
+        entityType: 'ENCOUNTER_DRAFT',
+        entityId: 'enc-inflight',
+        baseVersion: 0,
+        operation: 'SAVE_UNSIGNED_ENCOUNTER_DRAFT',
+        payload: { note: 'Newer edit saved while request was in-flight' },
+        now: new Date(t0.getTime() + 2000),
+      });
+      secondMutationUuid = editedDuringFlight.command.mutationUuid;
+      assert.equal(cmd.baseVersion, serverVer);
+      serverVer += 1;
+      return { status: 'APPLIED', serverVersion: serverVer };
+    },
+  });
+  assert.equal(r1.applied, 1);
+
+  // Immediately after Replay #1: newer local edit MUST NOT be overwritten and MUST stay LOCAL_ONLY!
+  const draftAfterR1 = await storage.getDraft(first.draft.draftId);
+  assert.ok(draftAfterR1);
+  assert.equal(
+    JSON.parse(draftAfterR1.payloadJson).note,
+    'Newer edit saved while request was in-flight',
+    'Replay acknowledgement must NOT overwrite newer local edits with pre-dispatch snapshot',
+  );
+  assert.equal(draftAfterR1.syncState, 'LOCAL_ONLY', 'Draft with newer queued command must remain LOCAL_ONLY');
+  assert.equal(draftAfterR1.baseVersion, 1);
+
+  const queuedCmd2 = await storage.getCommand(secondMutationUuid);
+  assert.equal(queuedCmd2?.status, 'QUEUED');
+  assert.equal(queuedCmd2?.baseVersion, 1, 'Queued in-flight follow-up command must advance baseVersion to 1');
+
+  // Replay #2: Dispatches newer edit cleanly at baseVersion=1 -> advances server to v2 and marks SYNCHRONIZED
+  let finalServerNote = '';
+  const r2 = await replayQueuedCommands({
+    storage,
+    tenantId: 'tenant-1',
+    currentActorId: 'doc-a',
+    dispatch: async (cmd) => {
+      assert.equal(cmd.mutationUuid, secondMutationUuid);
+      assert.equal(cmd.baseVersion, 1);
+      serverVer += 1;
+      finalServerNote = JSON.parse(cmd.payloadJson).note;
+      return { status: 'APPLIED', serverVersion: serverVer };
+    },
+  });
+  assert.equal(r2.applied, 1);
+  assert.equal(r2.conflicts, 0);
+  assert.equal(finalServerNote, 'Newer edit saved while request was in-flight');
+
+  const draftAfterR2 = await storage.getDraft(first.draft.draftId);
+  assert.equal(draftAfterR2?.syncState, 'SYNCHRONIZED');
+  assert.equal(draftAfterR2?.baseVersion, 2);
 });
 
 test('P1 fix (Tax Form Tenant Reset): Dirty edits in Tenant A are cleared on logout/tenant switch and never overwrite Tenant B', () => {
@@ -433,6 +674,7 @@ test('P1 fix (Persistent Conflict Blocking): Unresolved conflict stays blocked a
     baseVersion: 1,
     operation: 'SAVE_UNSIGNED_ENCOUNTER_DRAFT',
     payload: { note: 'Step 2' },
+    coalesceQueued: false,
     now: new Date(t0.getTime() + 1000),
   });
   const okDraft = await saveLocalDraftAndEnqueue({
