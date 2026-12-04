@@ -1,4 +1,4 @@
-import type { AppRole } from '@dpms/shared';
+import type { AppRole, TenantEntitlements } from '@dpms/shared';
 
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000/api/v1').replace(/\/+$/, '');
 
@@ -43,6 +43,62 @@ export interface TenantBrandingState {
   storageUsedBytes: number;
   storageQuotaBytes: number;
   storageWarning: 'QUOTA_80_PERCENT' | 'QUOTA_95_PERCENT' | null;
+}
+
+export interface TenantUsageState {
+  tenantId: string;
+  billingPeriod: string;
+  billingTimezone: 'Asia/Kathmandu';
+  storage: {
+    usedBytes: number;
+    reservedBytes: number;
+    quotaBytes: number;
+    quotaGb: number;
+    utilizationPct: number;
+    warning: 'QUOTA_80_PERCENT' | 'QUOTA_95_PERCENT' | null;
+  };
+  sms: {
+    usedSegments: number;
+    reservedSegments: number;
+    monthlyQuota: number;
+    criticalReserveSegments: number;
+    utilizationPct: number;
+    warning: 'QUOTA_80_PERCENT' | 'QUOTA_95_PERCENT' | null;
+  };
+  unmeteredChannels: ReadonlyArray<'EMAIL' | 'WHATSAPP_DEEPLINK' | 'VIBER_DEEPLINK'>;
+}
+
+export interface TenantSettingsState {
+  settingsVersion: number;
+  settings: {
+    opdPrefix?: string;
+    calendarPrimaryMode?: 'BS_PRIMARY_DUAL' | 'AD_PRIMARY_DUAL';
+    smsSenderId?: string;
+    replyToEmail?: string;
+    confirmReminderLeadHours?: number;
+    unconfirmedAtRiskCutoffHours?: number;
+  };
+  taxProfile: {
+    legalName: string;
+    taxIdentifier: string | null;
+    taxMode: 'PAN_EXEMPT' | 'VAT_13_PCT';
+    taxProfileStatus: string;
+    effectiveFromBsDate: string;
+    effectiveFromAdDate: string;
+    cbmsReportingStatus: 'NOT_REQUIRED' | 'SANDBOX' | 'PENDING_IRD_APPROVAL';
+  };
+  printLayout: {
+    receiptPaperSize: '80MM_THERMAL' | 'A5_HALF_SHEET';
+    rxPrintMode: 'FULL_BRANDED_HEADER' | 'PREPRINTED_LETTERHEAD_OVERLAY';
+    rxPaperSize: 'A4' | 'A5';
+    letterheadTopMarginMm: number;
+    letterheadBottomMarginMm: number;
+    cssVariables: {
+      '--rx-top-margin-mm': string;
+      '--rx-bottom-margin-mm': string;
+    };
+    source: 'BRANCH_OVERRIDE' | 'TENANT_DEFAULT';
+  };
 }
 
 export class ApiClientError extends Error {
@@ -189,6 +245,68 @@ export const clinicApi = {
     return requestJson<{ settingsVersion: number }>(`/tenant/branding/logo${qs}`, {
       method: 'DELETE',
       accessToken,
+    });
+  },
+
+  fetchEntitlements(accessToken: string) {
+    return requestJson<TenantEntitlements>('/tenant/entitlements', {
+      method: 'GET',
+      accessToken,
+    });
+  },
+
+  fetchUsage(accessToken: string) {
+    return requestJson<TenantUsageState>('/tenant/usage', {
+      method: 'GET',
+      accessToken,
+    });
+  },
+
+  fetchSettings(accessToken: string, branchId?: string) {
+    const qs = branchId ? `?branchId=${encodeURIComponent(branchId)}` : '';
+    return requestJson<TenantSettingsState>(`/tenant/settings${qs}`, {
+      method: 'GET',
+      accessToken,
+    });
+  },
+
+  updateTaxProfile(
+    accessToken: string,
+    input: {
+      legalName: string;
+      taxIdentifier?: string | null;
+      taxMode: 'PAN_EXEMPT' | 'VAT_13_PCT';
+      effectiveFromBsDate?: string;
+    },
+  ) {
+    return requestJson<{ settingsVersion: number; taxProfile: TenantSettingsState['taxProfile'] }>(
+      '/tenant/tax-profile',
+      {
+        method: 'PATCH',
+        accessToken,
+        body: input,
+      },
+    );
+  },
+
+  updateSettings(
+    accessToken: string,
+    input: {
+      receiptPaperSize?: '80MM_THERMAL' | 'A5_HALF_SHEET';
+      rxPrintMode?: 'FULL_BRANDED_HEADER' | 'PREPRINTED_LETTERHEAD_OVERLAY';
+      rxPaperSize?: 'A4' | 'A5';
+      letterheadTopMarginMm?: number;
+      letterheadBottomMarginMm?: number;
+      smsSenderId?: string;
+      replyToEmail?: string;
+      confirmReminderLeadHours?: number;
+      unconfirmedAtRiskCutoffHours?: number;
+    },
+  ) {
+    return requestJson<{ settingsVersion: number }>('/tenant/settings', {
+      method: 'PATCH',
+      accessToken,
+      body: input,
     });
   },
 };

@@ -6,8 +6,15 @@ import {
   getNepalFiscalYearBs,
 } from '@dpms/bs-calendar';
 import { FEATURE_FLAGS, FeatureFlagKey } from '@dpms/shared';
-import { ApiClientError, clinicApi, resolveApiUrl } from './api/client';
+import {
+  ApiClientError,
+  TenantSettingsState,
+  TenantUsageState,
+  clinicApi,
+  resolveApiUrl,
+} from './api/client';
 import { BsAdDatePicker } from './components/BsAdDatePicker';
+import { TaxPrintAlignmentCard } from './components/TaxPrintAlignmentCard';
 import {
   DpmsOfflineDatabase,
   LocalDraftRecord,
@@ -51,6 +58,7 @@ export function App() {
     branding,
     setBranding,
     entitlements,
+    setEntitlements,
     offlineLease,
     setOfflineLease,
     canUseFeature,
@@ -81,10 +89,12 @@ export function App() {
   const [enrollTotp, setEnrollTotp] = useState('');
   const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null);
 
-  // Branding upload state
+  // Branding upload, usage meters & IRD tax/print settings state
   const [brandingMessage, setBrandingMessage] = useState<string | null>(null);
   const [brandingError, setBrandingError] = useState<string | null>(null);
   const [busyBranding, setBusyBranding] = useState(false);
+  const [usageSummary, setUsageSummary] = useState<TenantUsageState | null>(null);
+  const [tenantSettings, setTenantSettings] = useState<TenantSettingsState | null>(null);
 
   // Dual BS/AD date picker state
   const todayAd = getClinicBusinessDateAd(new Date());
@@ -160,21 +170,37 @@ export function App() {
   const loadLiveBranding = useCallback(
     async (token: string, tenantId: string) => {
       try {
-        const next = await clinicApi.fetchBranding(token);
-        setBranding(next);
-        await offlineDb.tenantSnapshots.put({
-          tenantId,
-          licenseVersion: entitlements?.licenseVersion ?? 1,
-          settingsVersion: next.settingsVersion,
-          entitlementsJson: JSON.stringify(entitlements ?? {}),
-          brandingJson: JSON.stringify(next),
-          cachedAtUtc: new Date().toISOString(),
-        });
+        const [nextEntitlements, nextBranding, nextSettings] = await Promise.all([
+          clinicApi.fetchEntitlements(token).catch(() => null),
+          clinicApi.fetchBranding(token).catch(() => null),
+          clinicApi.fetchSettings(token).catch(() => null),
+        ]);
+        if (nextEntitlements) {
+          setEntitlements(nextEntitlements);
+        }
+        if (nextSettings) {
+          setTenantSettings(nextSettings);
+        }
+        if (nextBranding) {
+          setBranding(nextBranding);
+          await offlineDb.tenantSnapshots.put({
+            tenantId,
+            licenseVersion: nextEntitlements?.licenseVersion ?? entitlements?.licenseVersion ?? 1,
+            settingsVersion: nextBranding.settingsVersion,
+            entitlementsJson: JSON.stringify(nextEntitlements ?? entitlements ?? {}),
+            brandingJson: JSON.stringify(nextBranding),
+            cachedAtUtc: new Date().toISOString(),
+          });
+        }
+        const nextUsage = await clinicApi.fetchUsage(token).catch(() => null);
+        if (nextUsage) {
+          setUsageSummary(nextUsage);
+        }
       } catch {
         // Retain cached snapshot if network/API is unreachable
       }
     },
-    [entitlements, offlineDb, setBranding],
+    [entitlements, offlineDb, setBranding, setEntitlements],
   );
 
   const handleStaffLogin = async (e: FormEvent) => {
@@ -813,9 +839,81 @@ export function App() {
             )}
           </article>
 
-          {/* Tenant Entitlements & Feature Flags */}
+          {/* Nepal IRD Tax Profile & Rx Letterhead Print Alignment (US-P0-009 / #14) */}
+          <TaxPrintAlignmentCard
+            accessToken={accessToken}
+            canEdit={isOwnerMfa}
+            isOnline={isOnline}
+            initialSettings={tenantSettings}
+            onSaved={setTenantSettings}
+          />
+
+          {/* Consumable Usage Meters: S3 Storage & Monthly SMS Credits (US-P0-004 / #6) */}
           <article className="dpms-card dpms-card-wide">
-            <h2>Per-Tenant Feature-Flag Matrix ({FEATURE_FLAGS.length} Flags)</h2>
+            <div className="dpms-card-head">
+              <h2>Consumable Usage Meters (US-P0-004 · S3 Storage & Monthly SMS Credits)</h2>
+              {accessToken && principal?.tenantId && (
+                <button
+                  type="button"
+                  className="dpms-btn-secondary"
+                  disabled={!isOnline}
+                  onClick={() => void loadLiveBranding(accessToken, principal.tenantId!)}
+                >
+                  Sync Live Entitlements & Meters
+                </button>
+              )}
+            </div>
+            <div className="dpms-field-row">
+              <div className="dpms-meter-box">
+                <div className="dpms-meter-head">
+                  <strong>S3 Storage Quota</strong>
+                  <span>
+                    {usageSummary
+                      ? `${usageSummary.storage.usedBytes.toLocaleString()} / ${usageSummary.storage.quotaGb} GB (${usageSummary.storage.utilizationPct}%)`
+                      : `0 / ${entitlements?.storageQuotaGb ?? 25} GB`}
+                  </span>
+                </div>
+                <progress
+                  max={100}
+                  value={Math.min(100, usageSummary?.storage.utilizationPct ?? 0)}
+                />
+                {usageSummary?.storage.warning && (
+                  <small className="pill pill-warn">{usageSummary.storage.warning}</small>
+                )}
+              </div>
+              <div className="dpms-meter-box">
+                <div className="dpms-meter-head">
+                  <strong>
+                    Monthly SMS Credits ({usageSummary?.billingPeriod ?? todayAd.slice(0, 7)} · Asia/Kathmandu)
+                  </strong>
+                  <span>
+                    {usageSummary
+                      ? `${usageSummary.sms.usedSegments} / ${usageSummary.sms.monthlyQuota} (${usageSummary.sms.utilizationPct}%)`
+                      : `0 / ${entitlements?.monthlySmsCredits ?? 1000}`}
+                  </span>
+                </div>
+                <progress
+                  max={100}
+                  value={Math.min(100, usageSummary?.sms.utilizationPct ?? 0)}
+                />
+                <small className="dpms-help">
+                  Critical OTP reserve: {usageSummary?.sms.criticalReserveSegments ?? 100} segments · Unmetered (0 SMS credits): Email, WhatsApp & Viber deep-links
+                </small>
+                {usageSummary?.sms.warning && (
+                  <small className="pill pill-warn">{usageSummary.sms.warning}</small>
+                )}
+              </div>
+            </div>
+          </article>
+
+          {/* Tenant Entitlements & Feature Flags (US-P0-002 / #4) */}
+          <article className="dpms-card dpms-card-wide">
+            <div className="dpms-card-head">
+              <h2>
+                Per-Tenant Feature-Flag Matrix ({FEATURE_FLAGS.length} Flags · License v
+                {entitlements?.licenseVersion ?? 1} · {entitlements?.licenseStatus ?? 'ACTIVE'})
+              </h2>
+            </div>
             <div className="flag-list">
               {FEATURE_FLAGS.map((flag) => {
                 const enabled = canUseFeature(flag, 'NEW_WORK');
