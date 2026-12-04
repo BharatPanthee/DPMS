@@ -5,13 +5,24 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import {
+  createECDH,
+  createHash,
+  createPrivateKey,
+  createPublicKey,
+  KeyObject,
+  randomBytes,
+  sign as cryptoSign,
+  timingSafeEqual,
+  verify as cryptoVerify,
+} from 'node:crypto';
 import { DatabaseService } from '../../common/db/database.service';
 import { IdempotencyService } from '../../common/idempotency/idempotency.service';
 import { AuditService } from '../audit/audit.service';
 
 /**
- * Server-Authoritative Offline Workstation Binding, Lease Issuance & Idempotent Command Replay
+ * Server-Authoritative Offline Workstation Binding, Proof-of-Possession Lease Issuance,
+ * ES256 Verifiable Signed Leases & Transactional Draft Replay
  * (FR-PLAT-05 / SECURITY-AND-OFFLINE.md §§4–7 / US-P0-011 / #18).
  */
 
@@ -29,6 +40,13 @@ export const ONLINE_ONLY_SERVER_OPERATIONS = new Set<string>([
   'ACTIVATE_STAFF_SEAT',
 ]);
 
+export interface OfflineLeasePublicJwk {
+  kty: 'EC';
+  crv: 'P-256';
+  x: string;
+  y: string;
+}
+
 export interface SignedOfflineLeasePayload {
   leaseId: string;
   tenantId: string;
@@ -42,20 +60,66 @@ export interface SignedOfflineLeasePayload {
   serverSignature: string;
 }
 
-function loadLeaseSigningKey(env: NodeJS.ProcessEnv = process.env): Buffer {
-  const isProd = env.NODE_ENV === 'production';
-  const raw = env.OFFLINE_LEASE_SIGNING_SECRET || (isProd ? '' : 'dpms-local-dev-offline-lease-key');
-  if (isProd && raw.length < 32) {
-    throw new Error('OFFLINE_LEASE_SIGNING_SECRET (>= 32 chars) is required in production.');
-  }
-  return createHash('sha256').update(raw).digest();
+export interface LeaseKeypair {
+  privateKey: KeyObject;
+  publicKey: KeyObject;
+  publicJwk: OfflineLeasePublicJwk;
 }
 
-export function signOfflineLease(
+class AuthorReviewRequiredError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'AuthorReviewRequiredError';
+  }
+}
+
+export function loadLeaseKeypair(env: NodeJS.ProcessEnv = process.env): LeaseKeypair {
+  const isProd = env.NODE_ENV === 'production';
+  const pem = env.OFFLINE_LEASE_SIGNING_PRIVATE_KEY_PEM?.trim();
+  if (pem) {
+    const privateKey = createPrivateKey(pem);
+    const publicKey = createPublicKey(privateKey);
+    const exported = publicKey.export({ format: 'jwk' }) as Record<string, unknown>;
+    if (exported.kty !== 'EC' || exported.crv !== 'P-256' || typeof exported.x !== 'string' || typeof exported.y !== 'string') {
+      throw new Error('OFFLINE_LEASE_SIGNING_PRIVATE_KEY_PEM must be an EC P-256 private key.');
+    }
+    return {
+      privateKey,
+      publicKey,
+      publicJwk: { kty: 'EC', crv: 'P-256', x: exported.x, y: exported.y },
+    };
+  }
+
+  const rawSecret = env.OFFLINE_LEASE_SIGNING_SECRET || (isProd ? '' : 'dpms-local-dev-offline-lease-key');
+  if (isProd && rawSecret.length < 32) {
+    throw new Error(
+      'OFFLINE_LEASE_SIGNING_PRIVATE_KEY_PEM or OFFLINE_LEASE_SIGNING_SECRET (>= 32 chars) is required in production.',
+    );
+  }
+
+  // Derive a deterministic valid P-256 scalar (1 <= d < n) from secret material
+  const seed = createHash('sha256').update(`dpms-es256-lease-key:${rawSecret}`).digest();
+  seed[0] &= 0x7f; // Guarantees scalar < 2^255 < P-256 curve order n
+  if (seed.every((b) => b === 0)) {
+    seed[31] = 1;
+  }
+  const ecdh = createECDH('prime256v1');
+  ecdh.setPrivateKey(seed);
+  const pubUncompressed = ecdh.getPublicKey(); // 0x04 || x(32) || y(32)
+  const x = pubUncompressed.subarray(1, 33).toString('base64url');
+  const y = pubUncompressed.subarray(33, 65).toString('base64url');
+  const d = seed.toString('base64url');
+
+  const publicJwk: OfflineLeasePublicJwk = { kty: 'EC', crv: 'P-256', x, y };
+  const privateKey = createPrivateKey({ key: { ...publicJwk, d }, format: 'jwk' });
+  const publicKey = createPublicKey(privateKey);
+  return { privateKey, publicKey, publicJwk };
+}
+
+export function canonicalizeOfflineLease(
   lease: Omit<SignedOfflineLeasePayload, 'serverSignature'>,
-  signingKey: Buffer,
 ): string {
-  const canonical = [
+  return [
     lease.leaseId,
     lease.tenantId,
     lease.branchId,
@@ -66,34 +130,61 @@ export function signOfflineLease(
     lease.issuedAtUtc,
     lease.expiresAtUtc,
   ].join('|');
-  return createHmac('sha256', signingKey).update(canonical).digest('base64url');
+}
+
+export function signOfflineLease(
+  lease: Omit<SignedOfflineLeasePayload, 'serverSignature'>,
+  privateKey: KeyObject,
+): string {
+  const payload = Buffer.from(canonicalizeOfflineLease(lease), 'utf8');
+  return cryptoSign('sha256', payload, {
+    key: privateKey,
+    dsaEncoding: 'ieee-p1363',
+  }).toString('base64url');
 }
 
 export function verifyOfflineLeaseSignature(
   lease: SignedOfflineLeasePayload,
-  signingKey: Buffer,
+  publicKey: KeyObject,
 ): boolean {
-  const expected = signOfflineLease(lease, signingKey);
-  const a = Buffer.from(expected, 'utf8');
-  const b = Buffer.from(lease.serverSignature || '', 'utf8');
-  return a.length === b.length && timingSafeEqual(a, b);
+  if (!lease.serverSignature || typeof lease.serverSignature !== 'string') {
+    return false;
+  }
+  try {
+    const sigBuf = Buffer.from(lease.serverSignature, 'base64url');
+    if (sigBuf.length !== 64) {
+      return false;
+    }
+    const payload = Buffer.from(canonicalizeOfflineLease(lease), 'utf8');
+    return cryptoVerify('sha256', payload, { key: publicKey, dsaEncoding: 'ieee-p1363' }, sigBuf);
+  } catch {
+    return false;
+  }
+}
+
+function hashWorkstationCredential(rawCredential: string): string {
+  return createHash('sha256').update(rawCredential, 'utf8').digest('hex');
 }
 
 @Injectable()
 export class OfflineSyncService {
-  private readonly leaseSigningKey: Buffer;
+  private readonly leaseKeys: LeaseKeypair;
 
   constructor(
     private readonly db: DatabaseService,
     private readonly idempotency: IdempotencyService,
     private readonly audit: AuditService,
   ) {
-    this.leaseSigningKey = loadLeaseSigningKey();
+    this.leaseKeys = loadLeaseKeypair();
+  }
+
+  getLeasePublicKeyJwk(): OfflineLeasePublicJwk {
+    return { ...this.leaseKeys.publicJwk };
   }
 
   /**
    * Registers a managed clinic workstation device (Owner + MFA required per SECURITY-AND-OFFLINE.md §4).
-   * Binding expires after 30 days and can be revoked immediately online.
+   * Returns a one-time high-entropy `deviceCredential`; server stores only SHA-256(deviceCredential).
    */
   async bindWorkstationDevice(params: {
     tenantId: string;
@@ -103,8 +194,8 @@ export class OfflineSyncService {
     boundById: string;
     requestId: string;
   }) {
-    const rawDeviceKey = randomBytes(32).toString('base64url');
-    const deviceKeyHash = createHash('sha256').update(rawDeviceKey).digest('hex');
+    const deviceCredential = randomBytes(32).toString('base64url');
+    const deviceKeyHash = hashWorkstationCredential(deviceCredential);
 
     return this.db.withTenantTransaction(params.tenantId, async (client) => {
       const br = await client.query(
@@ -149,12 +240,15 @@ export class OfflineSyncService {
         branchId: row.branch_id as string,
         deviceName: row.device_name as string,
         expiresAtUtc: new Date(row.expires_at_utc).toISOString(),
+        deviceCredential,
+        leasePublicKeyJwk: this.getLeasePublicKeyJwk(),
       };
     });
   }
 
   /**
-   * Issues a server-signed, identity- and device-bound offline lease (max 8 hours per D09 / SECURITY-AND-OFFLINE.md §5).
+   * Issues an ES256 server-signed, identity- and workstation-bound offline lease (max 8h).
+   * Requires proof-of-possession of the workstation's bound `deviceCredential`.
    */
   async issueOfflineLease(params: {
     tenantId: string;
@@ -163,15 +257,25 @@ export class OfflineSyncService {
     actorRole: string;
     branchId: string;
     deviceId: string;
+    deviceCredential: string;
     ttlHours?: number;
     requestId: string;
   }): Promise<SignedOfflineLeasePayload> {
+    if (!params.deviceCredential || params.deviceCredential.trim().length < 16) {
+      throw new ForbiddenException({
+        code: 'WORKSTATION_CREDENTIAL_REQUIRED',
+        message: 'Workstation credential proof-of-possession is required to issue an offline lease.',
+      });
+    }
+
     const ttlHours = Math.max(1, Math.min(params.ttlHours ?? 8, 8));
+    const presentedHash = hashWorkstationCredential(params.deviceCredential.trim());
 
     return this.db.withTenantTransaction(params.tenantId, async (client) => {
-      // Verify registered device is active, non-revoked, unexpired, and belongs to this tenant & branch
+      // Verify registered device is active, non-revoked, unexpired, belongs to tenant+branch,
+      // AND the caller possesses the workstation's bound credential.
       const devRes = await client.query(
-        `SELECT id, branch_id, expires_at_utc, revoked_at_utc
+        `SELECT id, branch_id, device_key_hash, expires_at_utc, revoked_at_utc
            FROM registered_devices
           WHERE tenant_id = $1 AND id = $2 AND branch_id = $3`,
         [params.tenantId, params.deviceId, params.branchId],
@@ -184,6 +288,16 @@ export class OfflineSyncService {
         throw new ForbiddenException({
           code: 'DEVICE_NOT_BOUND',
           message: 'Workstation device is not registered, has been revoked, or binding expired.',
+        });
+      }
+
+      const storedHash = String(devRes.rows[0].device_key_hash || '');
+      const a = Buffer.from(presentedHash, 'utf8');
+      const b = Buffer.from(storedHash, 'utf8');
+      if (a.length !== b.length || !timingSafeEqual(a, b)) {
+        throw new ForbiddenException({
+          code: 'WORKSTATION_CREDENTIAL_INVALID',
+          message: 'Invalid workstation credential; lease issuance requires the bound workstation.',
         });
       }
 
@@ -205,10 +319,7 @@ export class OfflineSyncService {
         'SELECT branch_id FROM membership_branches WHERE tenant_id = $1 AND membership_id = $2',
         [params.tenantId, params.membershipId],
       );
-      if (
-        brAssign.rowCount &&
-        !brAssign.rows.some((r) => r.branch_id === params.branchId)
-      ) {
+      if (brAssign.rowCount && !brAssign.rows.some((r) => r.branch_id === params.branchId)) {
         throw new ForbiddenException({
           code: 'BRANCH_SCOPE_DENIED',
           message: 'Staff membership is not assigned to the requested branch.',
@@ -243,7 +354,7 @@ export class OfflineSyncService {
         issuedAtUtc: new Date(row.issued_at_utc).toISOString(),
         expiresAtUtc: new Date(row.expires_at_utc).toISOString(),
       };
-      const serverSignature = signOfflineLease(unsigned, this.leaseSigningKey);
+      const serverSignature = signOfflineLease(unsigned, this.leaseKeys.privateKey);
 
       await this.audit.record(client, {
         tenantId: params.tenantId,
@@ -263,14 +374,22 @@ export class OfflineSyncService {
   }
 
   /**
-   * Replays a queued offline unsigned-draft command with server-side idempotency (`command_results`),
-   * author-attribution checks (`SECURITY-AND-OFFLINE.md §7`), and online-only operation rejection.
+   * Replays a queued offline unsigned-draft command:
+   *  1. Validates idempotency key, non-online-only operation, JSON payload structure, and author attribution.
+   *  2. Verifies the presented signed offline lease cryptographically against PostgreSQL `offline_leases` +
+   *     `registered_devices` (non-revoked, matching scope, valid observation window).
+   *  3. Persists `payload_json` into `offline_drafts` transactionally with optimistic concurrency (`server_version`)
+   *     inside `IdempotencyService.execute(...)`, returning authoritative `serverVersion` or `CONFLICT`.
    */
   async replayOfflineCommand(params: {
     tenantId: string;
     currentActorId: string;
     actorRole: string;
     idempotencyKey: string;
+    lease: {
+      leaseId: string;
+      serverSignature: string;
+    };
     command: {
       mutationUuid: string;
       branchId: string;
@@ -300,6 +419,28 @@ export class OfflineSyncService {
       });
     }
 
+    let parsedPayload: Record<string, unknown>;
+    try {
+      const decoded = JSON.parse(params.command.payloadJson);
+      if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) {
+        throw new Error('Draft payload must be a JSON object.');
+      }
+      parsedPayload = decoded as Record<string, unknown>;
+    } catch {
+      throw new BadRequestException({
+        code: 'INVALID_DRAFT_PAYLOAD',
+        message: 'Command payloadJson must be a valid JSON object.',
+      });
+    }
+
+    const observedAtMs = Date.parse(params.command.observedAtLocalIso);
+    if (!Number.isFinite(observedAtMs)) {
+      throw new BadRequestException({
+        code: 'INVALID_OBSERVED_TIMESTAMP',
+        message: 'observedAtLocalIso must be a valid ISO-8601 timestamp.',
+      });
+    }
+
     // Enforce anti-impersonation rule (SECURITY-AND-OFFLINE.md §7)
     if (params.command.originalAuthorId !== params.currentActorId) {
       return {
@@ -311,6 +452,88 @@ export class OfflineSyncService {
 
     try {
       const result = await this.db.withTenantTransaction(params.tenantId, async (client) => {
+        // 1. Validate authoritative server lease + workstation status + ES256 signature
+        const leaseRes = await client.query(
+          `SELECT l.id,
+                  l.tenant_id,
+                  l.branch_id,
+                  l.device_id,
+                  l.membership_id,
+                  l.policy_version,
+                  l.issued_at_utc,
+                  l.expires_at_utc,
+                  l.revoked_at_utc,
+                  d.revoked_at_utc AS device_revoked_at_utc,
+                  d.expires_at_utc AS device_expires_at_utc,
+                  m.staff_account_id
+             FROM offline_leases l
+             JOIN registered_devices d
+               ON d.tenant_id = l.tenant_id AND d.id = l.device_id
+             JOIN staff_memberships m
+               ON m.tenant_id = l.tenant_id AND m.id = l.membership_id
+            WHERE l.tenant_id = $1 AND l.id = $2`,
+          [params.tenantId, params.lease.leaseId],
+        );
+
+        if (leaseRes.rowCount === 0) {
+          throw new ForbiddenException({
+            code: 'INVALID_OFFLINE_LEASE',
+            message: 'Offline lease was not issued for this tenant.',
+          });
+        }
+        const lRow = leaseRes.rows[0];
+        if (lRow.revoked_at_utc !== null || lRow.device_revoked_at_utc !== null) {
+          throw new ForbiddenException({
+            code: 'OFFLINE_LEASE_REVOKED',
+            message: 'Offline lease or workstation binding has been revoked.',
+          });
+        }
+        if (
+          lRow.branch_id !== params.command.branchId ||
+          lRow.device_id !== params.command.deviceId ||
+          lRow.staff_account_id !== params.command.originalAuthorId
+        ) {
+          throw new ForbiddenException({
+            code: 'OFFLINE_LEASE_SCOPE_MISMATCH',
+            message: 'Offline lease does not authorize the command branch, workstation, or author.',
+          });
+        }
+
+        const authoritativeLease: SignedOfflineLeasePayload = {
+          leaseId: lRow.id,
+          tenantId: lRow.tenant_id,
+          branchId: lRow.branch_id,
+          deviceId: lRow.device_id,
+          actorId: lRow.staff_account_id,
+          membershipId: lRow.membership_id,
+          policyVersion: Number(lRow.policy_version),
+          issuedAtUtc: new Date(lRow.issued_at_utc).toISOString(),
+          expiresAtUtc: new Date(lRow.expires_at_utc).toISOString(),
+          serverSignature: params.lease.serverSignature,
+        };
+        if (!verifyOfflineLeaseSignature(authoritativeLease, this.leaseKeys.publicKey)) {
+          throw new ForbiddenException({
+            code: 'OFFLINE_LEASE_SIGNATURE_INVALID',
+            message: 'Offline lease cryptographic signature verification failed.',
+          });
+        }
+
+        const leaseIssuedMs = Date.parse(authoritativeLease.issuedAtUtc);
+        const leaseExpiresMs = Date.parse(authoritativeLease.expiresAtUtc);
+        const deviceExpiresMs = new Date(lRow.device_expires_at_utc).getTime();
+        const CLOCK_SKEW_MS = 5 * 60 * 1000;
+        if (
+          observedAtMs < leaseIssuedMs - CLOCK_SKEW_MS ||
+          observedAtMs > leaseExpiresMs ||
+          observedAtMs > deviceExpiresMs
+        ) {
+          throw new ForbiddenException({
+            code: 'OFFLINE_LEASE_EXPIRED',
+            message: 'Draft was observed outside the authorized offline lease or workstation validity window.',
+          });
+        }
+
+        // 2. Idempotent transactional draft persistence with optimistic concurrency check
         return this.idempotency.execute(
           client,
           {
@@ -318,21 +541,119 @@ export class OfflineSyncService {
             principalId: params.currentActorId,
             routeKey: `POST /api/v1/offline/commands/replay:${params.command.entityType}`,
             idempotencyKey: params.idempotencyKey,
-            requestPayload: params.command,
+            requestPayload: {
+              leaseId: params.lease.leaseId,
+              command: params.command,
+            },
           },
           async () => {
+            const existingRes = await client.query(
+              `SELECT id, server_version, original_author_id
+                 FROM offline_drafts
+                WHERE tenant_id = $1 AND entity_type = $2 AND entity_id = $3
+                  FOR UPDATE`,
+              [params.tenantId, params.command.entityType, params.command.entityId],
+            );
+
+            let draftId: string;
+            let persistedServerVersion: number;
+            let acknowledgedAtUtc: string;
+
+            if (existingRes.rowCount === 0) {
+              if (params.command.baseVersion !== 0) {
+                throw new ConflictException({
+                  code: 'DRAFT_VERSION_CONFLICT',
+                  message: `Expected baseVersion 0 for new draft ${params.command.entityId}, received ${params.command.baseVersion}.`,
+                  serverVersion: 0,
+                });
+              }
+
+              const insDraft = await client.query(
+                `INSERT INTO offline_drafts (
+                   tenant_id, branch_id, device_id, entity_type, entity_id,
+                   original_author_id, last_mutation_uuid, operation, schema_version,
+                   server_version, payload_json, observed_at_local
+                 ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,1,$10::jsonb,$11)
+                 RETURNING id, server_version, updated_at_utc`,
+                [
+                  params.tenantId,
+                  params.command.branchId,
+                  params.command.deviceId,
+                  params.command.entityType,
+                  params.command.entityId,
+                  params.command.originalAuthorId,
+                  params.command.mutationUuid,
+                  params.command.operation,
+                  params.command.schemaVersion,
+                  JSON.stringify(parsedPayload),
+                  params.command.observedAtLocalIso,
+                ],
+              );
+              draftId = insDraft.rows[0].id;
+              persistedServerVersion = Number(insDraft.rows[0].server_version);
+              acknowledgedAtUtc = new Date(insDraft.rows[0].updated_at_utc).toISOString();
+            } else {
+              const existing = existingRes.rows[0];
+              if (existing.original_author_id !== params.currentActorId) {
+                throw new AuthorReviewRequiredError(
+                  'Existing server draft belongs to another clinician; explicit addendum/handoff review is required.',
+                );
+              }
+              const currentVersion = Number(existing.server_version);
+              if (currentVersion !== params.command.baseVersion) {
+                throw new ConflictException({
+                  code: 'DRAFT_VERSION_CONFLICT',
+                  message: `Version conflict on ${params.command.entityId}: server is at v${currentVersion}, command targeted baseVersion v${params.command.baseVersion}.`,
+                  serverVersion: currentVersion,
+                });
+              }
+
+              const updDraft = await client.query(
+                `UPDATE offline_drafts
+                    SET branch_id = $2,
+                        device_id = $3,
+                        last_mutation_uuid = $4,
+                        operation = $5,
+                        schema_version = $6,
+                        server_version = server_version + 1,
+                        payload_json = $7::jsonb,
+                        observed_at_local = $8,
+                        updated_at_utc = now()
+                  WHERE tenant_id = $1 AND id = $9
+                  RETURNING id, server_version, updated_at_utc`,
+                [
+                  params.tenantId,
+                  params.command.branchId,
+                  params.command.deviceId,
+                  params.command.mutationUuid,
+                  params.command.operation,
+                  params.command.schemaVersion,
+                  JSON.stringify(parsedPayload),
+                  params.command.observedAtLocalIso,
+                  existing.id,
+                ],
+              );
+              draftId = updDraft.rows[0].id;
+              persistedServerVersion = Number(updDraft.rows[0].server_version);
+              acknowledgedAtUtc = new Date(updDraft.rows[0].updated_at_utc).toISOString();
+            }
+
             await this.audit.record(client, {
               tenantId: params.tenantId,
+              branchId: params.command.branchId,
               actorId: params.currentActorId,
               actorRole: params.actorRole,
+              deviceId: params.command.deviceId,
               requestId: params.requestId,
               entityType: params.command.entityType.toLowerCase(),
+              entityId: draftId,
               operation: `REPLAY_${params.command.operation}`,
               change: {
                 mutationUuid: params.command.mutationUuid,
                 entityId: params.command.entityId,
                 baseVersion: params.command.baseVersion,
-                deviceId: params.command.deviceId,
+                serverVersion: persistedServerVersion,
+                leaseId: params.lease.leaseId,
               },
             });
 
@@ -340,10 +661,11 @@ export class OfflineSyncService {
               statusCode: 200,
               body: {
                 status: 'APPLIED' as const,
+                draftId,
                 mutationUuid: params.command.mutationUuid,
                 entityId: params.command.entityId,
-                serverVersion: params.command.baseVersion + 1,
-                acknowledgedAtUtc: new Date().toISOString(),
+                serverVersion: persistedServerVersion,
+                acknowledgedAtUtc,
               },
             };
           },
@@ -358,19 +680,58 @@ export class OfflineSyncService {
       }
       return result.body as {
         status: 'APPLIED';
+        draftId: string;
         mutationUuid: string;
         entityId: string;
         serverVersion: number;
         acknowledgedAtUtc: string;
       };
     } catch (err) {
+      if (err instanceof AuthorReviewRequiredError) {
+        return {
+          status: 'REVIEW_REQUIRED' as const,
+          reason: err.message,
+        };
+      }
       if (err instanceof ConflictException) {
+        const resp = err.getResponse() as Record<string, unknown>;
         return {
           status: 'CONFLICT' as const,
-          reason: err.message || 'Idempotency key reused with conflicting payload.',
+          reason: (typeof resp?.message === 'string' ? resp.message : err.message) || 'Draft version or idempotency conflict.',
+          serverVersion: typeof resp?.serverVersion === 'number' ? resp.serverVersion : undefined,
         };
       }
       throw err;
     }
+  }
+
+  async getPersistedDraft(tenantId: string, entityType: string, entityId: string) {
+    return this.db.withTenantTransaction(tenantId, async (client) => {
+      const res = await client.query(
+        `SELECT id, branch_id, device_id, entity_type, entity_id, original_author_id,
+                last_mutation_uuid, operation, schema_version, server_version,
+                payload_json, observed_at_local, created_at_utc, updated_at_utc
+           FROM offline_drafts
+          WHERE tenant_id = $1 AND entity_type = $2 AND entity_id = $3`,
+        [tenantId, entityType, entityId],
+      );
+      if (res.rowCount === 0) return null;
+      const r = res.rows[0];
+      return {
+        draftId: r.id as string,
+        branchId: r.branch_id as string,
+        deviceId: r.device_id as string,
+        entityType: r.entity_type as string,
+        entityId: r.entity_id as string,
+        originalAuthorId: r.original_author_id as string,
+        lastMutationUuid: r.last_mutation_uuid as string,
+        operation: r.operation as string,
+        schemaVersion: Number(r.schema_version),
+        serverVersion: Number(r.server_version),
+        payload: r.payload_json as Record<string, unknown>,
+        observedAtLocalIso: r.observed_at_local as string,
+        updatedAtUtc: new Date(r.updated_at_utc).toISOString(),
+      };
+    });
   }
 }

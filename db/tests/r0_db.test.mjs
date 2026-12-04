@@ -23,7 +23,7 @@ const { TenantBrandingService } = require('../../apps/api/dist/modules/tenant-se
 const { UsageMeterService } = require('../../apps/api/dist/modules/usage/usage-meter.service.js');
 const { TenantTaxPrintService } = require('../../apps/api/dist/modules/tenant-settings/tax-print.service.js');
 const { EntitlementCacheService } = require('../../apps/api/dist/common/cache/entitlement-cache.service.js');
-const { OfflineSyncService, verifyOfflineLeaseSignature } = require('../../apps/api/dist/modules/offline-sync/offline-sync.service.js');
+const { OfflineSyncService, loadLeaseKeypair, verifyOfflineLeaseSignature } = require('../../apps/api/dist/modules/offline-sync/offline-sync.service.js');
 
 const adminUrl = process.env.DATABASE_ADMIN_URL;
 const runtimeUrl = process.env.DATABASE_URL;
@@ -1444,6 +1444,41 @@ if (!adminUrl || !runtimeUrl) {
         boundById: staffAccId,
         requestId: 'req-bind-dev',
       });
+      assert.ok(bound.deviceCredential.length >= 32, 'bindWorkstationDevice must issue one-time workstation credential');
+      assert.equal(bound.leasePublicKeyJwk.kty, 'EC');
+      assert.equal(bound.leasePublicKeyJwk.crv, 'P-256');
+
+      // Proof-of-possession check: knowing deviceId alone without workstation credential MUST fail with 403
+      await assert.rejects(
+        offlineSync.issueOfflineLease({
+          tenantId: t.tenantId,
+          actorId: staffAccId,
+          membershipId: staffMemId,
+          actorRole: 'CLINIC_OWNER_ADMIN',
+          branchId: t.branchId,
+          deviceId: bound.deviceId,
+          deviceCredential: '',
+          ttlHours: 8,
+          requestId: 'req-lease-no-cred',
+        }),
+        (err) => err?.getStatus?.() === 403 && err?.getResponse?.()?.code === 'WORKSTATION_CREDENTIAL_REQUIRED',
+      );
+      await assert.rejects(
+        offlineSync.issueOfflineLease({
+          tenantId: t.tenantId,
+          actorId: staffAccId,
+          membershipId: staffMemId,
+          actorRole: 'CLINIC_OWNER_ADMIN',
+          branchId: t.branchId,
+          deviceId: bound.deviceId,
+          deviceCredential: 'wrong-workstation-credential-0123456789abcdef',
+          ttlHours: 8,
+          requestId: 'req-lease-wrong-cred',
+        }),
+        (err) => err?.getStatus?.() === 403 && err?.getResponse?.()?.code === 'WORKSTATION_CREDENTIAL_INVALID',
+      );
+
+      // Valid workstation credential issues ES256-signed lease verified against server public key
       const lease = await offlineSync.issueOfflineLease({
         tenantId: t.tenantId,
         actorId: staffAccId,
@@ -1451,68 +1486,162 @@ if (!adminUrl || !runtimeUrl) {
         actorRole: 'CLINIC_OWNER_ADMIN',
         branchId: t.branchId,
         deviceId: bound.deviceId,
+        deviceCredential: bound.deviceCredential,
         ttlHours: 8,
         requestId: 'req-issue-lease',
       });
-      assert.ok(lease.serverSignature.length >= 32);
-      const signingKey = crypto.createHash('sha256').update('dpms-local-dev-offline-lease-key').digest();
-      assert.equal(verifyOfflineLeaseSignature(lease, signingKey), true);
+      const serverKeys = loadLeaseKeypair();
+      assert.equal(verifyOfflineLeaseSignature(lease, serverKeys.publicKey), true);
 
-      // Replay command -> first APPLIED, repeat ALREADY_APPLIED, different clinician REVIEW_REQUIRED, online-only 403
-      const mutUuid = crypto.randomUUID();
-      const cmdPayload = {
-        mutationUuid: mutUuid,
+      const mutUuid1 = crypto.randomUUID();
+      const cmdPayload1 = {
+        mutationUuid: mutUuid1,
         branchId: t.branchId,
         deviceId: bound.deviceId,
         originalAuthorId: staffAccId,
         entityType: 'ENCOUNTER_DRAFT',
         entityId: 'enc-101',
-        baseVersion: 1,
+        baseVersion: 0,
         operation: 'SAVE_UNSIGNED_ENCOUNTER_DRAFT',
         schemaVersion: 1,
-        payloadJson: JSON.stringify({ note: 'BP 120/80' }),
+        payloadJson: JSON.stringify({ note: 'BP 120/80 — molar #46 sensitivity' }),
         observedAtLocalIso: new Date().toISOString(),
       };
-      const firstAck = await offlineSync.replayOfflineCommand({
-        tenantId: t.tenantId,
-        currentActorId: staffAccId,
-        actorRole: 'CLINIC_OWNER_ADMIN',
-        idempotencyKey: mutUuid,
-        command: cmdPayload,
-        requestId: 'req-replay-1',
-      });
-      assert.equal(firstAck.status, 'APPLIED');
 
-      const repeatAck = await offlineSync.replayOfflineCommand({
-        tenantId: t.tenantId,
-        currentActorId: staffAccId,
-        actorRole: 'CLINIC_OWNER_ADMIN',
-        idempotencyKey: mutUuid,
-        command: cmdPayload,
-        requestId: 'req-replay-2',
-      });
-      assert.equal(repeatAck.status, 'ALREADY_APPLIED');
-
-      const wrongActorAck = await offlineSync.replayOfflineCommand({
-        tenantId: t.tenantId,
-        currentActorId: crypto.randomUUID(),
-        actorRole: 'DENTIST_SPECIALIST',
-        idempotencyKey: mutUuid,
-        command: cmdPayload,
-        requestId: 'req-replay-wrong-actor',
-      });
-      assert.equal(wrongActorAck.status, 'REVIEW_REQUIRED');
-
+      // Forged lease signature on replay MUST fail with 403 OFFLINE_LEASE_SIGNATURE_INVALID
       await assert.rejects(
         offlineSync.replayOfflineCommand({
           tenantId: t.tenantId,
           currentActorId: staffAccId,
           actorRole: 'CLINIC_OWNER_ADMIN',
-          idempotencyKey: mutUuid,
-          command: { ...cmdPayload, operation: 'FINALIZE_INVOICE' },
+          idempotencyKey: mutUuid1,
+          lease: {
+            leaseId: lease.leaseId,
+            serverSignature: Buffer.alloc(64, 0xcd).toString('base64url'),
+          },
+          command: cmdPayload1,
+          requestId: 'req-replay-forged-lease',
+        }),
+        (err) => err?.getStatus?.() === 403 && err?.getResponse?.()?.code === 'OFFLINE_LEASE_SIGNATURE_INVALID',
+      );
+
+      // Real replay -> persists payload_json into `offline_drafts` with authoritative serverVersion=1
+      const firstAck = await offlineSync.replayOfflineCommand({
+        tenantId: t.tenantId,
+        currentActorId: staffAccId,
+        actorRole: 'CLINIC_OWNER_ADMIN',
+        idempotencyKey: mutUuid1,
+        lease: { leaseId: lease.leaseId, serverSignature: lease.serverSignature },
+        command: cmdPayload1,
+        requestId: 'req-replay-1',
+      });
+      assert.equal(firstAck.status, 'APPLIED');
+      assert.equal(firstAck.serverVersion, 1);
+
+      const persistedV1 = await offlineSync.getPersistedDraft(t.tenantId, 'ENCOUNTER_DRAFT', 'enc-101');
+      assert.ok(persistedV1, 'Clinical draft must be persisted in PostgreSQL offline_drafts');
+      assert.equal(persistedV1.serverVersion, 1);
+      assert.equal(persistedV1.payload.note, 'BP 120/80 — molar #46 sensitivity');
+
+      // Duplicate replay with same mutationUuid -> ALREADY_APPLIED without mutating serverVersion
+      const repeatAck = await offlineSync.replayOfflineCommand({
+        tenantId: t.tenantId,
+        currentActorId: staffAccId,
+        actorRole: 'CLINIC_OWNER_ADMIN',
+        idempotencyKey: mutUuid1,
+        lease: { leaseId: lease.leaseId, serverSignature: lease.serverSignature },
+        command: cmdPayload1,
+        requestId: 'req-replay-2',
+      });
+      assert.equal(repeatAck.status, 'ALREADY_APPLIED');
+      assert.equal(repeatAck.serverVersion, 1);
+
+      // Second edit targeting baseVersion=1 -> updates payload_json and advances serverVersion=2
+      const mutUuid2 = crypto.randomUUID();
+      const updateAck = await offlineSync.replayOfflineCommand({
+        tenantId: t.tenantId,
+        currentActorId: staffAccId,
+        actorRole: 'CLINIC_OWNER_ADMIN',
+        idempotencyKey: mutUuid2,
+        lease: { leaseId: lease.leaseId, serverSignature: lease.serverSignature },
+        command: {
+          ...cmdPayload1,
+          mutationUuid: mutUuid2,
+          baseVersion: 1,
+          payloadJson: JSON.stringify({ note: 'BP 120/80 — composite restoration planned' }),
+        },
+        requestId: 'req-replay-3',
+      });
+      assert.equal(updateAck.status, 'APPLIED');
+      assert.equal(updateAck.serverVersion, 2);
+
+      // Stale edit targeting baseVersion=0 -> CONFLICT (serverVersion=2) and v2 payload stays intact
+      const mutUuidStale = crypto.randomUUID();
+      const conflictAck = await offlineSync.replayOfflineCommand({
+        tenantId: t.tenantId,
+        currentActorId: staffAccId,
+        actorRole: 'CLINIC_OWNER_ADMIN',
+        idempotencyKey: mutUuidStale,
+        lease: { leaseId: lease.leaseId, serverSignature: lease.serverSignature },
+        command: {
+          ...cmdPayload1,
+          mutationUuid: mutUuidStale,
+          baseVersion: 0,
+          payloadJson: JSON.stringify({ note: 'Stale overwrite attempt' }),
+        },
+        requestId: 'req-replay-stale',
+      });
+      assert.equal(conflictAck.status, 'CONFLICT');
+      assert.equal(conflictAck.serverVersion, 2);
+      const persistedV2 = await offlineSync.getPersistedDraft(t.tenantId, 'ENCOUNTER_DRAFT', 'enc-101');
+      assert.equal(persistedV2.serverVersion, 2);
+      assert.equal(persistedV2.payload.note, 'BP 120/80 — composite restoration planned');
+
+      // Different clinician -> REVIEW_REQUIRED
+      const wrongActorAck = await offlineSync.replayOfflineCommand({
+        tenantId: t.tenantId,
+        currentActorId: crypto.randomUUID(),
+        actorRole: 'DENTIST_SPECIALIST',
+        idempotencyKey: mutUuid1,
+        lease: { leaseId: lease.leaseId, serverSignature: lease.serverSignature },
+        command: cmdPayload1,
+        requestId: 'req-replay-wrong-actor',
+      });
+      assert.equal(wrongActorAck.status, 'REVIEW_REQUIRED');
+
+      // Online-only op -> 403 ONLINE_ONLY_OPERATION
+      await assert.rejects(
+        offlineSync.replayOfflineCommand({
+          tenantId: t.tenantId,
+          currentActorId: staffAccId,
+          actorRole: 'CLINIC_OWNER_ADMIN',
+          idempotencyKey: mutUuid1,
+          lease: { leaseId: lease.leaseId, serverSignature: lease.serverSignature },
+          command: { ...cmdPayload1, operation: 'FINALIZE_INVOICE' },
           requestId: 'req-replay-online-only',
         }),
         (err) => err?.getStatus?.() === 403 && err?.getResponse?.()?.code === 'ONLINE_ONLY_OPERATION',
+      );
+
+      // Revoking lease immediately blocks subsequent replay with 403 OFFLINE_LEASE_REVOKED
+      await withTenant(runtimePool, t.tenantId, (c) =>
+        c.query('UPDATE offline_leases SET revoked_at_utc = now() WHERE tenant_id = $1 AND id = $2', [
+          t.tenantId,
+          lease.leaseId,
+        ]),
+      );
+      const mutUuidRevoked = crypto.randomUUID();
+      await assert.rejects(
+        offlineSync.replayOfflineCommand({
+          tenantId: t.tenantId,
+          currentActorId: staffAccId,
+          actorRole: 'CLINIC_OWNER_ADMIN',
+          idempotencyKey: mutUuidRevoked,
+          lease: { leaseId: lease.leaseId, serverSignature: lease.serverSignature },
+          command: { ...cmdPayload1, mutationUuid: mutUuidRevoked, baseVersion: 2 },
+          requestId: 'req-replay-revoked-lease',
+        }),
+        (err) => err?.getStatus?.() === 403 && err?.getResponse?.()?.code === 'OFFLINE_LEASE_REVOKED',
       );
     } finally {
       await dbService.onModuleDestroy();

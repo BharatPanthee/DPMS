@@ -83,6 +83,7 @@ try {
       staff_mfa_recovery_codes,
       registered_devices,
       offline_leases,
+      offline_drafts,
       command_results,
       outbox_events,
       consumer_inbox,

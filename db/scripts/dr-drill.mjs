@@ -1,20 +1,22 @@
 #!/usr/bin/env node
 /**
- * DPMS V4.1 Automated PostgreSQL 16 Encrypted Backup, Data Restore & RLS Integrity Drill
+ * DPMS V4.1 Automated PostgreSQL 16 Full-Schema Encrypted Backup, Data Restore & RLS Integrity Drill
  * (US-P0-012 / FR-PLAT-05 / AT-PLAT-05).
  *
  * Verifies:
- *  1. Seeds a deterministic DR canary tenant (tenants, tenant_licenses, license_versions,
- *     legal_entities, branches, tenant_settings_versions, usage_events, outbox_events, audit_events)
- *     so even freshly migrated databases exercise real multi-table backup & restore.
- *  2. Extracts full row data for all core control-plane & tenant tables in FK order, serializes an
- *     encrypted AES-256-GCM backup archive, verifies tamper detection, and decrypts cleanly.
- *  3. Creates an isolated ephemeral restore database, runs schema migrations + least-privilege grants,
- *     and RESTORES every backed-up row into the restored database.
- *  4. Verifies exact row-for-row SHA-256 content parity between source DB and restored DB across all
- *     backed-up tables, plus canary tenant existence and RLS isolation under `dpms_runtime`.
- *  5. Verifies ENABLE + FORCE ROW LEVEL SECURITY on all 19 tenant tables, ZERO control-plane
- *     privileges for `dpms_runtime`, and append-only immutability triggers rejecting UPDATE/DELETE.
+ *  1. Seeds a deterministic multi-table DR canary tenant (covering tenant control-plane, org/branches/chairs,
+ *     staff/memberships/roles, registered devices, offline leases/drafts, command_results, outbox/inbox,
+ *     usage reservations/events, and audit_events).
+ *  2. Dynamically asserts that `RESTORE_TABLES` covers 100% of every base application table in `public`
+ *     (excluding only `schema_migrations`) so no table can ever be silently omitted from DR coverage.
+ *  3. Extracts full row data for all 27 application tables in strict FK dependency order, serializes an
+ *     AES-256-GCM encrypted backup archive, verifies tamper detection, and decrypts cleanly.
+ *  4. Creates an isolated ephemeral restore database, runs schema migrations + least-privilege grants,
+ *     and RESTORES every backed-up row across all 27 tables (including two-pass restore for self-referencing
+ *     session tables).
+ *  5. Verifies exact row-for-row SHA-256 content parity between source DB and restored DB on all 27 tables,
+ *     canary tenant data & RLS isolation under `dpms_runtime`, ENABLE + FORCE RLS on all 20 tenant tables,
+ *     ZERO control-plane privileges for `dpms_runtime`, and append-only immutability triggers.
  *  6. Verifies WAL archiving config (`archive_timeout < 300s`) and RTO < 30 minutes.
  */
 import assert from 'node:assert/strict';
@@ -43,6 +45,7 @@ const EXPECTED_RLS_TABLES = [
   'staff_mfa_recovery_codes',
   'registered_devices',
   'offline_leases',
+  'offline_drafts',
   'command_results',
   'outbox_events',
   'consumer_inbox',
@@ -68,18 +71,37 @@ const EXPECTED_IMMUTABLE_TRIGGERS = [
   { table: 'tenant_settings_versions', trigger: 'trg_settings_versions_immutable' },
 ];
 
-// Core tables backed up & restored in strict FK dependency order
+// ALL 27 application tables backed up & restored in strict FK dependency order
 const RESTORE_TABLES = [
-  { name: 'platform_accounts', pk: 'id', tenantScoped: false },
-  { name: 'tenants', pk: 'id', tenantScoped: false },
-  { name: 'tenant_licenses', pk: 'tenant_id', tenantScoped: false },
-  { name: 'license_versions', pk: 'id', tenantScoped: false },
-  { name: 'legal_entities', pk: 'id', tenantScoped: true },
-  { name: 'branches', pk: 'id', tenantScoped: true },
-  { name: 'tenant_settings_versions', pk: 'id', tenantScoped: true },
-  { name: 'usage_events', pk: 'id', tenantScoped: true },
-  { name: 'outbox_events', pk: 'id', tenantScoped: true },
-  { name: 'audit_events', pk: 'id', tenantScoped: true },
+  // Control-plane tables
+  { name: 'platform_accounts', orderBy: ['id'], tenantScoped: false },
+  { name: 'platform_sessions', orderBy: ['id'], tenantScoped: false, selfRefCol: 'replaced_by_session_id' },
+  { name: 'platform_mfa_recovery_codes', orderBy: ['id'], tenantScoped: false },
+  { name: 'auth_rate_limits', orderBy: ['bucket_key'], tenantScoped: false },
+  { name: 'tenants', orderBy: ['id'], tenantScoped: false },
+  { name: 'tenant_licenses', orderBy: ['tenant_id'], tenantScoped: false },
+  { name: 'license_versions', orderBy: ['id'], tenantScoped: false },
+  // Tenant-scoped tables (ENABLE + FORCE RLS)
+  { name: 'legal_entities', orderBy: ['id'], tenantScoped: true },
+  { name: 'branches', orderBy: ['id'], tenantScoped: true },
+  { name: 'dental_chairs', orderBy: ['id'], tenantScoped: true },
+  { name: 'tenant_settings_versions', orderBy: ['id'], tenantScoped: true },
+  { name: 'staff_accounts', orderBy: ['id'], tenantScoped: true },
+  { name: 'staff_memberships', orderBy: ['id'], tenantScoped: true },
+  { name: 'membership_roles', orderBy: ['tenant_id', 'membership_id', 'role'], tenantScoped: true },
+  { name: 'membership_branches', orderBy: ['tenant_id', 'membership_id', 'branch_id'], tenantScoped: true },
+  { name: 'staff_invitations', orderBy: ['id'], tenantScoped: true },
+  { name: 'staff_sessions', orderBy: ['id'], tenantScoped: true, selfRefCol: 'replaced_by_session_id' },
+  { name: 'staff_mfa_recovery_codes', orderBy: ['id'], tenantScoped: true },
+  { name: 'registered_devices', orderBy: ['id'], tenantScoped: true },
+  { name: 'offline_leases', orderBy: ['id'], tenantScoped: true },
+  { name: 'offline_drafts', orderBy: ['id'], tenantScoped: true },
+  { name: 'command_results', orderBy: ['id'], tenantScoped: true },
+  { name: 'outbox_events', orderBy: ['id'], tenantScoped: true },
+  { name: 'consumer_inbox', orderBy: ['tenant_id', 'consumer_name', 'event_id'], tenantScoped: true },
+  { name: 'usage_reservations', orderBy: ['id'], tenantScoped: true },
+  { name: 'usage_events', orderBy: ['id'], tenantScoped: true },
+  { name: 'audit_events', orderBy: ['id'], tenantScoped: true },
 ];
 
 function encryptBackupEnvelope(plaintext, keyBuf) {
@@ -114,6 +136,14 @@ function normalizeRow(row) {
   return out;
 }
 
+function compareByCols(a, b, cols) {
+  for (const col of cols) {
+    const cmp = String(a[col] ?? '').localeCompare(String(b[col] ?? ''));
+    if (cmp !== 0) return cmp;
+  }
+  return 0;
+}
+
 function hashRows(rows) {
   return crypto
     .createHash('sha256')
@@ -126,8 +156,9 @@ function hashRows(rows) {
  * For FORCE-RLS tenant tables, iterates tenant IDs with transaction-local `app.tenant_id`.
  */
 async function dumpTableRows(client, tableMeta, tenantIds) {
+  const orderSql = tableMeta.orderBy.map((c) => `"${c}"`).join(', ');
   if (!tableMeta.tenantScoped) {
-    const res = await client.query(`SELECT * FROM ${tableMeta.name} ORDER BY ${tableMeta.pk}`);
+    const res = await client.query(`SELECT * FROM ${tableMeta.name} ORDER BY ${orderSql}`);
     return res.rows.map(normalizeRow);
   }
   const collected = [];
@@ -136,7 +167,7 @@ async function dumpTableRows(client, tableMeta, tenantIds) {
     try {
       await client.query("SELECT set_config('app.tenant_id', $1, true)", [tid]);
       const res = await client.query(
-        `SELECT * FROM ${tableMeta.name} WHERE tenant_id = $1 ORDER BY ${tableMeta.pk}`,
+        `SELECT * FROM ${tableMeta.name} WHERE tenant_id = $1 ORDER BY ${orderSql}`,
         [tid],
       );
       collected.push(...res.rows.map(normalizeRow));
@@ -146,14 +177,13 @@ async function dumpTableRows(client, tableMeta, tenantIds) {
       throw err;
     }
   }
-  collected.sort((a, b) => String(a[tableMeta.pk]).localeCompare(String(b[tableMeta.pk])));
+  collected.sort((a, b) => compareByCols(a, b, tableMeta.orderBy));
   return collected;
 }
 
 async function restoreTableRows(client, tableMeta, rows) {
   if (rows.length === 0) return;
 
-  // Inspect json/jsonb columns so JS objects/arrays serialize cleanly as JSON strings
   const colTypesRes = await client.query(
     `SELECT column_name, data_type
        FROM information_schema.columns
@@ -166,11 +196,17 @@ async function restoreTableRows(client, tableMeta, rows) {
       .map((c) => c.column_name),
   );
 
+  // Pass 1: Insert all rows (with self-referencing FK column nulled temporarily if present)
+  const deferredSelfRefs = [];
   for (const row of rows) {
     const cols = Object.keys(row);
     const colList = cols.map((c) => `"${c}"`).join(', ');
     const placeholders = cols.map((_, idx) => `$${idx + 1}`).join(', ');
     const values = cols.map((c) => {
+      if (tableMeta.selfRefCol && c === tableMeta.selfRefCol && row[c] !== null && row[c] !== undefined) {
+        deferredSelfRefs.push({ id: row.id, tenant_id: row.tenant_id, refVal: row[c] });
+        return null;
+      }
       const v = row[c];
       if (v === null || v === undefined) return null;
       if (jsonCols.has(c)) return JSON.stringify(v);
@@ -192,6 +228,26 @@ async function restoreTableRows(client, tableMeta, rows) {
       throw err;
     }
   }
+
+  // Pass 2: Restore self-referential FK pointers (e.g. replaced_by_session_id)
+  if (tableMeta.selfRefCol && deferredSelfRefs.length > 0) {
+    for (const ref of deferredSelfRefs) {
+      await client.query('BEGIN');
+      try {
+        if (tableMeta.tenantScoped && ref.tenant_id) {
+          await client.query("SELECT set_config('app.tenant_id', $1, true)", [ref.tenant_id]);
+        }
+        await client.query(
+          `UPDATE ${tableMeta.name} SET "${tableMeta.selfRefCol}" = $1 WHERE id = $2`,
+          [ref.refVal, ref.id],
+        );
+        await client.query('COMMIT');
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw err;
+      }
+    }
+  }
 }
 
 async function seedDrCanaryTenant(adminClient) {
@@ -199,9 +255,17 @@ async function seedDrCanaryTenant(adminClient) {
   const canarySlug = `dr-canary-${crypto.randomBytes(4).toString('hex')}`;
   const leId = crypto.randomUUID();
   const branchId = crypto.randomUUID();
-  const auditId = crypto.randomUUID();
+  const chairId = crypto.randomUUID();
+  const staffAccId = crypto.randomUUID();
+  const staffMemId = crypto.randomUUID();
+  const deviceId = crypto.randomUUID();
+  const leaseId = crypto.randomUUID();
+  const draftId = crypto.randomUUID();
+  const cmdId = crypto.randomUUID();
   const outboxId = crypto.randomUUID();
+  const reservationId = crypto.randomUUID();
   const usageId = crypto.randomUUID();
+  const auditId = crypto.randomUUID();
   const canaryMarker = `canary-checksum-${crypto.randomBytes(6).toString('hex')}`;
 
   await adminClient.query('BEGIN');
@@ -226,7 +290,7 @@ async function seedDrCanaryTenant(adminClient) {
     await adminClient.query(
       `INSERT INTO legal_entities (id, tenant_id, legal_name, tax_identifier)
        VALUES ($1, $2, $3, '309876543')`,
-      [leId, canaryId, `DR Canary Dental Pvt. Ltd.`],
+      [leId, canaryId, 'DR Canary Dental Pvt. Ltd.'],
     );
     await adminClient.query(
       `INSERT INTO branches (id, tenant_id, legal_entity_id, name, code)
@@ -234,14 +298,80 @@ async function seedDrCanaryTenant(adminClient) {
       [branchId, canaryId, leId],
     );
     await adminClient.query(
+      `INSERT INTO dental_chairs (id, tenant_id, branch_id, chair_label)
+       VALUES ($1, $2, $3, 'Chair 1')`,
+      [chairId, canaryId, branchId],
+    );
+    await adminClient.query(
       `INSERT INTO tenant_settings_versions (tenant_id, settings_version, settings_json, branding_json)
        VALUES ($1, 1, $2, $3)`,
       [canaryId, JSON.stringify({ opdPrefix: 'DRT', canaryMarker }), JSON.stringify({ primaryColorHex: '#0F4C81' })],
     );
     await adminClient.query(
-      `INSERT INTO usage_events (id, tenant_id, meter_type, delta_quantity, source_ref, billing_period)
-       VALUES ($1, $2, 'STORAGE_BYTES', 4096, $3, '2026-12')`,
-      [usageId, canaryId, `tenants/${canaryId}/branding/canary.png`],
+      `INSERT INTO staff_accounts (id, tenant_id, email, full_name, password_hash)
+       VALUES ($1, $2, $3, 'Dr Canary Owner', 'argon2id$canary')`,
+      [staffAccId, canaryId, `owner@${canarySlug}.np`],
+    );
+    await adminClient.query(
+      `INSERT INTO staff_memberships (id, tenant_id, staff_account_id, is_active, activated_at_utc)
+       VALUES ($1, $2, $3, TRUE, now())`,
+      [staffMemId, canaryId, staffAccId],
+    );
+    await adminClient.query(
+      `INSERT INTO membership_roles (tenant_id, membership_id, role)
+       VALUES ($1, $2, 'CLINIC_OWNER_ADMIN')`,
+      [canaryId, staffMemId],
+    );
+    await adminClient.query(
+      `INSERT INTO membership_branches (tenant_id, membership_id, branch_id)
+       VALUES ($1, $2, $3)`,
+      [canaryId, staffMemId, branchId],
+    );
+    await adminClient.query(
+      `INSERT INTO registered_devices (id, tenant_id, branch_id, chair_id, device_name, device_key_hash, bound_by_id, expires_at_utc)
+       VALUES ($1, $2, $3, $4, 'Canary Workstation', $5, $6, now() + interval '30 days')`,
+      [
+        deviceId,
+        canaryId,
+        branchId,
+        chairId,
+        crypto.createHash('sha256').update(canaryMarker).digest('hex'),
+        staffAccId,
+      ],
+    );
+    await adminClient.query(
+      `INSERT INTO offline_leases (id, tenant_id, branch_id, device_id, membership_id, policy_version, issued_at_utc, expires_at_utc)
+       VALUES ($1, $2, $3, $4, $5, 1, now(), now() + interval '8 hours')`,
+      [leaseId, canaryId, branchId, deviceId, staffMemId],
+    );
+    await adminClient.query(
+      `INSERT INTO offline_drafts (
+         id, tenant_id, branch_id, device_id, entity_type, entity_id,
+         original_author_id, last_mutation_uuid, operation, schema_version,
+         server_version, payload_json, observed_at_local
+       ) VALUES ($1,$2,$3,$4,'ENCOUNTER_DRAFT','dr-canary-enc-1',$5,$6,'SAVE_UNSIGNED_ENCOUNTER_DRAFT',1,1,$7::jsonb,$8)`,
+      [
+        draftId,
+        canaryId,
+        branchId,
+        deviceId,
+        staffAccId,
+        crypto.randomUUID(),
+        JSON.stringify({ note: 'Canary clinical draft note', canaryMarker }),
+        new Date().toISOString(),
+      ],
+    );
+    await adminClient.query(
+      `INSERT INTO command_results (id, tenant_id, principal_id, idempotency_key, route_key, request_fingerprint, status_code, response_body_json)
+       VALUES ($1, $2, $3, $4, 'POST /api/v1/offline/commands/replay:ENCOUNTER_DRAFT', $5, 200, $6::jsonb)`,
+      [
+        cmdId,
+        canaryId,
+        staffAccId,
+        `dr-cmd-${canaryMarker}`,
+        crypto.createHash('sha256').update(canaryMarker).digest('hex'),
+        JSON.stringify({ status: 'APPLIED', canaryMarker }),
+      ],
     );
     await adminClient.query(
       `INSERT INTO outbox_events (id, tenant_id, aggregate_type, aggregate_id, aggregate_version, event_type, payload_json, status)
@@ -249,13 +379,28 @@ async function seedDrCanaryTenant(adminClient) {
       [outboxId, canaryId, canaryId, JSON.stringify({ canaryMarker })],
     );
     await adminClient.query(
-      `INSERT INTO audit_events (id, tenant_id, branch_id, actor_role, request_id, entity_type, entity_id, operation, outcome, change_json)
-       VALUES ($1, $2, $3, 'SYSTEM', $4, 'dr_canary', $2, 'DR_CANARY_SEED', 'SUCCESS', $5)`,
-      [auditId, canaryId, branchId, `req-${canaryMarker}`, JSON.stringify({ canaryMarker })],
+      `INSERT INTO consumer_inbox (tenant_id, consumer_name, event_id)
+       VALUES ($1, 'dr_canary_consumer', $2)`,
+      [canaryId, outboxId],
+    );
+    await adminClient.query(
+      `INSERT INTO usage_reservations (id, tenant_id, meter_type, quantity, idempotency_key, status, expires_at_utc)
+       VALUES ($1, $2, 'STORAGE_BYTES', 4096, $3, 'COMMITTED', now() + interval '15 minutes')`,
+      [reservationId, canaryId, `dr-res-${canaryMarker}`],
+    );
+    await adminClient.query(
+      `INSERT INTO usage_events (id, tenant_id, meter_type, delta_quantity, source_ref, billing_period)
+       VALUES ($1, $2, 'STORAGE_BYTES', 4096, $3, '2026-12')`,
+      [usageId, canaryId, `tenants/${canaryId}/branding/canary.png`],
+    );
+    await adminClient.query(
+      `INSERT INTO audit_events (id, tenant_id, branch_id, actor_id, actor_role, device_id, request_id, entity_type, entity_id, operation, outcome, change_json)
+       VALUES ($1, $2, $3, $4, 'CLINIC_OWNER_ADMIN', $5, $6, 'dr_canary', $2, 'DR_CANARY_SEED', 'SUCCESS', $7)`,
+      [auditId, canaryId, branchId, staffAccId, deviceId, `req-${canaryMarker}`, JSON.stringify({ canaryMarker })],
     );
 
     await adminClient.query('COMMIT');
-    return { canaryId, canarySlug, branchId, auditId, canaryMarker };
+    return { canaryId, canarySlug, branchId, staffAccId, draftId, auditId, canaryMarker };
   } catch (err) {
     await adminClient.query('ROLLBACK');
     throw err;
@@ -279,10 +424,28 @@ async function runDrill() {
   let drillRuntimeClient = null;
 
   try {
-    // 1. Seed a real multi-table DR canary tenant in the source DB so actual application records are backed up & restored
+    // 0. Assert RESTORE_TABLES covers 100% of every base application table in schema `public`
+    const allPublicTablesRes = await adminClient.query(
+      `SELECT table_name
+         FROM information_schema.tables
+        WHERE table_schema = 'public'
+          AND table_type = 'BASE TABLE'
+          AND table_name <> 'schema_migrations'
+        ORDER BY table_name`,
+    );
+    const actualTables = allPublicTablesRes.rows.map((r) => r.table_name);
+    const coveredSet = new Set(RESTORE_TABLES.map((t) => t.name));
+    const omittedTables = actualTables.filter((t) => !coveredSet.has(t));
+    assert.deepEqual(
+      omittedTables,
+      [],
+      `DR drill RESTORE_TABLES is missing application tables: ${omittedTables.join(', ')}`,
+    );
+
+    // 1. Seed a real multi-table DR canary tenant in the source DB so all key application tables have rows
     const canary = await seedDrCanaryTenant(adminClient);
 
-    // 2. Capture full logical backup of all core control-plane & tenant tables
+    // 2. Capture full logical backup of ALL 27 application tables
     const tenantRows = await adminClient.query('SELECT id FROM tenants ORDER BY id');
     const sourceTenantIds = tenantRows.rows.map((r) => r.id);
 
@@ -324,7 +487,7 @@ async function runDrill() {
     );
     const restoredArchive = JSON.parse(decryptedBytes.toString('utf8'));
 
-    // 4. Create clean ephemeral restore DB, apply schema migrations & runtime grants, and RESTORE every backed-up row
+    // 4. Create clean ephemeral restore DB, apply schema migrations & runtime grants, and RESTORE every table
     await adminClient.query(`CREATE DATABASE ${drillDbName}`);
     const drillAdminUrl = replaceDbInUrl(adminUrl, drillDbName);
     const drillRuntimeUrl = replaceDbInUrl(runtimeUrl, drillDbName);
@@ -341,16 +504,18 @@ async function runDrill() {
       await restoreTableRows(drillAdminClient, tbl, restoredArchive.tables[tbl.name] || []);
     }
 
-    // 5. Verify exact row-for-row SHA-256 content parity between source DB and restored DB
+    // 5. Verify exact row-for-row SHA-256 content parity across ALL 27 tables
     const restoredTenantIds = (await drillAdminClient.query('SELECT id FROM tenants ORDER BY id')).rows.map(
       (r) => r.id,
     );
     assert.deepEqual(restoredTenantIds, sourceTenantIds, 'Restored tenant IDs do not match source DB');
 
     const restoredCounts = {};
+    let totalRestoredRows = 0;
     for (const tbl of RESTORE_TABLES) {
       const restoredRows = await dumpTableRows(drillAdminClient, tbl, restoredTenantIds);
       restoredCounts[tbl.name] = restoredRows.length;
+      totalRestoredRows += restoredRows.length;
       assert.equal(
         restoredRows.length,
         sourceCounts[tbl.name],
@@ -363,7 +528,7 @@ async function runDrill() {
       );
     }
 
-    // 6. Verify ENABLE + FORCE ROW LEVEL SECURITY on all 19 tenant-scoped tables in restored DB
+    // 6. Verify ENABLE + FORCE ROW LEVEL SECURITY on all 20 tenant-scoped tables in restored DB
     const rlsRes = await drillAdminClient.query(
       `SELECT relname, relrowsecurity, relforcerowsecurity
          FROM pg_class
@@ -379,7 +544,7 @@ async function runDrill() {
       assert.equal(row.relforcerowsecurity, true, `FORCE RLS not enabled on ${tbl} in restored DB`);
     }
 
-    // 7. Verify immutability triggers exist AND actively reject UPDATE/DELETE on restored audit_events
+    // 7. Verify immutability triggers exist AND actively reject UPDATE on restored audit_events
     const trigRes = await drillAdminClient.query(
       `SELECT c.relname AS tbl, t.tgname AS trg
          FROM pg_trigger t
@@ -399,7 +564,7 @@ async function runDrill() {
     );
     await drillAdminClient.query('ROLLBACK');
 
-    // 8. Verify dpms_runtime RLS isolation on the restored canary tenant + zero control-plane access
+    // 8. Verify dpms_runtime RLS isolation on restored canary tenant + zero control-plane access
     drillRuntimeClient = new pg.Client({ connectionString: drillRuntimeUrl });
     await drillRuntimeClient.connect();
     for (const tbl of FORBIDDEN_RUNTIME_TABLES) {
@@ -410,25 +575,23 @@ async function runDrill() {
       );
     }
 
-    // With canary tenant context -> restored canary audit & settings rows are readable
     await drillRuntimeClient.query('BEGIN');
     await drillRuntimeClient.query("SELECT set_config('app.tenant_id', $1, true)", [canary.canaryId]);
-    const restoredCanarySettings = await drillRuntimeClient.query(
-      'SELECT settings_json FROM tenant_settings_versions WHERE tenant_id = $1',
-      [canary.canaryId],
+    const restoredCanaryDraft = await drillRuntimeClient.query(
+      'SELECT payload_json FROM offline_drafts WHERE id = $1',
+      [canary.draftId],
     );
-    assert.equal(restoredCanarySettings.rowCount, 1);
-    assert.equal(restoredCanarySettings.rows[0].settings_json.canaryMarker, canary.canaryMarker);
+    assert.equal(restoredCanaryDraft.rowCount, 1);
+    assert.equal(restoredCanaryDraft.rows[0].payload_json.canaryMarker, canary.canaryMarker);
     await drillRuntimeClient.query('COMMIT');
 
-    // With a different random tenant context -> 0 rows visible (RLS enforced on restored data)
     await drillRuntimeClient.query('BEGIN');
     await drillRuntimeClient.query("SELECT set_config('app.tenant_id', $1, true)", [crypto.randomUUID()]);
     const wrongTenantRead = await drillRuntimeClient.query(
-      'SELECT id FROM tenant_settings_versions WHERE tenant_id = $1',
-      [canary.canaryId],
+      'SELECT id FROM offline_drafts WHERE id = $1',
+      [canary.draftId],
     );
-    assert.equal(wrongTenantRead.rowCount, 0, 'Restored canary rows must be invisible to other tenants under RLS');
+    assert.equal(wrongTenantRead.rowCount, 0, 'Restored canary draft must be invisible to other tenants under RLS');
     await drillRuntimeClient.query('COMMIT');
 
     // 9. Verify WAL archiving config documents archive_timeout < 300s (< 5 min RPO)
@@ -442,7 +605,7 @@ async function runDrill() {
 
     const report = {
       status: 'PASS',
-      drillType: 'ENCRYPTED_LOGICAL_BACKUP_RESTORE_AND_RLS_VERIFICATION',
+      drillType: 'ENCRYPTED_FULL_SCHEMA_LOGICAL_BACKUP_RESTORE_AND_RLS_VERIFICATION',
       drilledAtUtc: new Date().toISOString(),
       drillDatabase: drillDbName,
       canaryTenantId: canary.canaryId,
@@ -451,14 +614,16 @@ async function runDrill() {
       walArchiveTimeoutSeconds: Number(timeoutMatch[1]),
       encryptedBackupSha256: backupSha256,
       encryptedBackupBytes: encryptedArchive.length,
+      schemaCompletenessVerified: true,
       restoredTables: RESTORE_TABLES.length,
+      totalRestoredRows,
       restoredRowCounts: restoredCounts,
       contentParitySha256Verified: true,
       rlsTablesVerified: EXPECTED_RLS_TABLES.length,
       rlsCanaryIsolationVerified: true,
       controlPlaneTablesIsolated: FORBIDDEN_RUNTIME_TABLES.length,
       immutabilityTriggersVerified: EXPECTED_IMMUTABLE_TRIGGERS.length,
-      note: 'Physical WAL PITR replay requires a live archive target in staging/prod; this drill verifies full encrypted row backup, restore parity, RLS isolation, and immutability.',
+      note: 'Physical WAL PITR replay requires a live archive target in staging/prod; this drill verifies full-schema encrypted backup, row-for-row restore parity across 100% of application tables, RLS isolation, and immutability.',
     };
 
     const reportPath = process.env.DR_REPORT_PATH;

@@ -1,5 +1,5 @@
 import type { AppRole, TenantEntitlements } from '@dpms/shared';
-import type { OfflineLeaseRecord, SyncCommandRecord } from '../offline/db';
+import type { OfflineLeasePublicJwk, OfflineLeaseRecord, SyncCommandRecord } from '../offline/db';
 import type { ServerSyncOutcome } from '../offline/syncQueue';
 
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000/api/v1').replace(/\/+$/, '');
@@ -125,6 +125,7 @@ async function requestJson<T>(
     accessToken?: string | null;
     csrf?: boolean;
     idempotencyKey?: string;
+    workstationCredential?: string;
   } = {},
 ): Promise<T> {
   const headers: Record<string, string> = {};
@@ -139,6 +140,9 @@ async function requestJson<T>(
   }
   if (options.idempotencyKey) {
     headers['X-Idempotency-Key'] = options.idempotencyKey;
+  }
+  if (options.workstationCredential) {
+    headers['X-Workstation-Credential'] = options.workstationCredential;
   }
 
   const res = await fetch(`${API_BASE_URL}${path}`, {
@@ -312,64 +316,99 @@ export const clinicApi = {
     });
   },
 
+  fetchLeasePublicKey(accessToken: string) {
+    return requestJson<{ publicKeyJwk: OfflineLeasePublicJwk }>('/offline/lease-public-key', {
+      method: 'GET',
+      accessToken,
+    });
+  },
+
   bindWorkstationDevice(
     accessToken: string,
     input: { branchId: string; deviceName: string; chairId?: string | null },
   ) {
-    return requestJson<{ deviceId: string; branchId: string; deviceName: string; expiresAtUtc: string }>(
-      '/offline/devices',
-      {
-        method: 'POST',
-        accessToken,
-        body: input,
-      },
-    );
-  },
-
-  issueOfflineLease(
-    accessToken: string,
-    input: { branchId: string; deviceId: string; ttlHours?: number },
-  ) {
-    return requestJson<OfflineLeaseRecord>('/offline/leases', {
+    return requestJson<{
+      deviceId: string;
+      branchId: string;
+      deviceName: string;
+      expiresAtUtc: string;
+      deviceCredential: string;
+      leasePublicKeyJwk: OfflineLeasePublicJwk;
+    }>('/offline/devices', {
       method: 'POST',
       accessToken,
       body: input,
     });
   },
 
+  issueOfflineLease(
+    accessToken: string,
+    input: { branchId: string; deviceId: string; deviceCredential: string; ttlHours?: number },
+  ) {
+    return requestJson<OfflineLeaseRecord>('/offline/leases', {
+      method: 'POST',
+      accessToken,
+      workstationCredential: input.deviceCredential,
+      body: {
+        branchId: input.branchId,
+        deviceId: input.deviceId,
+        ttlHours: input.ttlHours,
+      },
+    });
+  },
+
   async replayOfflineCommand(
     accessToken: string,
     command: SyncCommandRecord,
+    fallbackLease: OfflineLeaseRecord | null,
   ): Promise<ServerSyncOutcome> {
+    const leaseId = command.leaseId || fallbackLease?.leaseId;
+    const serverSignature = command.leaseSignature || fallbackLease?.serverSignature;
+    if (!leaseId || !serverSignature) {
+      return {
+        status: 'AUTH_REQUIRED',
+        reason: 'OFFLINE_LEASE_REQUIRED: A valid server-signed offline lease is required to replay this command.',
+      };
+    }
+
     try {
-      const ack = await requestJson<{ status: 'APPLIED' | 'ALREADY_APPLIED' | 'CONFLICT' | 'REVIEW_REQUIRED'; reason?: string }>(
-        '/offline/commands/replay',
-        {
-          method: 'POST',
-          accessToken,
-          idempotencyKey: command.mutationUuid,
-          body: {
-            mutationUuid: command.mutationUuid,
-            branchId: command.branchId,
-            deviceId: command.deviceId,
-            originalAuthorId: command.originalAuthorId,
-            entityType: command.entityType,
-            entityId: command.entityId,
-            baseVersion: command.baseVersion,
-            operation: command.operation,
-            schemaVersion: command.schemaVersion,
-            payloadJson: command.payloadJson,
-            observedAtLocalIso: command.observedAtLocalIso,
+      const ack = await requestJson<{
+        status: 'APPLIED' | 'ALREADY_APPLIED' | 'CONFLICT' | 'REVIEW_REQUIRED';
+        serverVersion?: number;
+        reason?: string;
+      }>('/offline/commands/replay', {
+        method: 'POST',
+        accessToken,
+        idempotencyKey: command.mutationUuid,
+        body: {
+          mutationUuid: command.mutationUuid,
+          branchId: command.branchId,
+          deviceId: command.deviceId,
+          originalAuthorId: command.originalAuthorId,
+          entityType: command.entityType,
+          entityId: command.entityId,
+          baseVersion: command.baseVersion,
+          operation: command.operation,
+          schemaVersion: command.schemaVersion,
+          payloadJson: command.payloadJson,
+          observedAtLocalIso: command.observedAtLocalIso,
+          lease: {
+            leaseId,
+            serverSignature,
           },
         },
-      );
+      });
       if (ack.status === 'APPLIED' || ack.status === 'ALREADY_APPLIED') {
-        return { status: ack.status };
+        return { status: ack.status, serverVersion: ack.serverVersion };
       }
       if (ack.status === 'REVIEW_REQUIRED') {
         return { status: 'REVIEW_REQUIRED', reason: ack.reason || 'Clinician review required.' };
       }
-      return { status: 'CONFLICT', reason: ack.reason || 'Server conflict detected.' };
+      return {
+        status: 'CONFLICT',
+        reason: ack.reason || 'Server conflict detected.',
+        serverVersion: ack.serverVersion,
+      };
     } catch (err) {
       if (err instanceof ApiClientError) {
         if (err.status === 401) {

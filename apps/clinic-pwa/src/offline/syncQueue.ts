@@ -1,9 +1,10 @@
 import {
   DpmsOfflineDatabase,
   LocalDraftRecord,
+  OfflineLeasePublicJwk,
   OfflineLeaseRecord,
   SyncCommandRecord,
-  isOfflineLeaseValid,
+  verifyOfflineLease,
 } from './db';
 
 /**
@@ -39,9 +40,9 @@ export const BLOCKING_COMMAND_STATUSES = new Set<SyncCommandRecord['status']>([
 ]);
 
 export type ServerSyncOutcome =
-  | { status: 'APPLIED' }
-  | { status: 'ALREADY_APPLIED' }
-  | { status: 'CONFLICT'; reason: string }
+  | { status: 'APPLIED'; serverVersion?: number }
+  | { status: 'ALREADY_APPLIED'; serverVersion?: number }
+  | { status: 'CONFLICT'; reason: string; serverVersion?: number }
   | { status: 'AUTH_REQUIRED'; reason: string }
   | { status: 'REVIEW_REQUIRED'; reason: string }
   | { status: 'RETRYABLE'; reason: string };
@@ -51,12 +52,14 @@ export class OfflineCapabilityError extends Error {
     | 'ONLINE_ONLY_OPERATION'
     | 'OFFLINE_LEASE_EXPIRED'
     | 'OFFLINE_LEASE_SCOPE_MISMATCH'
+    | 'OFFLINE_LEASE_SIGNATURE_INVALID'
     | 'STORAGE_WRITE_FAILED';
   constructor(
     code:
       | 'ONLINE_ONLY_OPERATION'
       | 'OFFLINE_LEASE_EXPIRED'
       | 'OFFLINE_LEASE_SCOPE_MISMATCH'
+      | 'OFFLINE_LEASE_SIGNATURE_INVALID'
       | 'STORAGE_WRITE_FAILED',
     message: string,
   ) {
@@ -168,6 +171,7 @@ export interface EnqueueDraftParams {
   storage: OfflineStorageAdapter;
   isOnline: boolean;
   offlineLease: OfflineLeaseRecord | null;
+  trustedLeasePublicKeyJwk: OfflineLeasePublicJwk | null;
   tenantId: string;
   branchId: string;
   deviceId: string;
@@ -183,7 +187,7 @@ export interface EnqueueDraftParams {
 /**
  * Persists an unsigned local clinical/proforma draft immediately under an author-scoped key and
  * enqueues an idempotent sync command.
- * - Enforces V4.1 offline capability matrix & server-signed identity-bound offline lease when offline.
+ * - Enforces V4.1 offline capability matrix & cryptographically verified ES256 offline lease when offline.
  * - If another clinician holds an unsynced/quarantined draft for the same entity, preserves that
  *   clinician's draft untouched and records the new clinician's entry as a linked addendum draft.
  */
@@ -206,16 +210,28 @@ export async function saveLocalDraftAndEnqueue(
       deviceId: params.deviceId,
       actorId: params.authorId,
     };
-    if (!params.offlineLease || new Date(params.offlineLease.expiresAtUtc).getTime() <= now.getTime()) {
+    const verification = await verifyOfflineLease(
+      params.offlineLease,
+      scope,
+      params.trustedLeasePublicKeyJwk,
+      now,
+    );
+    if (!verification.valid) {
+      if (verification.reason === 'MISSING_OR_EXPIRED') {
+        throw new OfflineCapabilityError(
+          'OFFLINE_LEASE_EXPIRED',
+          'An unexpired server-issued offline lease is required to edit drafts while offline.',
+        );
+      }
+      if (verification.reason === 'SCOPE_MISMATCH') {
+        throw new OfflineCapabilityError(
+          'OFFLINE_LEASE_SCOPE_MISMATCH',
+          'Offline lease does not match the active tenant, branch, device, and clinician identity.',
+        );
+      }
       throw new OfflineCapabilityError(
-        'OFFLINE_LEASE_EXPIRED',
-        'An unexpired server-issued offline lease is required to edit drafts while offline.',
-      );
-    }
-    if (!isOfflineLeaseValid(params.offlineLease, scope, now)) {
-      throw new OfflineCapabilityError(
-        'OFFLINE_LEASE_SCOPE_MISMATCH',
-        'Offline lease is unsigned or does not match the active tenant, branch, device, and clinician identity.',
+        'OFFLINE_LEASE_SIGNATURE_INVALID',
+        'Offline lease failed ES256 cryptographic signature verification against the server public key.',
       );
     }
   }
@@ -274,6 +290,12 @@ export async function saveLocalDraftAndEnqueue(
     schemaVersion: 1,
     payloadJson,
     observedAtLocalIso: nowIso,
+    ...(params.offlineLease
+      ? {
+          leaseId: params.offlineLease.leaseId,
+          leaseSignature: params.offlineLease.serverSignature,
+        }
+      : {}),
     status: 'QUEUED',
   };
 
@@ -445,7 +467,11 @@ export async function replayQueuedCommands(params: {
     if (outcome.status === 'APPLIED' || outcome.status === 'ALREADY_APPLIED') {
       await params.storage.putCommand({ ...cmd, status: 'APPLIED', lastError: undefined });
       if (draft) {
-        await params.storage.putDraft({ ...draft, syncState: 'SYNCHRONIZED' });
+        await params.storage.putDraft({
+          ...draft,
+          baseVersion: typeof outcome.serverVersion === 'number' ? outcome.serverVersion : draft.baseVersion,
+          syncState: 'SYNCHRONIZED',
+        });
       }
       summary.applied += 1;
     } else if (outcome.status === 'CONFLICT') {

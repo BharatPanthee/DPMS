@@ -19,14 +19,22 @@ import {
   DpmsOfflineDatabase,
   LocalDraftRecord,
   SyncCommandRecord,
+  verifyOfflineLease,
 } from './offline/db';
 import {
   DexieOfflineStorageAdapter,
   OfflineCapabilityError,
+  buildAuthorScopedDraftId,
   quarantineUnsyncedDrafts,
   replayQueuedCommands,
   saveLocalDraftAndEnqueue,
 } from './offline/syncQueue';
+import {
+  PersistedWorkstationBinding,
+  loadWorkstationBinding,
+  resolveOfflineDbNamespace,
+  saveWorkstationBinding,
+} from './offline/workstationStore';
 import { useClinicSessionStore } from './store/sessionStore';
 
 const NAV_MODULES: ReadonlyArray<{ label: string; flag: FeatureFlagKey; release: string }> = [
@@ -101,10 +109,22 @@ export function App() {
   const [selectedAdDate, setSelectedAdDate] = useState(todayAd);
 
   // Scoped IndexedDB offline draft & sync queue state
+  // Restore persisted workstation binding synchronously BEFORE selecting IndexedDB namespace
   const activeTenantId = principal?.tenantId || entitlements?.tenantId || '00000000-0000-0000-0000-000000000000';
   const activeActorId = principal?.principalId || 'local-demo-clinician';
   const activeBranchId = principal?.branchIds[0] || '';
-  const [boundDeviceId, setBoundDeviceId] = useState<string | null>(null);
+  const [workstationBinding, setWorkstationBinding] = useState<PersistedWorkstationBinding | null>(() =>
+    loadWorkstationBinding(activeTenantId),
+  );
+  useEffect(() => {
+    setWorkstationBinding(loadWorkstationBinding(activeTenantId));
+  }, [activeTenantId]);
+
+  const effectiveBinding =
+    workstationBinding && workstationBinding.tenantId === activeTenantId
+      ? workstationBinding
+      : loadWorkstationBinding(activeTenantId);
+  const boundDeviceId = effectiveBinding?.deviceId ?? null;
   const activeDeviceId = boundDeviceId || WORKSTATION_DEVICE_ID;
   const activeLeaseScope = useMemo(
     () =>
@@ -118,9 +138,13 @@ export function App() {
         : undefined,
     [principal, activeBranchId, boundDeviceId],
   );
+  const offlineDbNamespace = useMemo(
+    () => resolveOfflineDbNamespace(activeTenantId, effectiveBinding),
+    [activeTenantId, effectiveBinding],
+  );
   const offlineDb = useMemo(
-    () => new DpmsOfflineDatabase(`${activeTenantId}_${activeDeviceId}`),
-    [activeTenantId, activeDeviceId],
+    () => new DpmsOfflineDatabase(offlineDbNamespace),
+    [offlineDbNamespace],
   );
   const offlineStorage = useMemo(() => new DexieOfflineStorageAdapter(offlineDb), [offlineDb]);
 
@@ -147,6 +171,43 @@ export function App() {
   useEffect(() => {
     void refreshLocalQueue();
   }, [refreshLocalQueue]);
+
+  // Restore and cryptographically verify any persisted offline lease for this bound workstation & actor
+  useEffect(() => {
+    if (!activeLeaseScope || !effectiveBinding) {
+      return;
+    }
+    let cancelled = false;
+    offlineDb.leases
+      .where('tenantId')
+      .equals(activeLeaseScope.tenantId)
+      .toArray()
+      .then(async (records) => {
+        const matching = records
+          .filter(
+            (r) =>
+              r.deviceId === activeLeaseScope.deviceId &&
+              r.branchId === activeLeaseScope.branchId &&
+              r.actorId === activeLeaseScope.actorId,
+          )
+          .sort((a, b) => Date.parse(b.expiresAtUtc) - Date.parse(a.expiresAtUtc));
+        for (const candidate of matching) {
+          const check = await verifyOfflineLease(
+            candidate,
+            activeLeaseScope,
+            effectiveBinding.leasePublicKeyJwk,
+          );
+          if (check.valid && !cancelled) {
+            setOfflineLease(candidate, true);
+            return;
+          }
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [offlineDb, activeLeaseScope, effectiveBinding, setOfflineLease]);
 
   // Load cached branding snapshot from IndexedDB when offline or before server fetch
   useEffect(() => {
@@ -301,7 +362,8 @@ export function App() {
       }
     }
     clearAuthSession();
-    setOfflineLease(null);
+    setOfflineLease(null, false);
+    setBranding(null);
     setTenantSettings(null);
     setUsageSummary(null);
     setEnrollData(null);
@@ -416,24 +478,54 @@ export function App() {
       return;
     }
     try {
-      let deviceId = boundDeviceId;
-      if (!deviceId) {
+      let binding = effectiveBinding;
+      if (!binding || binding.branchId !== activeBranchId) {
         const bound = await clinicApi.bindWorkstationDevice(accessToken, {
           branchId: activeBranchId,
           deviceName: 'Clinic PWA Workstation',
         });
-        deviceId = bound.deviceId;
-        setBoundDeviceId(deviceId);
+        binding = {
+          tenantId: principal.tenantId,
+          branchId: bound.branchId,
+          deviceId: bound.deviceId,
+          deviceName: bound.deviceName,
+          deviceCredential: bound.deviceCredential,
+          leasePublicKeyJwk: bound.leasePublicKeyJwk,
+          expiresAtUtc: bound.expiresAtUtc,
+        };
+        saveWorkstationBinding(binding);
+        setWorkstationBinding(binding);
       }
+
       const lease = await clinicApi.issueOfflineLease(accessToken, {
-        branchId: activeBranchId,
-        deviceId,
+        branchId: binding.branchId,
+        deviceId: binding.deviceId,
+        deviceCredential: binding.deviceCredential,
         ttlHours: 8,
       });
-      await offlineDb.leases.put(lease).catch(() => {});
-      setOfflineLease(lease);
+
+      const verified = await verifyOfflineLease(
+        lease,
+        {
+          tenantId: principal.tenantId,
+          branchId: binding.branchId,
+          deviceId: binding.deviceId,
+          actorId: principal.principalId,
+        },
+        binding.leasePublicKeyJwk,
+      );
+      if (!verified.valid) {
+        setOfflineError(`Server lease failed ES256 signature verification (${verified.reason}).`);
+        return;
+      }
+
+      const targetDb = new DpmsOfflineDatabase(
+        resolveOfflineDbNamespace(principal.tenantId, binding),
+      );
+      await targetDb.leases.put(lease).catch(() => {});
+      setOfflineLease(lease, true);
       setOfflineFeedback(
-        `Server-signed offline lease issued for device ${deviceId.slice(0, 8)}… (expires ${lease.expiresAtUtc}).`,
+        `ES256 server-signed offline lease verified & bound to workstation ${binding.deviceId.slice(0, 8)}… (expires ${lease.expiresAtUtc}).`,
       );
     } catch (err) {
       setOfflineError(
@@ -447,17 +539,28 @@ export function App() {
     setOfflineError(null);
     setOfflineFeedback(null);
     try {
+      const entityId = draftPatientRef.trim() || 'encounter-draft-001';
+      const existingDraftId = buildAuthorScopedDraftId(
+        activeTenantId,
+        'ENCOUNTER_DRAFT',
+        entityId,
+        activeActorId,
+      );
+      const existingDraft = await offlineStorage.getDraft(existingDraftId);
+      const nextBaseVersion = existingDraft ? existingDraft.baseVersion : 0;
+
       const { command, draft } = await saveLocalDraftAndEnqueue({
         storage: offlineStorage,
         isOnline,
         offlineLease,
+        trustedLeasePublicKeyJwk: effectiveBinding?.leasePublicKeyJwk ?? null,
         tenantId: activeTenantId,
         branchId: activeBranchId || 'branch-main',
         deviceId: activeDeviceId,
         authorId: activeActorId,
         entityType: 'ENCOUNTER_DRAFT',
-        entityId: draftPatientRef.trim() || 'encounter-draft-001',
-        baseVersion: 1,
+        entityId,
+        baseVersion: nextBaseVersion,
         operation: 'SAVE_UNSIGNED_ENCOUNTER_DRAFT',
         payload: {
           note: draftNoteText.trim() || 'Chairside observation',
@@ -488,7 +591,7 @@ export function App() {
       storage: offlineStorage,
       tenantId: activeTenantId,
       currentActorId: activeActorId,
-      dispatch: (cmd) => clinicApi.replayOfflineCommand(accessToken, cmd),
+      dispatch: (cmd) => clinicApi.replayOfflineCommand(accessToken, cmd, offlineLease),
     });
     await refreshLocalQueue();
     setOfflineFeedback(
@@ -899,6 +1002,8 @@ export function App() {
 
           {/* Nepal IRD Tax Profile & Rx Letterhead Print Alignment (US-P0-009 / #14) */}
           <TaxPrintAlignmentCard
+            key={principal?.tenantId ?? 'anonymous'}
+            tenantId={principal?.tenantId ?? null}
             accessToken={accessToken}
             canEdit={isOwnerMfa}
             isOnline={isOnline}

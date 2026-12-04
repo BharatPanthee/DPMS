@@ -6,7 +6,7 @@ import {
   evaluateEntitlement,
 } from '@dpms/shared';
 import type { ApiPrincipal, TenantBrandingState } from '../api/client';
-import { OfflineLeaseRecord, OfflineLeaseScope, isOfflineLeaseValid } from '../offline/db';
+import type { OfflineLeaseRecord, OfflineLeaseScope } from '../offline/db';
 
 interface ClinicSessionState {
   isOnline: boolean;
@@ -18,6 +18,7 @@ interface ClinicSessionState {
   branding: TenantBrandingState | null;
   entitlements: TenantEntitlements | null;
   offlineLease: OfflineLeaseRecord | null;
+  offlineLeaseVerified: boolean;
   setOnline: (online: boolean) => void;
   setAuthSession: (session: {
     accessToken: string;
@@ -28,7 +29,7 @@ interface ClinicSessionState {
   setCalendarPrimaryMode: (mode: 'BS_PRIMARY_DUAL' | 'AD_PRIMARY_DUAL') => void;
   setBranding: (branding: TenantBrandingState | null) => void;
   setEntitlements: (entitlements: TenantEntitlements | null) => void;
-  setOfflineLease: (lease: OfflineLeaseRecord | null) => void;
+  setOfflineLease: (lease: OfflineLeaseRecord | null, verified?: boolean) => void;
   canUseFeature: (flag: FeatureFlagKey, actionClass?: EntitlementActionClass) => boolean;
   hasValidOfflineLease: (expectedScope?: OfflineLeaseScope) => boolean;
 }
@@ -73,11 +74,18 @@ export const useClinicSessionStore = create<ClinicSessionState>((set, get) => ({
   branding: null,
   entitlements: DEMO_R0_ENTITLEMENTS,
   offlineLease: null,
+  offlineLeaseVerified: false,
   setOnline: (isOnline) => set({ isOnline }),
   setAuthSession: ({ accessToken, principal, mfaEnrollmentRequired }) =>
     set({ accessToken, principal, mfaEnrollmentRequired }),
   clearAuthSession: () =>
-    set({ accessToken: null, principal: null, mfaEnrollmentRequired: false }),
+    set({
+      accessToken: null,
+      principal: null,
+      mfaEnrollmentRequired: false,
+      offlineLease: null,
+      offlineLeaseVerified: false,
+    }),
   setCalendarPrimaryMode: (calendarPrimaryMode) => set({ calendarPrimaryMode }),
   setBranding: (branding) =>
     set((prev) => ({
@@ -85,9 +93,22 @@ export const useClinicSessionStore = create<ClinicSessionState>((set, get) => ({
       calendarPrimaryMode: branding?.settings?.calendarPrimaryMode ?? prev.calendarPrimaryMode,
     })),
   setEntitlements: (entitlements) => set({ entitlements }),
-  setOfflineLease: (offlineLease) => set({ offlineLease }),
+  setOfflineLease: (offlineLease, verified = false) =>
+    set({ offlineLease, offlineLeaseVerified: Boolean(offlineLease && verified) }),
   canUseFeature: (flag, actionClass = 'NEW_WORK') =>
     evaluateEntitlement(get().entitlements, flag, actionClass).allowed,
-  hasValidOfflineLease: (expectedScope?: OfflineLeaseScope) =>
-    isOfflineLeaseValid(get().offlineLease, expectedScope),
+  hasValidOfflineLease: (expectedScope?: OfflineLeaseScope) => {
+    const { offlineLease, offlineLeaseVerified } = get();
+    if (!offlineLease || !offlineLeaseVerified) return false;
+    if (Date.parse(offlineLease.expiresAtUtc) <= Date.now()) return false;
+    if (expectedScope) {
+      return (
+        offlineLease.tenantId === expectedScope.tenantId &&
+        offlineLease.branchId === expectedScope.branchId &&
+        offlineLease.deviceId === expectedScope.deviceId &&
+        offlineLease.actorId === expectedScope.actorId
+      );
+    }
+    return true;
+  },
 }));

@@ -7,5 +7,11 @@
     "outDir": "./dist-test",
     "rootDir": "./src"
   },
-  "include": ["src/offline/db.ts", "src/offline/syncQueue.ts", "src/offline/syncQueue.test.ts"]
+  "include": [
+    "src/offline/db.ts",
+    "src/offline/workstationStore.ts",
+    "src/offline/syncQueue.ts",
+    "src/offline/syncQueue.test.ts",
+    "src/components/taxFormState.ts"
+  ]
 }

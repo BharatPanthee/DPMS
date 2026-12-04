@@ -1,7 +1,13 @@
 import { FormEvent, useEffect, useId, useState } from 'react';
 import { ApiClientError, TenantSettingsState, clinicApi } from '../api/client';
+import {
+  createInitialTaxFormState,
+  editTaxFormFields,
+  syncTaxFormWithServer,
+} from './taxFormState';
 
 interface TaxPrintAlignmentCardProps {
+  tenantId: string | null;
   accessToken: string | null;
   canEdit: boolean;
   isOnline: boolean;
@@ -12,11 +18,13 @@ interface TaxPrintAlignmentCardProps {
 /**
  * Nepal IRD PAN/VAT Tax Profile & Pre-Printed Rx Letterhead Alignment Card (US-P0-009 / #14).
  * - Synchronizes cleanly whenever authoritative tenant settings load from the server while protecting
- *   dirty unsaved user edits from silent overwrite.
- * - Disables submission until real server settings have loaded so placeholder defaults can never
- *   overwrite a tenant's legal name, PAN/VAT identifier, or tax mode.
+ *   dirty unsaved user edits within the SAME tenant.
+ * - Immediately resets dirty flags and form values on logout or tenant switch so dirty edits from
+ *   Tenant A can NEVER leak into Tenant B.
+ * - Disables submission until real server settings have loaded.
  */
 export function TaxPrintAlignmentCard({
+  tenantId,
   accessToken,
   canEdit,
   isOnline,
@@ -33,90 +41,50 @@ export function TaxPrintAlignmentCard({
   const senderId = useId();
   const replyEmailId = useId();
 
-  const [legalName, setLegalName] = useState(initialSettings?.taxProfile.legalName ?? '');
-  const [taxIdentifier, setTaxIdentifier] = useState(initialSettings?.taxProfile.taxIdentifier ?? '');
-  const [taxMode, setTaxMode] = useState<'PAN_EXEMPT' | 'VAT_13_PCT'>(
-    initialSettings?.taxProfile.taxMode ?? 'PAN_EXEMPT',
+  const [formState, setFormState] = useState(() =>
+    createInitialTaxFormState(tenantId, initialSettings),
   );
-  const [receiptPaperSize, setReceiptPaperSize] = useState<'80MM_THERMAL' | 'A5_HALF_SHEET'>(
-    initialSettings?.printLayout.receiptPaperSize ?? '80MM_THERMAL',
-  );
-  const [rxPrintMode, setRxPrintMode] = useState<'FULL_BRANDED_HEADER' | 'PREPRINTED_LETTERHEAD_OVERLAY'>(
-    initialSettings?.printLayout.rxPrintMode ?? 'FULL_BRANDED_HEADER',
-  );
-  const [topMarginMm, setTopMarginMm] = useState(initialSettings?.printLayout.letterheadTopMarginMm ?? 38);
-  const [bottomMarginMm, setBottomMarginMm] = useState(
-    initialSettings?.printLayout.letterheadBottomMarginMm ?? 22,
-  );
-  const [smsSenderId, setSmsSenderId] = useState(initialSettings?.settings.smsSenderId ?? '');
-  const [replyToEmail, setReplyToEmail] = useState(initialSettings?.settings.replyToEmail ?? '');
-
-  const [isDirty, setIsDirty] = useState(false);
-  const [loadedVersion, setLoadedVersion] = useState<number | null>(
-    initialSettings ? initialSettings.settingsVersion : null,
-  );
-  const [staleServerNotice, setStaleServerNotice] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
-  const applyServerSettings = (s: TenantSettingsState) => {
-    setLegalName(s.taxProfile.legalName || '');
-    setTaxIdentifier(s.taxProfile.taxIdentifier || '');
-    setTaxMode(s.taxProfile.taxMode);
-    setReceiptPaperSize(s.printLayout.receiptPaperSize);
-    setRxPrintMode(s.printLayout.rxPrintMode);
-    setTopMarginMm(s.printLayout.letterheadTopMarginMm);
-    setBottomMarginMm(s.printLayout.letterheadBottomMarginMm);
-    setSmsSenderId(s.settings.smsSenderId || '');
-    setReplyToEmail(s.settings.replyToEmail || '');
-    setLoadedVersion(s.settingsVersion);
-    setIsDirty(false);
-    setStaleServerNotice(false);
-  };
-
   useEffect(() => {
-    if (!initialSettings) {
-      setLoadedVersion(null);
-      return;
-    }
-    if (!isDirty) {
-      applyServerSettings(initialSettings);
-    } else if (loadedVersion !== initialSettings.settingsVersion) {
-      setStaleServerNotice(true);
-    }
-  }, [initialSettings, isDirty, loadedVersion]);
+    setFormState((prev) => {
+      const tenantChangedOrCleared = prev.tenantId !== tenantId || !tenantId || !initialSettings;
+      if (tenantChangedOrCleared) {
+        setFeedback(null);
+        setError(null);
+      }
+      return syncTaxFormWithServer(prev, tenantId, initialSettings);
+    });
+  }, [tenantId, initialSettings]);
 
-  const markDirty = <T,>(setter: (v: T) => void) => (value: T) => {
-    setter(value);
-    setIsDirty(true);
-  };
-
-  const settingsReady = initialSettings !== null;
+  const { fields, staleServerNotice } = formState;
+  const settingsReady = Boolean(tenantId && initialSettings !== null);
 
   const handleSave = async (e: FormEvent) => {
     e.preventDefault();
-    if (!accessToken || !canEdit || !settingsReady) return;
+    if (!accessToken || !canEdit || !settingsReady || !tenantId) return;
     setError(null);
     setFeedback(null);
     setSaving(true);
     try {
       await clinicApi.updateTaxProfile(accessToken, {
-        legalName: legalName.trim(),
-        taxIdentifier: taxIdentifier.trim() || null,
-        taxMode,
+        legalName: fields.legalName.trim(),
+        taxIdentifier: fields.taxIdentifier.trim() || null,
+        taxMode: fields.taxMode,
       });
       await clinicApi.updateSettings(accessToken, {
-        receiptPaperSize,
-        rxPrintMode,
-        letterheadTopMarginMm: Number(topMarginMm),
-        letterheadBottomMarginMm: Number(bottomMarginMm),
-        smsSenderId: smsSenderId.trim() || undefined,
-        replyToEmail: replyToEmail.trim() || undefined,
+        receiptPaperSize: fields.receiptPaperSize,
+        rxPrintMode: fields.rxPrintMode,
+        letterheadTopMarginMm: Number(fields.topMarginMm),
+        letterheadBottomMarginMm: Number(fields.bottomMarginMm),
+        smsSenderId: fields.smsSenderId.trim() || undefined,
+        replyToEmail: fields.replyToEmail.trim() || undefined,
       });
       const latest = await clinicApi.fetchSettings(accessToken);
       onSaved(latest);
-      applyServerSettings(latest);
+      setFormState(createInitialTaxFormState(tenantId, latest));
       setFeedback(
         `Saved IRD tax & print config (settings v${latest.settingsVersion}, tax status: ${latest.taxProfile.taxProfileStatus}).`,
       );
@@ -132,11 +100,11 @@ export function TaxPrintAlignmentCard({
       <div className="dpms-card-head">
         <h2>Nepal IRD Tax Profile, Receipt Size & Rx Letterhead Margins (US-P0-009)</h2>
         <div className="dpms-btn-row">
-          {staleServerNotice && initialSettings && (
+          {staleServerNotice && initialSettings && tenantId && (
             <button
               type="button"
               className="dpms-btn-secondary"
-              onClick={() => applyServerSettings(initialSettings)}
+              onClick={() => setFormState(createInitialTaxFormState(tenantId, initialSettings))}
             >
               Reload Server Values (v{initialSettings.settingsVersion})
             </button>
@@ -176,9 +144,9 @@ export function TaxPrintAlignmentCard({
               id={legalNameId}
               type="text"
               placeholder="Loaded from tenant legal entity…"
-              value={legalName}
+              value={fields.legalName}
               disabled={!settingsReady}
-              onChange={(e) => markDirty(setLegalName)(e.target.value)}
+              onChange={(e) => setFormState((prev) => editTaxFormFields(prev, { legalName: e.target.value }))}
               required
             />
           </div>
@@ -191,18 +159,22 @@ export function TaxPrintAlignmentCard({
               pattern="\d{9}"
               maxLength={9}
               placeholder="301234567"
-              value={taxIdentifier}
+              value={fields.taxIdentifier}
               disabled={!settingsReady}
-              onChange={(e) => markDirty(setTaxIdentifier)(e.target.value)}
+              onChange={(e) => setFormState((prev) => editTaxFormFields(prev, { taxIdentifier: e.target.value }))}
             />
           </div>
           <div className="dpms-field">
             <label htmlFor={taxModeId}>Tax Mode (D01/D02 Gated)</label>
             <select
               id={taxModeId}
-              value={taxMode}
+              value={fields.taxMode}
               disabled={!settingsReady}
-              onChange={(e) => markDirty(setTaxMode)(e.target.value as 'PAN_EXEMPT' | 'VAT_13_PCT')}
+              onChange={(e) =>
+                setFormState((prev) =>
+                  editTaxFormFields(prev, { taxMode: e.target.value as 'PAN_EXEMPT' | 'VAT_13_PCT' }),
+                )
+              }
             >
               <option value="PAN_EXEMPT">PAN_EXEMPT (Healthcare / Non-VAT)</option>
               <option value="VAT_13_PCT">VAT_13_PCT (13% Nepal VAT)</option>
@@ -215,10 +187,14 @@ export function TaxPrintAlignmentCard({
             <label htmlFor={receiptSizeId}>Receipt Paper Size</label>
             <select
               id={receiptSizeId}
-              value={receiptPaperSize}
+              value={fields.receiptPaperSize}
               disabled={!settingsReady}
               onChange={(e) =>
-                markDirty(setReceiptPaperSize)(e.target.value as '80MM_THERMAL' | 'A5_HALF_SHEET')
+                setFormState((prev) =>
+                  editTaxFormFields(prev, {
+                    receiptPaperSize: e.target.value as '80MM_THERMAL' | 'A5_HALF_SHEET',
+                  }),
+                )
               }
             >
               <option value="80MM_THERMAL">80mm Thermal POS</option>
@@ -229,11 +205,13 @@ export function TaxPrintAlignmentCard({
             <label htmlFor={rxModeId}>Rx Print Mode</label>
             <select
               id={rxModeId}
-              value={rxPrintMode}
+              value={fields.rxPrintMode}
               disabled={!settingsReady}
               onChange={(e) =>
-                markDirty(setRxPrintMode)(
-                  e.target.value as 'FULL_BRANDED_HEADER' | 'PREPRINTED_LETTERHEAD_OVERLAY',
+                setFormState((prev) =>
+                  editTaxFormFields(prev, {
+                    rxPrintMode: e.target.value as 'FULL_BRANDED_HEADER' | 'PREPRINTED_LETTERHEAD_OVERLAY',
+                  }),
                 )
               }
             >
@@ -248,9 +226,9 @@ export function TaxPrintAlignmentCard({
               type="number"
               min={0}
               max={100}
-              value={topMarginMm}
+              value={fields.topMarginMm}
               disabled={!settingsReady}
-              onChange={(e) => markDirty(setTopMarginMm)(Number(e.target.value))}
+              onChange={(e) => setFormState((prev) => editTaxFormFields(prev, { topMarginMm: Number(e.target.value) }))}
             />
           </div>
           <div className="dpms-field">
@@ -260,23 +238,26 @@ export function TaxPrintAlignmentCard({
               type="number"
               min={0}
               max={100}
-              value={bottomMarginMm}
+              value={fields.bottomMarginMm}
               disabled={!settingsReady}
-              onChange={(e) => markDirty(setBottomMarginMm)(Number(e.target.value))}
+              onChange={(e) =>
+                setFormState((prev) => editTaxFormFields(prev, { bottomMarginMm: Number(e.target.value) }))
+              }
             />
           </div>
         </div>
 
         <div className="dpms-field-row">
           <div className="dpms-field">
-            <label htmlFor={senderId}>SMS Sender ID (3–11 chars)</label>
+            <label htmlFor={senderId}>SMS Sender ID (Nepal Telecom)</label>
             <input
               id={senderId}
               type="text"
-              maxLength={11}
-              value={smsSenderId}
+              maxLength={32}
+              placeholder="SMILECARE"
+              value={fields.smsSenderId}
               disabled={!settingsReady}
-              onChange={(e) => markDirty(setSmsSenderId)(e.target.value)}
+              onChange={(e) => setFormState((prev) => editTaxFormFields(prev, { smsSenderId: e.target.value }))}
             />
           </div>
           <div className="dpms-field">
@@ -285,12 +266,12 @@ export function TaxPrintAlignmentCard({
               id={replyEmailId}
               type="email"
               placeholder="care@clinic.np"
-              value={replyToEmail}
+              value={fields.replyToEmail}
               disabled={!settingsReady}
-              onChange={(e) => markDirty(setReplyToEmail)(e.target.value)}
+              onChange={(e) => setFormState((prev) => editTaxFormFields(prev, { replyToEmail: e.target.value }))}
             />
           </div>
-          <div className="dpms-field dpms-field-action">
+          <div className="dpms-field dpms-field-end">
             <button
               type="submit"
               className="dpms-btn-primary"
@@ -302,26 +283,25 @@ export function TaxPrintAlignmentCard({
         </div>
       </form>
 
+      {/* Pre-printed A4/A5 Rx Letterhead Visual Margin Preview */}
       <div
-        className="dpms-alignment-preview"
-        style={
-          {
-            '--rx-top-margin-mm': `${topMarginMm}mm`,
-            '--rx-bottom-margin-mm': `${bottomMarginMm}mm`,
-          } as React.CSSProperties
-        }
+        className="dpms-letterhead-preview"
+        style={{
+          ['--rx-top-margin-mm' as string]: `${fields.topMarginMm}mm`,
+          ['--rx-bottom-margin-mm' as string]: `${fields.bottomMarginMm}mm`,
+        }}
       >
-        <div className="dpms-align-band">
-          Reserved Top Letterhead Zone ({topMarginMm} mm · {rxPrintMode})
+        <div className="dpms-letterhead-band">
+          Reserved Top Margin: <strong>{fields.topMarginMm} mm</strong> ({fields.rxPrintMode})
         </div>
-        <div className="dpms-align-body">
-          <strong>Alignment Calibration Preview ({receiptPaperSize})</strong>
-          <span>
-            {legalName || 'Not loaded'} · PAN/VAT: {taxIdentifier || 'Not set'} · Mode: {taxMode} (
-            {initialSettings?.taxProfile.taxProfileStatus || 'PENDING_D01_D02_APPROVAL'})
-          </span>
+        <div className="dpms-letterhead-body">
+          <strong>{fields.legalName || 'Clinic Legal Entity (Not Loaded)'}</strong> ·{' '}
+          {fields.taxMode === 'VAT_13_PCT' ? `VAT 13% (${fields.taxIdentifier || 'Pending 9-digit VAT'})` : `PAN Exempt (${fields.taxIdentifier || 'Optional PAN'})`}
+          <p>Rx Body Overlay Calibration Zone · Receipt mode: {fields.receiptPaperSize}</p>
         </div>
-        <div className="dpms-align-band">Reserved Bottom Footer Zone ({bottomMarginMm} mm)</div>
+        <div className="dpms-letterhead-band">
+          Reserved Bottom Margin: <strong>{fields.bottomMarginMm} mm</strong>
+        </div>
       </div>
     </article>
   );

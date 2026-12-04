@@ -3,8 +3,11 @@ import {
   Body,
   Controller,
   ForbiddenException,
+  Get,
   Headers,
+  NotFoundException,
   Post,
+  Query,
   Req,
 } from '@nestjs/common';
 import { z } from 'zod';
@@ -26,14 +29,15 @@ const bindDeviceSchema = z.object({
 const issueLeaseSchema = z.object({
   branchId: z.string().uuid(),
   deviceId: z.string().uuid(),
+  deviceCredential: z.string().min(16).max(256).optional(),
   ttlHours: z.number().int().min(1).max(8).optional(),
 });
 
 const replayCommandSchema = z.object({
   mutationUuid: z.string().min(8).max(128),
-  branchId: z.string().min(1).max(64),
-  deviceId: z.string().min(1).max(64),
-  originalAuthorId: z.string().min(1).max(64),
+  branchId: z.string().uuid(),
+  deviceId: z.string().uuid(),
+  originalAuthorId: z.string().uuid(),
   entityType: z.enum(['ENCOUNTER_DRAFT', 'VITALS_DRAFT', 'CHART_DRAFT', 'PROFORMA_DRAFT']),
   entityId: z.string().min(1).max(128),
   baseVersion: z.number().int().min(0),
@@ -41,12 +45,27 @@ const replayCommandSchema = z.object({
   schemaVersion: z.number().int().min(1),
   payloadJson: z.string().min(2).max(65_536),
   observedAtLocalIso: z.string().min(10).max(64),
+  lease: z.object({
+    leaseId: z.string().uuid(),
+    serverSignature: z.string().min(32).max(256),
+  }),
 });
 
 @Controller('offline')
 @RequireAuth()
 export class OfflineSyncController {
   constructor(private readonly offlineSync: OfflineSyncService) {}
+
+  @Get('lease-public-key')
+  @RequireFeature('FEAT_CORE_PMS_5WAY_LOOKUP', 'HISTORICAL_READ_EXPORT')
+  getLeasePublicKey(@Req() req: AuthenticatedRequest) {
+    const requestId = req.id || 'req-unknown';
+    return {
+      data: { publicKeyJwk: this.offlineSync.getLeasePublicKeyJwk() },
+      meta: { request_id: requestId },
+      error: null,
+    };
+  }
 
   @Post('devices')
   @RequireRoles('CLINIC_OWNER_ADMIN')
@@ -78,7 +97,11 @@ export class OfflineSyncController {
 
   @Post('leases')
   @RequireFeature('FEAT_CORE_PMS_5WAY_LOOKUP', 'NEW_WORK')
-  async issueLease(@Body() rawBody: unknown, @Req() req: AuthenticatedRequest) {
+  async issueLease(
+    @Headers('x-workstation-credential') headerCredential: string | undefined,
+    @Body() rawBody: unknown,
+    @Req() req: AuthenticatedRequest,
+  ) {
     const p = req.principal;
     if (!p?.tenantId || !p.membershipId) {
       throw new ForbiddenException({ code: 'TENANT_CONTEXT_REQUIRED', message: 'Staff membership context missing.' });
@@ -91,13 +114,17 @@ export class OfflineSyncController {
         details: parsed.error.flatten(),
       });
     }
+    const deviceCredential = headerCredential?.trim() || parsed.data.deviceCredential?.trim() || '';
     const requestId = req.id || 'req-unknown';
     const data = await this.offlineSync.issueOfflineLease({
       tenantId: p.tenantId,
       actorId: p.principalId,
       membershipId: p.membershipId,
       actorRole: p.roles[0] || 'STAFF',
-      ...parsed.data,
+      branchId: parsed.data.branchId,
+      deviceId: parsed.data.deviceId,
+      deviceCredential,
+      ttlHours: parsed.data.ttlHours,
       requestId,
     });
     return { data, meta: { request_id: requestId }, error: null };
@@ -128,15 +155,42 @@ export class OfflineSyncController {
         details: parsed.error.flatten(),
       });
     }
+    const { lease, ...command } = parsed.data;
     const requestId = req.id || 'req-unknown';
     const data = await this.offlineSync.replayOfflineCommand({
       tenantId: p.tenantId,
       currentActorId: p.principalId,
       actorRole: p.roles[0] || 'STAFF',
       idempotencyKey: idempotencyKey.trim(),
-      command: parsed.data,
+      lease,
+      command,
       requestId,
     });
     return { data, meta: { request_id: requestId }, error: null };
+  }
+
+  @Get('drafts')
+  @RequireFeature('FEAT_CORE_PMS_5WAY_LOOKUP', 'HISTORICAL_READ_EXPORT')
+  async getDraft(
+    @Query('entityType') entityType: string | undefined,
+    @Query('entityId') entityId: string | undefined,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    const tenantId = req.principal?.tenantId;
+    if (!tenantId) {
+      throw new ForbiddenException({ code: 'TENANT_CONTEXT_REQUIRED', message: 'Tenant context missing.' });
+    }
+    if (!entityType || !entityId) {
+      throw new BadRequestException({
+        code: 'VALIDATION_ERROR',
+        message: 'entityType and entityId query parameters are required.',
+      });
+    }
+    const draft = await this.offlineSync.getPersistedDraft(tenantId, entityType, entityId);
+    if (!draft) {
+      throw new NotFoundException({ code: 'DRAFT_NOT_FOUND', message: 'Offline draft not found.' });
+    }
+    const requestId = req.id || 'req-unknown';
+    return { data: draft, meta: { request_id: requestId }, error: null };
   }
 }
