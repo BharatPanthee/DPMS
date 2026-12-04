@@ -14,15 +14,11 @@ import {
   evaluateEntitlement,
 } from '@dpms/shared';
 import { EntitlementCacheService } from '../cache/entitlement-cache.service';
+import { AuthService, ResolvedPrincipal } from '../../modules/auth/auth.service';
 
-export interface RequestPrincipal {
-  principalId: string;
-  tenantId: string | null; // null for SAAS_SUPER_ADMIN control-plane requests
-  branchIds: string[];
-  roles: AppRole[];
-  mfaVerified: boolean;
+export type RequestPrincipal = ResolvedPrincipal & {
   deviceId?: string;
-}
+};
 
 export interface AuthenticatedRequest {
   principal?: RequestPrincipal;
@@ -30,10 +26,12 @@ export interface AuthenticatedRequest {
   id?: string;
 }
 
+export const AUTH_METADATA_KEY = 'dpms:require_auth';
 export const ROLES_METADATA_KEY = 'dpms:roles';
 export const FEATURE_METADATA_KEY = 'dpms:feature';
 export const REQUIRE_MFA_KEY = 'dpms:require_mfa';
 
+export const RequireAuth = () => SetMetadata(AUTH_METADATA_KEY, true);
 export const RequireRoles = (...roles: AppRole[]) => SetMetadata(ROLES_METADATA_KEY, roles);
 export const RequireMfa = () => SetMetadata(REQUIRE_MFA_KEY, true);
 export const RequireFeature = (
@@ -42,17 +40,22 @@ export const RequireFeature = (
 ) => SetMetadata(FEATURE_METADATA_KEY, { flag, actionClass });
 
 /**
- * Dual-layer deny-by-default guard enforcing RBAC roles, MFA requirement,
- * and V4.1 action-class feature entitlements (FR-PLAT-02 / FR-PLAT-03).
+ * Live JWT authentication + deny-by-default RBAC, MFA, and V4.1 action-class
+ * entitlement guard (FR-PLAT-02 / FR-PLAT-03 / SECURITY-AND-OFFLINE.md §2).
  */
 @Injectable()
 export class AccessControlGuard implements CanActivate {
   constructor(
     private readonly reflector: Reflector,
     private readonly entitlementsCache: EntitlementCacheService,
+    private readonly authService: AuthService,
   ) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
+    const requireAuth = this.reflector.getAllAndOverride<boolean | undefined>(
+      AUTH_METADATA_KEY,
+      [context.getHandler(), context.getClass()],
+    );
     const requiredRoles = this.reflector.getAllAndOverride<AppRole[] | undefined>(
       ROLES_METADATA_KEY,
       [context.getHandler(), context.getClass()],
@@ -65,12 +68,22 @@ export class AccessControlGuard implements CanActivate {
       [context.getHandler(), context.getClass()],
     );
 
-    if (!requiredRoles && !featureSpec && !requireMfa) {
+    if (!requireAuth && !requiredRoles && !featureSpec && !requireMfa) {
       return true;
     }
 
     const req = context.switchToHttp().getRequest<AuthenticatedRequest>();
-    const principal = req.principal;
+    let principal = req.principal;
+
+    if (!principal) {
+      const authHeader = req.headers.authorization;
+      if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+        const token = authHeader.slice('Bearer '.length).trim();
+        principal = await this.authService.resolvePrincipalFromAccessToken(token);
+        req.principal = principal;
+      }
+    }
+
     if (!principal) {
       throw new UnauthorizedException({
         code: 'UNAUTHENTICATED',

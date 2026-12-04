@@ -14,6 +14,10 @@ import pg from 'pg';
 const require = createRequire(import.meta.url);
 const { IdempotencyService } = require('../../apps/api/dist/common/idempotency/idempotency.service.js');
 const { dispatchOutboxBatch, processOutboxEventAtomically } = require('../../apps/api/dist/worker.js');
+const { DatabaseService } = require('../../apps/api/dist/common/db/database.service.js');
+const { AuditService } = require('../../apps/api/dist/modules/audit/audit.service.js');
+const { AuthService } = require('../../apps/api/dist/modules/auth/auth.service.js');
+const { hashPassword, computeTotpForStep } = require('../../apps/api/dist/modules/auth/crypto.util.js');
 
 const adminUrl = process.env.DATABASE_ADMIN_URL;
 const runtimeUrl = process.env.DATABASE_URL;
@@ -74,7 +78,15 @@ if (!adminUrl || !runtimeUrl) {
   });
 
   test('AT-PLAT-02 (P1 fix): dpms_runtime has ZERO direct access to control-plane tables', async () => {
-    for (const table of ['platform_accounts', 'tenants', 'tenant_licenses', 'license_versions', 'schema_migrations']) {
+    for (const table of [
+      'platform_accounts',
+      'platform_sessions',
+      'platform_mfa_recovery_codes',
+      'tenants',
+      'tenant_licenses',
+      'license_versions',
+      'schema_migrations',
+    ]) {
       await assert.rejects(
         runtimePool.query(`SELECT 1 FROM ${table} LIMIT 1`),
         /permission denied/,
@@ -399,5 +411,205 @@ if (!adminUrl || !runtimeUrl) {
       runCommand({ opdPrefix: 'DIFF' }),
       (err) => err?.getResponse?.()?.code === 'IDEMPOTENCY_KEY_REUSED',
     );
+  });
+
+  test('US-P0-005 / AT-PLAT-02: Staff login, mandatory MFA enrollment/TOTP replay/recovery, refresh reuse family revocation & immediate deactivation revocation', async () => {
+    const dbService = new DatabaseService();
+    const authService = new AuthService(dbService, new AuditService());
+
+    try {
+      const t = await provisionTenant('authflow', 5);
+      const slugRes = await adminPool.query('SELECT slug FROM tenants WHERE id = $1', [t.tenantId]);
+      const tenantSlug = slugRes.rows[0].slug;
+
+      const testCreds = {
+        owner: { email: 'owner@auth.np', input: crypto.randomUUID() },
+        receptionist: { email: 'rec@auth.np', input: crypto.randomUUID() },
+        invalidInput: crypto.randomUUID(),
+      };
+      const ownerPwHash = await hashPassword(testCreds.owner.input);
+      const recPwHash = await hashPassword(testCreds.receptionist.input);
+
+      const { ownerAccId, recMemId } = await withTenant(runtimePool, t.tenantId, async (c) => {
+        const oAcc = crypto.randomUUID();
+        const oMem = crypto.randomUUID();
+        await c.query(
+          'INSERT INTO staff_accounts (id, tenant_id, email, full_name, password_hash) VALUES ($1,$2,$3,$4,$5)',
+          [oAcc, t.tenantId, 'owner@auth.np', 'Clinic Owner', ownerPwHash],
+        );
+        await c.query(
+          'INSERT INTO staff_memberships (id, tenant_id, staff_account_id, is_active) VALUES ($1,$2,$3,TRUE)',
+          [oMem, t.tenantId, oAcc],
+        );
+        await c.query(
+          "INSERT INTO membership_roles (tenant_id, membership_id, role) VALUES ($1,$2,'CLINIC_OWNER_ADMIN')",
+          [t.tenantId, oMem],
+        );
+
+        const rAcc = crypto.randomUUID();
+        const rMem = crypto.randomUUID();
+        await c.query(
+          'INSERT INTO staff_accounts (id, tenant_id, email, full_name, password_hash) VALUES ($1,$2,$3,$4,$5)',
+          [rAcc, t.tenantId, 'rec@auth.np', 'Front Desk', recPwHash],
+        );
+        await c.query(
+          'INSERT INTO staff_memberships (id, tenant_id, staff_account_id, is_active) VALUES ($1,$2,$3,TRUE)',
+          [rMem, t.tenantId, rAcc],
+        );
+        await c.query(
+          "INSERT INTO membership_roles (tenant_id, membership_id, role) VALUES ($1,$2,'RECEPTIONIST')",
+          [t.tenantId, rMem],
+        );
+        return { ownerAccId: oAcc, recMemId: rMem };
+      });
+
+      // 1. Bad password rejects AND durably commits DENIED audit_events row
+      await assert.rejects(
+        authService.loginStaff({
+          tenantSlug,
+          email: testCreds.owner.email,
+          password: testCreds.invalidInput,
+          requestId: 'req-bad-pw',
+        }),
+        (err) => err?.getResponse?.()?.code === 'INVALID_CREDENTIALS',
+      );
+      const deniedAudit = await withTenant(runtimePool, t.tenantId, (c) =>
+        c.query(
+          "SELECT outcome FROM audit_events WHERE tenant_id = $1 AND request_id = 'req-bad-pw' AND operation = 'LOGIN'",
+          [t.tenantId],
+        ),
+      );
+      assert.equal(deniedAudit.rowCount, 1);
+      assert.equal(deniedAudit.rows[0].outcome, 'DENIED');
+
+      // 2. Owner initial login flags mfaEnrollmentRequired=true, mfaVerified=false
+      const initLogin = await authService.loginStaff({
+        tenantSlug,
+        email: testCreds.owner.email,
+        password: testCreds.owner.input,
+        requestId: 'req-owner-login-1',
+      });
+      assert.equal(initLogin.mfaVerified, false);
+      assert.equal(initLogin.mfaEnrollmentRequired, true);
+
+      // 3. Enroll + verify TOTP MFA -> upgrades session to mfaVerified=true & returns 8 recovery codes
+      const enrolled = await authService.enrollMfa(initLogin.principal);
+      assert.ok(enrolled.otpauthUri.startsWith('otpauth://totp/'));
+
+      const step = Math.floor(Date.now() / 1000 / 30);
+      const codeNow = computeTotpForStep(enrolled.secretBase32, step);
+      const verified = await authService.verifyAndActivateMfa(initLogin.principal, codeNow, 'req-mfa-verify');
+      assert.equal(verified.recoveryCodes.length, 8);
+
+      const resolvedMfa = await authService.resolvePrincipalFromAccessToken(verified.accessToken);
+      assert.equal(resolvedMfa.mfaVerified, true);
+      assert.equal(resolvedMfa.principalId, ownerAccId);
+
+      // Re-enrolling MFA on an already MFA-enabled account must be rejected (no downgrade)
+      await assert.rejects(
+        authService.enrollMfa(resolvedMfa),
+        (err) => err?.getResponse?.()?.code === 'MFA_ALREADY_ENABLED',
+      );
+
+      // 4. Subsequent owner login without MFA code fails with MFA_CHALLENGE_REQUIRED; replayed TOTP fails
+      await assert.rejects(
+        authService.loginStaff({
+          tenantSlug,
+          email: testCreds.owner.email,
+          password: testCreds.owner.input,
+          requestId: 'req-mfa-missing',
+        }),
+        (err) => err?.getResponse?.()?.code === 'MFA_CHALLENGE_REQUIRED',
+      );
+      await assert.rejects(
+        authService.loginStaff({
+          tenantSlug,
+          email: testCreds.owner.email,
+          password: testCreds.owner.input,
+          totpCode: codeNow, // same step already used during enrollment!
+          requestId: 'req-totp-replay',
+        }),
+        (err) => err?.getResponse?.()?.code === 'INVALID_MFA_CODE',
+      );
+
+      // 5. One-time recovery code succeeds once, then rejects on second use
+      const rcLogin = await authService.loginStaff({
+        tenantSlug,
+        email: testCreds.owner.email,
+        password: testCreds.owner.input,
+        recoveryCode: verified.recoveryCodes[0],
+        requestId: 'req-rc-1',
+      });
+      assert.equal(rcLogin.mfaVerified, true);
+      await assert.rejects(
+        authService.loginStaff({
+          tenantSlug,
+          email: testCreds.owner.email,
+          password: testCreds.owner.input,
+          recoveryCode: verified.recoveryCodes[0],
+          requestId: 'req-rc-reuse',
+        }),
+        (err) => err?.getResponse?.()?.code === 'INVALID_MFA_CODE',
+      );
+
+      // 6. Refresh token rotation & reuse detection revokes entire token family
+      const r1Cookie = rcLogin.refreshCookieValue;
+      const rotated = await authService.rotateRefreshToken({
+        refreshCookieValue: r1Cookie,
+        requestId: 'req-rotate-1',
+      });
+      const r2Cookie = rotated.refreshCookieValue;
+      assert.notEqual(r1Cookie, r2Cookie);
+
+      // Attacker replays already-rotated r1Cookie -> REFRESH_TOKEN_REUSED & revokes r2Cookie family
+      await assert.rejects(
+        authService.rotateRefreshToken({
+          refreshCookieValue: r1Cookie,
+          requestId: 'req-reuse-attack',
+        }),
+        (err) => err?.getResponse?.()?.code === 'REFRESH_TOKEN_REUSED',
+      );
+      await assert.rejects(
+        authService.rotateRefreshToken({
+          refreshCookieValue: r2Cookie,
+          requestId: 'req-post-family-revoke',
+        }),
+        (err) => err?.getResponse?.()?.code === 'REFRESH_TOKEN_REUSED',
+      );
+
+      // 7. Immediate revocation on staff deactivation (existing unexpired JWT + refresh immediately denied)
+      const recLogin = await authService.loginStaff({
+        tenantSlug,
+        email: testCreds.receptionist.email,
+        password: testCreds.receptionist.input,
+        requestId: 'req-rec-login',
+      });
+      const recPrincipalBefore = await authService.resolvePrincipalFromAccessToken(recLogin.accessToken);
+      assert.deepEqual(recPrincipalBefore.roles, ['RECEPTIONIST']);
+
+      // Deactivate receptionist & bump revocation_version (mirrors StaffController.deactivate)
+      await withTenant(runtimePool, t.tenantId, (c) =>
+        c.query(
+          `UPDATE staff_memberships
+              SET is_active = FALSE, revocation_version = revocation_version + 1
+            WHERE tenant_id = $1 AND id = $2`,
+          [t.tenantId, recMemId],
+        ),
+      );
+
+      await assert.rejects(
+        authService.resolvePrincipalFromAccessToken(recLogin.accessToken),
+        (err) => err?.getResponse?.()?.code === 'SESSION_REVOKED',
+      );
+      await assert.rejects(
+        authService.rotateRefreshToken({
+          refreshCookieValue: recLogin.refreshCookieValue,
+          requestId: 'req-rec-refresh-after-deact',
+        }),
+        (err) => err?.getResponse?.()?.code === 'SESSION_REVOKED',
+      );
+    } finally {
+      await dbService.onModuleDestroy();
+    }
   });
 }

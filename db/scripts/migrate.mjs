@@ -78,6 +78,8 @@ try {
       membership_roles,
       membership_branches,
       staff_invitations,
+      staff_sessions,
+      staff_mfa_recovery_codes,
       registered_devices,
       offline_leases,
       command_results,

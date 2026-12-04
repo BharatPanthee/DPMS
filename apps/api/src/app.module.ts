@@ -6,6 +6,8 @@ import { AccessControlGuard } from './common/guards/access-control.guard';
 import { IdempotencyService } from './common/idempotency/idempotency.service';
 import { OutboxService } from './common/outbox/outbox.service';
 import { AuditService } from './modules/audit/audit.service';
+import { AuthController } from './modules/auth/auth.controller';
+import { AuthService } from './modules/auth/auth.service';
 import { HealthController } from './modules/health/health.controller';
 import { PlatformController } from './modules/platform/platform.controller';
 import { StaffController } from './modules/staff/staff.controller';
@@ -14,6 +16,7 @@ import { TenantSettingsController } from './modules/tenant-settings/tenant-setti
 @Module({
   controllers: [
     HealthController,
+    AuthController,
     PlatformController,
     StaffController,
     TenantSettingsController,
@@ -24,6 +27,7 @@ import { TenantSettingsController } from './modules/tenant-settings/tenant-setti
     IdempotencyService,
     OutboxService,
     AuditService,
+    AuthService,
     {
       provide: APP_GUARD,
       useClass: AccessControlGuard,
