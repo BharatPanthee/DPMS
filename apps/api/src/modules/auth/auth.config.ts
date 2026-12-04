@@ -9,6 +9,13 @@ export interface AuthRuntimeConfig {
   refreshTokenTtlDays: number;
   cookieSecure: boolean;
   allowedOrigins: string[];
+  loginMaxAttempts: number;
+  loginIpMaxAttempts: number;
+  loginWindowSeconds: number;
+  loginLockoutSeconds: number;
+  mfaMaxAttempts: number;
+  mfaWindowSeconds: number;
+  mfaLockoutSeconds: number;
 }
 
 /**
@@ -40,5 +47,12 @@ export function loadAuthConfig(env: NodeJS.ProcessEnv = process.env): AuthRuntim
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean),
+    loginMaxAttempts: Number(env.AUTH_LOGIN_MAX_ATTEMPTS || 5),
+    loginIpMaxAttempts: Number(env.AUTH_LOGIN_IP_MAX_ATTEMPTS || 20),
+    loginWindowSeconds: Number(env.AUTH_LOGIN_WINDOW_SECONDS || 900),
+    loginLockoutSeconds: Number(env.AUTH_LOGIN_LOCKOUT_SECONDS || 900),
+    mfaMaxAttempts: Number(env.AUTH_MFA_MAX_ATTEMPTS || 5),
+    mfaWindowSeconds: Number(env.AUTH_MFA_WINDOW_SECONDS || 900),
+    mfaLockoutSeconds: Number(env.AUTH_MFA_LOCKOUT_SECONDS || 900),
   };
 }

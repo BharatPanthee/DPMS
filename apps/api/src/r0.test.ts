@@ -1,10 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHmac, randomUUID } from 'node:crypto';
+import { UnauthorizedException } from '@nestjs/common';
 import { validateClinicLogoBuffer, MAX_LOGO_BYTES } from './modules/tenant-settings/branding.validator';
 import { computeRequestFingerprint } from './common/idempotency/idempotency.service';
 import { validateLicenseQuotaDowngrade } from './modules/platform/license-downgrade.validator';
 import { loadAuthConfig } from './modules/auth/auth.config';
+import { AuthService } from './modules/auth/auth.service';
+import { AuditService } from './modules/audit/audit.service';
 import {
   computeTotpForStep,
   decryptMfaSecret,
@@ -147,8 +150,116 @@ test('SECURITY-AND-OFFLINE §2: Strict HS256 JWT rejects tampered, alg:none, exp
   const noneHeader = Buffer.from(JSON.stringify({ alg: 'none', typ: 'JWT' })).toString('base64url');
   assert.equal(verifyAccessToken(`${noneHeader}.${p}.`, cfg, nowMs + 1000), null);
 
+  // P2 fix: non-object JSON headers/payloads (null, array, string) return null cleanly instead of throwing 500
+  assert.equal(verifyAccessToken('bnVsbA.e30.', cfg, nowMs + 1000), null);
+  assert.equal(verifyAccessToken('bnVsbA.e30.abc', cfg, nowMs + 1000), null);
+  assert.equal(verifyAccessToken('W10.e30.abc', cfg, nowMs + 1000), null);
+  assert.equal(verifyAccessToken('IjEyMyI.e30.abc', cfg, nowMs + 1000), null);
+
+  // Validly signed token whose JSON payload is null or array must also return null
+  const validHeaderB64 = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+  for (const badPayload of ['null', '[]', '"str"', '42']) {
+    const badPayloadB64 = Buffer.from(badPayload).toString('base64url');
+    const badSig = createHmac('sha256', cfg.jwtAccessSecret)
+      .update(`${validHeaderB64}.${badPayloadB64}`)
+      .digest('base64url');
+    assert.equal(verifyAccessToken(`${validHeaderB64}.${badPayloadB64}.${badSig}`, cfg, nowMs + 1000), null);
+  }
+
   // Production fails closed when secrets are missing
   assert.throws(() => loadAuthConfig({ NODE_ENV: 'production' }), /JWT_ACCESS_SECRET/);
+});
+
+test('P1/P2 fixes: Malformed JWT yields 401 (never 500) and pre-MFA JWT (mfa:false) never resolves mfaVerified:true', async () => {
+  const fakeDb = {
+    withTenantTransaction: async (_tid: string, fn: (client: unknown) => Promise<unknown>) =>
+      fn({
+        query: async (sql: string) => {
+          if (sql.includes('FROM staff_memberships')) {
+            return {
+              rowCount: 1,
+              rows: [
+                {
+                  membership_id: 'mem-1',
+                  staff_account_id: 'acc-1',
+                  is_active: true,
+                  revocation_version: 1,
+                  session_id: 'sess-1',
+                  mfa_verified: true, // Even if a session row were mutated in place, mfa:false JWT cannot escalate
+                  revoked_at_utc: null,
+                  rotated_at_utc: null,
+                  expires_at_utc: new Date(Date.now() + 60_000).toISOString(),
+                },
+              ],
+            };
+          }
+          if (sql.includes('FROM membership_roles')) {
+            return { rowCount: 1, rows: [{ role: 'CLINIC_OWNER_ADMIN' }] };
+          }
+          return { rowCount: 0, rows: [] };
+        },
+      }),
+    withPlatformTransaction: async (fn: (client: unknown) => Promise<unknown>) =>
+      fn({
+        query: async () => ({
+          rowCount: 1,
+          rows: [
+            {
+              id: 'plat-1',
+              is_active: true,
+              revocation_version: 1,
+              session_id: 'psess-1',
+              mfa_verified: true,
+              revoked_at_utc: null,
+              rotated_at_utc: null,
+              expires_at_utc: new Date(Date.now() + 60_000).toISOString(),
+            },
+          ],
+        }),
+      }),
+  };
+
+  const authService = new AuthService(fakeDb as never, new AuditService());
+
+  // Malformed Bearer bnVsbA.e30. returns 401 UnauthorizedException instead of throwing TypeError (500)
+  await assert.rejects(
+    authService.resolvePrincipalFromAccessToken('bnVsbA.e30.'),
+    (err: unknown) =>
+      err instanceof UnauthorizedException &&
+      (err.getResponse() as { code?: string })?.code === 'INVALID_ACCESS_TOKEN',
+  );
+
+  // Pre-MFA staff token (mfa: false) never resolves to mfaVerified: true even if session has mfa_verified=true
+  const { token: preMfaStaff } = signAccessToken(
+    {
+      typ: 'staff',
+      sub: 'acc-1',
+      sid: 'sess-1',
+      tid: '11111111-1111-1111-1111-111111111111',
+      mid: 'mem-1',
+      rv: 1,
+      mfa: false,
+    },
+    authService.config,
+  );
+  const resolvedStaff = await authService.resolvePrincipalFromAccessToken(preMfaStaff);
+  assert.equal(resolvedStaff.mfaVerified, false);
+
+  // Pre-MFA platform token (mfa: false) never resolves to mfaVerified: true
+  const { token: preMfaPlat } = signAccessToken(
+    {
+      typ: 'platform',
+      sub: 'plat-1',
+      sid: 'psess-1',
+      tid: null,
+      mid: null,
+      rv: 1,
+      mfa: false,
+    },
+    authService.config,
+  );
+  const resolvedPlat = await authService.resolvePrincipalFromAccessToken(preMfaPlat);
+  assert.equal(resolvedPlat.mfaVerified, false);
 });
 
 test('SECURITY-AND-OFFLINE §2: RFC 6238 TOTP verifies skew window, blocks replay, and encrypts secrets with AES-256-GCM', () => {

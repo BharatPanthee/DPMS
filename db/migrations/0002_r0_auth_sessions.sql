@@ -88,7 +88,19 @@ CREATE TABLE IF NOT EXISTS staff_mfa_recovery_codes (
     FOREIGN KEY (tenant_id, staff_account_id) REFERENCES staff_accounts (tenant_id, id)
 );
 
--- 4. Apply ENABLE + FORCE RLS to the new tenant-scoped auth tables
+-- 4. Shared Auth Attempt Throttling / Lockout Store (Platform-managed, ZERO privileges for dpms_runtime)
+CREATE TABLE IF NOT EXISTS auth_rate_limits (
+  bucket_key             VARCHAR(64) PRIMARY KEY, -- SHA-256 hex of scope + identifier
+  attempt_count          INTEGER NOT NULL DEFAULT 0,
+  window_started_at_utc  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  locked_until_utc       TIMESTAMPTZ NULL,
+  updated_at_utc         TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_auth_rate_limits_updated
+  ON auth_rate_limits (updated_at_utc);
+
+-- 5. Apply ENABLE + FORCE RLS to the new tenant-scoped auth tables
 DO $$
 DECLARE
   tbl TEXT;

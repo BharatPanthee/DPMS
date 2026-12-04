@@ -62,7 +62,8 @@ try {
   `);
 
   // Explicit deny-by-default least-privilege grants for dpms_runtime:
-  // ZERO privileges on control-plane tables (platform_accounts, tenants, tenant_licenses, license_versions, schema_migrations).
+  // ZERO privileges on control-plane tables (platform_accounts, platform_sessions, platform_mfa_recovery_codes,
+  // auth_rate_limits, tenants, tenant_licenses, license_versions, schema_migrations).
   await client.query(`
     REVOKE ALL ON ALL TABLES IN SCHEMA public FROM dpms_runtime;
     REVOKE ALL ON SCHEMA public FROM dpms_runtime;

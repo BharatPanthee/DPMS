@@ -92,22 +92,30 @@ export function signAccessToken(
   return { token: `${signingInput}.${sigB64}`, claims };
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
 export function verifyAccessToken(
   token: string,
   config: AuthRuntimeConfig,
   nowMs = Date.now(),
 ): AccessTokenClaims | null {
+  if (typeof token !== 'string' || token.length === 0) return null;
   const parts = token.split('.');
   if (parts.length !== 3) return null;
   const [headerB64, payloadB64, sigB64] = parts;
+  if (!headerB64 || !payloadB64 || !sigB64) return null;
 
-  let header: { alg?: string; typ?: string };
+  let headerRaw: unknown;
   try {
-    header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8'));
+    headerRaw = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8'));
   } catch {
     return null;
   }
-  if (header.alg !== 'HS256' || header.typ !== 'JWT') return null;
+  if (!isPlainObject(headerRaw) || headerRaw.alg !== 'HS256' || headerRaw.typ !== 'JWT') {
+    return null;
+  }
 
   const expectedSig = createHmac('sha256', config.jwtAccessSecret)
     .update(`${headerB64}.${payloadB64}`)
@@ -122,27 +130,37 @@ export function verifyAccessToken(
     return null;
   }
 
-  let claims: Partial<AccessTokenClaims>;
+  let claimsRaw: unknown;
   try {
-    claims = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+    claimsRaw = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
   } catch {
     return null;
   }
+  if (!isPlainObject(claimsRaw)) return null;
 
+  const claims = claimsRaw as Partial<AccessTokenClaims>;
   const nowSec = Math.floor(nowMs / 1000);
   if (
     claims.iss !== config.jwtIssuer ||
     claims.aud !== config.jwtAudience ||
     typeof claims.exp !== 'number' ||
+    !Number.isFinite(claims.exp) ||
     claims.exp <= nowSec ||
     typeof claims.iat !== 'number' ||
+    !Number.isFinite(claims.iat) ||
     claims.iat > nowSec + 30 ||
     (claims.typ !== 'staff' && claims.typ !== 'platform') ||
     typeof claims.sub !== 'string' ||
+    claims.sub.length === 0 ||
     typeof claims.sid !== 'string' ||
+    claims.sid.length === 0 ||
     typeof claims.rv !== 'number' ||
+    !Number.isInteger(claims.rv) ||
     typeof claims.mfa !== 'boolean' ||
-    typeof claims.jti !== 'string'
+    typeof claims.jti !== 'string' ||
+    claims.jti.length === 0 ||
+    (claims.tid !== null && typeof claims.tid !== 'string') ||
+    (claims.mid !== null && typeof claims.mid !== 'string')
   ) {
     return null;
   }

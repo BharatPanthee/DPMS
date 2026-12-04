@@ -14,7 +14,7 @@ import {
   AuthenticatedRequest,
   RequireAuth,
 } from '../../common/guards/access-control.guard';
-import { AuthService } from './auth.service';
+import { AuthService, TooManyAttemptsException } from './auth.service';
 
 export const REFRESH_COOKIE_NAME = 'dpms_refresh';
 
@@ -77,6 +77,17 @@ export class AuthController {
     }
   }
 
+  private async withRetryAfterHeader<T>(reply: CookieReply, fn: () => Promise<T>): Promise<T> {
+    try {
+      return await fn();
+    } catch (err) {
+      if (err instanceof TooManyAttemptsException) {
+        reply.header('Retry-After', String(err.retryAfterSeconds));
+      }
+      throw err;
+    }
+  }
+
   @Post('staff/login')
   async staffLogin(
     @Body() rawBody: unknown,
@@ -92,12 +103,14 @@ export class AuthController {
       });
     }
     const requestId = req.id || 'req-unknown';
-    const result = await this.auth.loginStaff({
-      ...parsed.data,
-      ipAddress: req.ip,
-      userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : undefined,
-      requestId,
-    });
+    const result = await this.withRetryAfterHeader(reply, () =>
+      this.auth.loginStaff({
+        ...parsed.data,
+        ipAddress: req.ip,
+        userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : undefined,
+        requestId,
+      }),
+    );
     this.setRefreshCookie(reply, result.refreshCookieValue);
     return {
       data: {
@@ -127,11 +140,13 @@ export class AuthController {
       });
     }
     const requestId = req.id || 'req-unknown';
-    const result = await this.auth.loginPlatform({
-      ...parsed.data,
-      ipAddress: req.ip,
-      userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : undefined,
-    });
+    const result = await this.withRetryAfterHeader(reply, () =>
+      this.auth.loginPlatform({
+        ...parsed.data,
+        ipAddress: req.ip,
+        userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : undefined,
+      }),
+    );
     this.setRefreshCookie(reply, result.refreshCookieValue);
     return {
       data: {
@@ -207,7 +222,11 @@ export class AuthController {
 
   @Post('mfa/verify')
   @RequireAuth()
-  async verifyMfa(@Body() rawBody: unknown, @Req() req: CookieRequest) {
+  async verifyMfa(
+    @Body() rawBody: unknown,
+    @Req() req: CookieRequest,
+    @Res({ passthrough: true }) reply: CookieReply,
+  ) {
     if (!req.principal) {
       throw new UnauthorizedException({ code: 'UNAUTHENTICATED', message: 'Authentication required.' });
     }
@@ -220,7 +239,23 @@ export class AuthController {
       });
     }
     const requestId = req.id || 'req-unknown';
-    const data = await this.auth.verifyAndActivateMfa(req.principal, parsed.data.totpCode, requestId);
-    return { data, meta: { request_id: requestId }, error: null };
+    const data = await this.withRetryAfterHeader(reply, () =>
+      this.auth.verifyAndActivateMfa(req.principal!, parsed.data.totpCode, requestId, {
+        ipAddress: req.ip,
+        userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : undefined,
+      }),
+    );
+    this.setRefreshCookie(reply, data.refreshCookieValue);
+    return {
+      data: {
+        accessToken: data.accessToken,
+        expiresInSeconds: data.expiresInSeconds,
+        mfaVerified: true,
+        recoveryCodes: data.recoveryCodes,
+        principal: data.principal,
+      },
+      meta: { request_id: requestId },
+      error: null,
+    };
   }
 }
