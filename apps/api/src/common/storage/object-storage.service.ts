@@ -1,5 +1,7 @@
-import { Injectable } from '@nestjs/common';
+import { Inject, Injectable, Optional } from '@nestjs/common';
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+
+export const OBJECT_STORAGE_CONFIG = Symbol('OBJECT_STORAGE_CONFIG');
 
 /**
  * Private S3-compatible Object Storage Service (MinIO locally, AWS S3 / Cloudflare R2 in prod).
@@ -160,7 +162,7 @@ export class ObjectStorageService {
   readonly config: ObjectStorageConfig;
   private readonly localObjects = new Map<string, StoredLocalObject>();
 
-  constructor(config?: ObjectStorageConfig) {
+  constructor(@Optional() @Inject(OBJECT_STORAGE_CONFIG) config?: ObjectStorageConfig) {
     this.config = config ?? loadObjectStorageConfig();
   }
 
@@ -234,11 +236,13 @@ export class ObjectStorageService {
 
     if (this.config.mode === 'local_memory') {
       const expEpoch = Math.floor(expiresAt.getTime() / 1000);
+      const tidMatch = /^tenants\/([^/]+)\//.exec(params.key);
+      const tid = tidMatch ? tidMatch[1] : '';
       const sig = createHmac('sha256', this.config.localSigningSecret)
-        .update(`${params.key}:${expEpoch}`)
+        .update(`${tid}:${params.key}:${expEpoch}`)
         .digest('base64url');
       return {
-        url: `/api/v1/tenant/branding/logo/object?key=${encodeURIComponent(params.key)}&exp=${expEpoch}&sig=${sig}`,
+        url: `/api/v1/tenant/branding/logo/object?tid=${encodeURIComponent(tid)}&key=${encodeURIComponent(params.key)}&exp=${expEpoch}&sig=${sig}`,
         expiresAtUtc: expiresAt.toISOString(),
         expiresInSeconds: ttl,
       };
@@ -253,10 +257,17 @@ export class ObjectStorageService {
     return { url, expiresAtUtc: expiresAt.toISOString(), expiresInSeconds: ttl };
   }
 
-  verifyLocalDownloadSignature(key: string, expEpoch: number, sig: string, nowMs = Date.now()): boolean {
+  verifyLocalDownloadSignature(
+    tenantId: string,
+    key: string,
+    expEpoch: number,
+    sig: string,
+    nowMs = Date.now(),
+  ): boolean {
+    if (!tenantId || !key.startsWith(`tenants/${tenantId}/branding/`)) return false;
     if (!Number.isFinite(expEpoch) || expEpoch * 1000 <= nowMs) return false;
     const expected = createHmac('sha256', this.config.localSigningSecret)
-      .update(`${key}:${expEpoch}`)
+      .update(`${tenantId}:${key}:${expEpoch}`)
       .digest('base64url');
     const a = Buffer.from(expected, 'utf8');
     const b = Buffer.from(sig, 'utf8');

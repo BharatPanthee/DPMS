@@ -74,7 +74,6 @@ const uuidSchema = z.string().uuid();
  * Settings changes create new immutable versions affecting future documents only.
  */
 @Controller('tenant')
-@RequireAuth()
 export class TenantSettingsController {
   constructor(
     private readonly db: DatabaseService,
@@ -91,6 +90,7 @@ export class TenantSettingsController {
    * Allows active PWA sessions to refresh seat caps & feature flags immediately without relogin.
    */
   @Get('entitlements')
+  @RequireAuth()
   async getEntitlements(
     @Req() req: AuthenticatedRequest,
     @Res({ passthrough: true }) reply: FastifyReply,
@@ -132,6 +132,7 @@ export class TenantSettingsController {
    * Resolved clinic operational, IRD tax profile, and per-branch print alignment settings (US-P0-008/009 / #14).
    */
   @Get('settings')
+  @RequireAuth()
   @RequireFeature('FEAT_CORE_PMS_5WAY_LOOKUP', 'HISTORICAL_READ_EXPORT')
   async getSettings(
     @Query('branchId') branchId: string | undefined,
@@ -213,6 +214,7 @@ export class TenantSettingsController {
   }
 
   @Get('branding')
+  @RequireAuth()
   @RequireFeature('FEAT_CORE_PMS_5WAY_LOOKUP', 'HISTORICAL_READ_EXPORT')
   async getBranding(
     @Query('branchId') branchId: string | undefined,
@@ -232,27 +234,25 @@ export class TenantSettingsController {
   }
 
   /**
-   * Local/dev authenticated signed-object download route (used only when ObjectStorageService runs in local_memory mode).
-   * Enforces tenant prefix isolation + HMAC signature expiry + safe inline headers.
+   * Local/dev signature-authorized object download route (mirroring short-lived <= 300s S3 presigned URLs
+   * so `<img src>` can render without a Bearer header in local_memory mode).
+   * Disabled in `s3` mode; strictly verifies tenantId + key prefix + HMAC signature + expiry.
    */
   @Get('branding/logo/object')
-  @RequireFeature('FEAT_CORE_PMS_5WAY_LOOKUP', 'HISTORICAL_READ_EXPORT')
   async streamLocalLogo(
+    @Query('tid') tid: string | undefined,
     @Query('key') key: string | undefined,
     @Query('exp') expRaw: string | undefined,
     @Query('sig') sig: string | undefined,
-    @Req() req: AuthenticatedRequest,
     @Res() reply: FastifyReply,
   ) {
-    const tenantId = req.principal?.tenantId;
-    if (!tenantId) {
-      throw new ForbiddenException({ code: 'TENANT_CONTEXT_REQUIRED', message: 'Tenant context missing.' });
+    if (this.storage.config.mode !== 'local_memory') {
+      throw new NotFoundException({ code: 'LOCAL_OBJECT_ROUTE_DISABLED', message: 'Use S3 presigned URL.' });
     }
-    const expectedPrefix = `tenants/${tenantId}/branding/`;
-    if (!key || !key.startsWith(expectedPrefix) || !expRaw || !sig) {
-      throw new ForbiddenException({ code: 'FORBIDDEN_OBJECT_ACCESS', message: 'Object access denied.' });
+    if (!tid || !uuidSchema.safeParse(tid).success || !key || !expRaw || !sig) {
+      throw new ForbiddenException({ code: 'FORBIDDEN_OBJECT_ACCESS', message: 'Signed object access denied.' });
     }
-    if (!this.storage.verifyLocalDownloadSignature(key, Number(expRaw), sig)) {
+    if (!this.storage.verifyLocalDownloadSignature(tid, key, Number(expRaw), sig)) {
       throw new ForbiddenException({ code: 'INVALID_OR_EXPIRED_SIGNATURE', message: 'Signed URL is invalid or expired.' });
     }
     const obj = this.storage.getLocalObject(key);

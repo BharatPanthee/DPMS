@@ -211,26 +211,23 @@ export class TenantBrandingService {
         }
       }
 
-      const [eventsRes, reservedRes] = await Promise.all([
-        client.query(
-          `SELECT COALESCE(SUM(delta_quantity), 0)::bigint AS used_bytes
-             FROM usage_events
-            WHERE tenant_id = $1 AND meter_type = 'STORAGE_BYTES'`,
-          [params.tenantId],
-        ),
-        client.query(
-          `SELECT COALESCE(SUM(quantity), 0)::bigint AS reserved_bytes
-             FROM usage_reservations
-            WHERE tenant_id = $1
-              AND meter_type = 'STORAGE_BYTES'
-              AND status = 'RESERVED'
-              AND expires_at_utc > now()`,
-          [params.tenantId],
-        ),
-      ]);
+      // Single combined statement snapshot under dpms:storage_quota:<tenantId> lock (prevents missed concurrent commits)
+      const usageSnapshot = await client.query(
+        `SELECT
+           (SELECT COALESCE(SUM(delta_quantity), 0)::bigint
+              FROM usage_events
+             WHERE tenant_id = $1 AND meter_type = 'STORAGE_BYTES') AS used_bytes,
+           (SELECT COALESCE(SUM(quantity), 0)::bigint
+              FROM usage_reservations
+             WHERE tenant_id = $1
+               AND meter_type = 'STORAGE_BYTES'
+               AND status = 'RESERVED'
+               AND expires_at_utc > now()) AS reserved_bytes`,
+        [params.tenantId],
+      );
 
-      const committedBytes = Number(eventsRes.rows[0]?.used_bytes ?? 0);
-      const pendingReserved = Number(reservedRes.rows[0]?.reserved_bytes ?? 0);
+      const committedBytes = Number(usageSnapshot.rows[0]?.used_bytes ?? 0);
+      const pendingReserved = Number(usageSnapshot.rows[0]?.reserved_bytes ?? 0);
       const projectedBytes = committedBytes + pendingReserved + buffer.length;
 
       if (projectedBytes > quotaBytes) {
@@ -292,6 +289,9 @@ export class TenantBrandingService {
       });
     } catch (uploadErr) {
       await this.db.withTenantTransaction(params.tenantId, async (client) => {
+        await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
+          `dpms:storage_quota:${params.tenantId}`,
+        ]);
         await client.query(
           `UPDATE usage_reservations
               SET status = 'RELEASED'
@@ -316,6 +316,11 @@ export class TenantBrandingService {
     const billingPeriod = getClinicBusinessDateAd(new Date()).slice(0, 7);
 
     const committed = await this.db.withTenantTransaction(params.tenantId, async (client) => {
+      // Acquire storage_quota lock BEFORE tenant_settings lock (consistent lock hierarchy)
+      // so finalization is strictly serialized with concurrent storage quota reservations.
+      await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
+        `dpms:storage_quota:${params.tenantId}`,
+      ]);
       await client.query(
         'SELECT pg_advisory_xact_lock(hashtextextended($1, 0))',
         [`dpms:tenant_settings:${params.tenantId}`],

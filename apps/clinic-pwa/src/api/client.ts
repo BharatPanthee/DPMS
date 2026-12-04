@@ -1,4 +1,6 @@
 import type { AppRole, TenantEntitlements } from '@dpms/shared';
+import type { OfflineLeaseRecord, SyncCommandRecord } from '../offline/db';
+import type { ServerSyncOutcome } from '../offline/syncQueue';
 
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000/api/v1').replace(/\/+$/, '');
 
@@ -308,5 +310,82 @@ export const clinicApi = {
       accessToken,
       body: input,
     });
+  },
+
+  bindWorkstationDevice(
+    accessToken: string,
+    input: { branchId: string; deviceName: string; chairId?: string | null },
+  ) {
+    return requestJson<{ deviceId: string; branchId: string; deviceName: string; expiresAtUtc: string }>(
+      '/offline/devices',
+      {
+        method: 'POST',
+        accessToken,
+        body: input,
+      },
+    );
+  },
+
+  issueOfflineLease(
+    accessToken: string,
+    input: { branchId: string; deviceId: string; ttlHours?: number },
+  ) {
+    return requestJson<OfflineLeaseRecord>('/offline/leases', {
+      method: 'POST',
+      accessToken,
+      body: input,
+    });
+  },
+
+  async replayOfflineCommand(
+    accessToken: string,
+    command: SyncCommandRecord,
+  ): Promise<ServerSyncOutcome> {
+    try {
+      const ack = await requestJson<{ status: 'APPLIED' | 'ALREADY_APPLIED' | 'CONFLICT' | 'REVIEW_REQUIRED'; reason?: string }>(
+        '/offline/commands/replay',
+        {
+          method: 'POST',
+          accessToken,
+          idempotencyKey: command.mutationUuid,
+          body: {
+            mutationUuid: command.mutationUuid,
+            branchId: command.branchId,
+            deviceId: command.deviceId,
+            originalAuthorId: command.originalAuthorId,
+            entityType: command.entityType,
+            entityId: command.entityId,
+            baseVersion: command.baseVersion,
+            operation: command.operation,
+            schemaVersion: command.schemaVersion,
+            payloadJson: command.payloadJson,
+            observedAtLocalIso: command.observedAtLocalIso,
+          },
+        },
+      );
+      if (ack.status === 'APPLIED' || ack.status === 'ALREADY_APPLIED') {
+        return { status: ack.status };
+      }
+      if (ack.status === 'REVIEW_REQUIRED') {
+        return { status: 'REVIEW_REQUIRED', reason: ack.reason || 'Clinician review required.' };
+      }
+      return { status: 'CONFLICT', reason: ack.reason || 'Server conflict detected.' };
+    } catch (err) {
+      if (err instanceof ApiClientError) {
+        if (err.status === 401) {
+          return { status: 'AUTH_REQUIRED', reason: `${err.code}: ${err.message}` };
+        }
+        if (err.status === 409 || err.status === 400) {
+          return { status: 'CONFLICT', reason: `${err.code}: ${err.message}` };
+        }
+        if (err.status === 403) {
+          return { status: 'REVIEW_REQUIRED', reason: `${err.code}: ${err.message}` };
+        }
+      }
+      return {
+        status: 'RETRYABLE',
+        reason: err instanceof Error ? err.message : 'Network error during offline replay.',
+      };
+    }
   },
 };

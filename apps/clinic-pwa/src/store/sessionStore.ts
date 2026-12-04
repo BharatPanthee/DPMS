@@ -6,7 +6,7 @@ import {
   evaluateEntitlement,
 } from '@dpms/shared';
 import type { ApiPrincipal, TenantBrandingState } from '../api/client';
-import { OfflineLeaseRecord, isOfflineLeaseValid } from '../offline/db';
+import { OfflineLeaseRecord, OfflineLeaseScope, isOfflineLeaseValid } from '../offline/db';
 
 interface ClinicSessionState {
   isOnline: boolean;
@@ -30,7 +30,7 @@ interface ClinicSessionState {
   setEntitlements: (entitlements: TenantEntitlements | null) => void;
   setOfflineLease: (lease: OfflineLeaseRecord | null) => void;
   canUseFeature: (flag: FeatureFlagKey, actionClass?: EntitlementActionClass) => boolean;
-  hasValidOfflineLease: () => boolean;
+  hasValidOfflineLease: (expectedScope?: OfflineLeaseScope) => boolean;
 }
 
 const DEMO_R0_ENTITLEMENTS: TenantEntitlements = {
@@ -88,5 +88,6 @@ export const useClinicSessionStore = create<ClinicSessionState>((set, get) => ({
   setOfflineLease: (offlineLease) => set({ offlineLease }),
   canUseFeature: (flag, actionClass = 'NEW_WORK') =>
     evaluateEntitlement(get().entitlements, flag, actionClass).allowed,
-  hasValidOfflineLease: () => isOfflineLeaseValid(get().offlineLease),
+  hasValidOfflineLease: (expectedScope?: OfflineLeaseScope) =>
+    isOfflineLeaseValid(get().offlineLease, expectedScope),
 }));

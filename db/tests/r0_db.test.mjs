@@ -23,6 +23,7 @@ const { TenantBrandingService } = require('../../apps/api/dist/modules/tenant-se
 const { UsageMeterService } = require('../../apps/api/dist/modules/usage/usage-meter.service.js');
 const { TenantTaxPrintService } = require('../../apps/api/dist/modules/tenant-settings/tax-print.service.js');
 const { EntitlementCacheService } = require('../../apps/api/dist/common/cache/entitlement-cache.service.js');
+const { OfflineSyncService, verifyOfflineLeaseSignature } = require('../../apps/api/dist/modules/offline-sync/offline-sync.service.js');
 
 const adminUrl = process.env.DATABASE_ADMIN_URL;
 const runtimeUrl = process.env.DATABASE_URL;
@@ -1376,6 +1377,144 @@ if (!adminUrl || !runtimeUrl) {
       assert.equal(v2.featureFlags.FEAT_EXTERNAL_LAB_PORTAL, true);
     } finally {
       await entitlementCache.onModuleDestroy();
+      await dbService.onModuleDestroy();
+    }
+  });
+
+  test('P1 fixes (Quota Concurrency + Server Offline Leases & Sync Replay): Concurrent SMS/storage commits cannot exceed quota, and server-signed leases & idempotent replay enforce attribution', async () => {
+    const dbService = new DatabaseService();
+    const auditService = new AuditService();
+    const usageService = new UsageMeterService(dbService, auditService);
+    const offlineSync = new OfflineSyncService(dbService, new IdempotencyService(), auditService);
+
+    try {
+      const t = await provisionTenant('quota-sync', 5);
+      // Set exact SMS quota = 3 segments so concurrent reserve+commit bursts of 8 callers can allow AT MOST 3 winners
+      await adminPool.query('UPDATE tenant_licenses SET monthly_sms_credits = 3 WHERE tenant_id = $1', [t.tenantId]);
+
+      const smsBurst = await Promise.allSettled(
+        Array.from({ length: 8 }, async (_, i) => {
+          const r = await usageService.reserveSmsCredits({
+            tenantId: t.tenantId,
+            channel: 'SMS',
+            messageBody: `OTP code ${100000 + i}`,
+            priorityClass: 'CRITICAL_OTP',
+            idempotencyKey: `race-sms-${i}-${crypto.randomUUID()}`,
+            requestId: `req-sms-race-${i}`,
+          });
+          await usageService.commitSmsReservation({
+            tenantId: t.tenantId,
+            reservationId: r.reservationId,
+            providerMessageRef: `provider-${i}`,
+            billingPeriod: r.billingPeriod,
+          });
+          return r;
+        }),
+      );
+      const winners = smsBurst.filter((r) => r.status === 'fulfilled');
+      const denied = smsBurst.filter((r) => r.status === 'rejected');
+      assert.equal(winners.length, 3, 'Concurrent SMS reserve+commit must allow at most 3 winners for quota=3');
+      assert.equal(denied.length, 5);
+      const summary = await usageService.getTenantUsageSummary(t.tenantId);
+      assert.equal(summary.sms.usedSegments, 3, 'Committed SMS usage must never exceed quota under concurrency');
+
+      // Server-issued workstation binding, signed offline lease & real idempotent command replay
+      const { staffAccId, staffMemId } = await withTenant(runtimePool, t.tenantId, async (c) => {
+        const acc = crypto.randomUUID();
+        const mem = crypto.randomUUID();
+        await c.query(
+          'INSERT INTO staff_accounts (id, tenant_id, email, full_name, password_hash) VALUES ($1,$2,$3,$4,$5)',
+          [acc, t.tenantId, 'doc@offline.np', 'Dr Offline', 'argon2id$stub'],
+        );
+        await c.query(
+          'INSERT INTO staff_memberships (id, tenant_id, staff_account_id, is_active) VALUES ($1,$2,$3,TRUE)',
+          [mem, t.tenantId, acc],
+        );
+        await c.query(
+          "INSERT INTO membership_roles (tenant_id, membership_id, role) VALUES ($1,$2,'CLINIC_OWNER_ADMIN')",
+          [t.tenantId, mem],
+        );
+        return { staffAccId: acc, staffMemId: mem };
+      });
+
+      const bound = await offlineSync.bindWorkstationDevice({
+        tenantId: t.tenantId,
+        branchId: t.branchId,
+        deviceName: 'Chair 1 iPad',
+        boundById: staffAccId,
+        requestId: 'req-bind-dev',
+      });
+      const lease = await offlineSync.issueOfflineLease({
+        tenantId: t.tenantId,
+        actorId: staffAccId,
+        membershipId: staffMemId,
+        actorRole: 'CLINIC_OWNER_ADMIN',
+        branchId: t.branchId,
+        deviceId: bound.deviceId,
+        ttlHours: 8,
+        requestId: 'req-issue-lease',
+      });
+      assert.ok(lease.serverSignature.length >= 32);
+      const signingKey = crypto.createHash('sha256').update('dpms-local-dev-offline-lease-key').digest();
+      assert.equal(verifyOfflineLeaseSignature(lease, signingKey), true);
+
+      // Replay command -> first APPLIED, repeat ALREADY_APPLIED, different clinician REVIEW_REQUIRED, online-only 403
+      const mutUuid = crypto.randomUUID();
+      const cmdPayload = {
+        mutationUuid: mutUuid,
+        branchId: t.branchId,
+        deviceId: bound.deviceId,
+        originalAuthorId: staffAccId,
+        entityType: 'ENCOUNTER_DRAFT',
+        entityId: 'enc-101',
+        baseVersion: 1,
+        operation: 'SAVE_UNSIGNED_ENCOUNTER_DRAFT',
+        schemaVersion: 1,
+        payloadJson: JSON.stringify({ note: 'BP 120/80' }),
+        observedAtLocalIso: new Date().toISOString(),
+      };
+      const firstAck = await offlineSync.replayOfflineCommand({
+        tenantId: t.tenantId,
+        currentActorId: staffAccId,
+        actorRole: 'CLINIC_OWNER_ADMIN',
+        idempotencyKey: mutUuid,
+        command: cmdPayload,
+        requestId: 'req-replay-1',
+      });
+      assert.equal(firstAck.status, 'APPLIED');
+
+      const repeatAck = await offlineSync.replayOfflineCommand({
+        tenantId: t.tenantId,
+        currentActorId: staffAccId,
+        actorRole: 'CLINIC_OWNER_ADMIN',
+        idempotencyKey: mutUuid,
+        command: cmdPayload,
+        requestId: 'req-replay-2',
+      });
+      assert.equal(repeatAck.status, 'ALREADY_APPLIED');
+
+      const wrongActorAck = await offlineSync.replayOfflineCommand({
+        tenantId: t.tenantId,
+        currentActorId: crypto.randomUUID(),
+        actorRole: 'DENTIST_SPECIALIST',
+        idempotencyKey: mutUuid,
+        command: cmdPayload,
+        requestId: 'req-replay-wrong-actor',
+      });
+      assert.equal(wrongActorAck.status, 'REVIEW_REQUIRED');
+
+      await assert.rejects(
+        offlineSync.replayOfflineCommand({
+          tenantId: t.tenantId,
+          currentActorId: staffAccId,
+          actorRole: 'CLINIC_OWNER_ADMIN',
+          idempotencyKey: mutUuid,
+          command: { ...cmdPayload, operation: 'FINALIZE_INVOICE' },
+          requestId: 'req-replay-online-only',
+        }),
+        (err) => err?.getStatus?.() === 403 && err?.getResponse?.()?.code === 'ONLINE_ONLY_OPERATION',
+      );
+    } finally {
       await dbService.onModuleDestroy();
     }
   });

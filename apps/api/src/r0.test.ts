@@ -1,7 +1,11 @@
+import 'reflect-metadata';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac, randomUUID } from 'node:crypto';
 import { UnauthorizedException } from '@nestjs/common';
+import { NestFactory } from '@nestjs/core';
+import { FastifyAdapter } from '@nestjs/platform-fastify';
+import { AppModule } from './app.module';
 import { validateClinicLogoBuffer, MAX_LOGO_BYTES } from './modules/tenant-settings/branding.validator';
 import { computeRequestFingerprint } from './common/idempotency/idempotency.service';
 import { validateLicenseQuotaDowngrade } from './modules/platform/license-downgrade.validator';
@@ -146,23 +150,56 @@ test('SECURITY-AND-OFFLINE §8 / US-P0-013: ObjectStorageService clamps presigne
   assert.equal(parsed.searchParams.get('X-Amz-SignedHeaders'), 'host');
   assert.match(parsed.searchParams.get('X-Amz-Signature') || '', /^[0-9a-f]{64}$/);
 
-  // Local memory dev/test store roundtrip + HMAC signature validation
+  // Local memory dev/test store roundtrip + tenant-bound HMAC signature validation
   const storage = new ObjectStorageService(loadObjectStorageConfig({ NODE_ENV: 'test' }));
   const payload = makePngWithDimensions(400, 120);
+  const tid = '11111111-1111-1111-1111-111111111111';
+  const objKey = `tenants/${tid}/branding/test.png`;
   await storage.putObject({
-    key: 'tenants/t1/branding/test.png',
+    key: objKey,
     body: payload,
     contentType: 'image/png',
   });
-  const dl = storage.getPresignedDownloadUrl({ key: 'tenants/t1/branding/test.png', expiresInSeconds: 999 });
+  const dl = storage.getPresignedDownloadUrl({ key: objKey, expiresInSeconds: 999 });
   assert.equal(dl.expiresInSeconds, MAX_PRESIGNED_TTL_SECONDS);
   const dlUrl = new URL(`http://localhost${dl.url}`);
+  const qTid = dlUrl.searchParams.get('tid')!;
   const key = dlUrl.searchParams.get('key')!;
   const exp = Number(dlUrl.searchParams.get('exp'));
   const sig = dlUrl.searchParams.get('sig')!;
-  assert.equal(storage.verifyLocalDownloadSignature(key, exp, sig), true);
-  assert.equal(storage.verifyLocalDownloadSignature(key, exp, `${sig.slice(0, -1)}X`), false);
-  assert.equal(storage.verifyLocalDownloadSignature(key, exp, sig, (exp + 10) * 1000), false);
+  assert.equal(qTid, tid);
+  assert.equal(storage.verifyLocalDownloadSignature(qTid, key, exp, sig), true);
+  assert.equal(storage.verifyLocalDownloadSignature('22222222-2222-2222-2222-222222222222', key, exp, sig), false);
+  assert.equal(storage.verifyLocalDownloadSignature(qTid, key, exp, `${sig.slice(0, -1)}X`), false);
+  assert.equal(storage.verifyLocalDownloadSignature(qTid, key, exp, sig, (exp + 10) * 1000), false);
+});
+
+test('P1 fix (Bootstrap): NestJS AppModule resolves all DI providers & controllers and initializes cleanly without startup errors', async () => {
+  const app = await NestFactory.create(AppModule, new FastifyAdapter(), { logger: false });
+  app.setGlobalPrefix('api/v1');
+  try {
+    await app.init();
+    const storage = app.get(ObjectStorageService);
+    assert.ok(storage, 'ObjectStorageService must resolve via Nest DI');
+
+    // P2 fix check: local signed logo route streams validly signed object WITHOUT requiring a Bearer token
+    const tid = '11111111-1111-1111-1111-111111111111';
+    const key = `tenants/${tid}/branding/boot.png`;
+    const png = makePngWithDimensions(400, 120);
+    await storage.putObject({ key, body: png, contentType: 'image/png' });
+    const signed = storage.getPresignedDownloadUrl({ key });
+
+    const fastify = app.getHttpAdapter().getInstance();
+    const okRes = await fastify.inject({ method: 'GET', url: signed.url });
+    assert.equal(okRes.statusCode, 200, 'Signed local logo URL must render via <img> without Bearer header');
+    assert.equal(okRes.headers['content-type'], 'image/png');
+    assert.equal(okRes.headers['x-content-type-options'], 'nosniff');
+
+    const badRes = await fastify.inject({ method: 'GET', url: `${signed.url}tampered` });
+    assert.equal(badRes.statusCode, 403, 'Tampered local logo signature must be rejected with 403');
+  } finally {
+    await app.close();
+  }
 });
 
 test('US-P0-004 / FR-COM-03: SMS segment calculator counts GSM-7 & Nepali Unicode multipart accurately and leaves email/WhatsApp unmetered', () => {

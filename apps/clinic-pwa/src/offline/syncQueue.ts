@@ -10,10 +10,11 @@ import {
  * DPMS V4.1 Offline Draft & Idempotent Sync Queue Engine (FR-PLAT-05 / US-P0-011 / SECURITY-AND-OFFLINE.md §§5–7).
  *
  * - Enforces offline capability boundaries (blocks online-only fiscal/signing/booking actions offline).
- * - Requires an unexpired server-signed offline lease when disconnected.
- * - Preserves original clinician authorship across handoffs & never deletes unsynced drafts on logout.
- * - Replays queued commands in FIFO order per aggregate (`entityId`) with `X-Idempotency-Key` and
- *   per-aggregate conflict isolation.
+ * - Requires a server-signed, unexpired, identity- and device-bound offline lease when disconnected.
+ * - Scopes drafts by author (`tenantId:entityType:entityId:originalAuthorId`) so clinician handoff never
+ *   overwrites an earlier clinician's unsynced or quarantined draft.
+ * - Persists aggregate blocking across replay invocations whenever any predecessor command is in
+ *   `CONFLICT`, `AUTH_REQUIRED`, `REVIEW_REQUIRED`, or `IN_FLIGHT` until explicitly resolved.
  */
 
 export const ONLINE_ONLY_OPERATIONS = new Set<string>([
@@ -30,6 +31,13 @@ export const ONLINE_ONLY_OPERATIONS = new Set<string>([
   'ACTIVATE_STAFF_SEAT',
 ]);
 
+export const BLOCKING_COMMAND_STATUSES = new Set<SyncCommandRecord['status']>([
+  'CONFLICT',
+  'AUTH_REQUIRED',
+  'REVIEW_REQUIRED',
+  'IN_FLIGHT',
+]);
+
 export type ServerSyncOutcome =
   | { status: 'APPLIED' }
   | { status: 'ALREADY_APPLIED' }
@@ -39,9 +47,17 @@ export type ServerSyncOutcome =
   | { status: 'RETRYABLE'; reason: string };
 
 export class OfflineCapabilityError extends Error {
-  readonly code: 'ONLINE_ONLY_OPERATION' | 'OFFLINE_LEASE_EXPIRED' | 'STORAGE_WRITE_FAILED';
+  readonly code:
+    | 'ONLINE_ONLY_OPERATION'
+    | 'OFFLINE_LEASE_EXPIRED'
+    | 'OFFLINE_LEASE_SCOPE_MISMATCH'
+    | 'STORAGE_WRITE_FAILED';
   constructor(
-    code: 'ONLINE_ONLY_OPERATION' | 'OFFLINE_LEASE_EXPIRED' | 'STORAGE_WRITE_FAILED',
+    code:
+      | 'ONLINE_ONLY_OPERATION'
+      | 'OFFLINE_LEASE_EXPIRED'
+      | 'OFFLINE_LEASE_SCOPE_MISMATCH'
+      | 'STORAGE_WRITE_FAILED',
     message: string,
   ) {
     super(message);
@@ -50,11 +66,21 @@ export class OfflineCapabilityError extends Error {
   }
 }
 
+export function buildAuthorScopedDraftId(
+  tenantId: string,
+  entityType: string,
+  entityId: string,
+  originalAuthorId: string,
+): string {
+  return `${tenantId}:${entityType}:${entityId}:${originalAuthorId}`;
+}
+
 export interface OfflineStorageAdapter {
   putDraft(draft: LocalDraftRecord): Promise<void>;
   getDraft(draftId: string): Promise<LocalDraftRecord | undefined>;
   listDrafts(tenantId: string): Promise<LocalDraftRecord[]>;
   putCommand(command: SyncCommandRecord): Promise<void>;
+  getCommand(mutationUuid: string): Promise<SyncCommandRecord | undefined>;
   listCommands(tenantId: string): Promise<SyncCommandRecord[]>;
 }
 
@@ -91,6 +117,10 @@ export class DexieOfflineStorageAdapter implements OfflineStorageAdapter {
     }
   }
 
+  async getCommand(mutationUuid: string): Promise<SyncCommandRecord | undefined> {
+    return this.db.syncCommands.get(mutationUuid);
+  }
+
   async listCommands(tenantId: string): Promise<SyncCommandRecord[]> {
     return this.db.syncCommands.where('tenantId').equals(tenantId).toArray();
   }
@@ -115,6 +145,11 @@ export class InMemoryOfflineStorageAdapter implements OfflineStorageAdapter {
 
   async putCommand(command: SyncCommandRecord): Promise<void> {
     this.commands.set(command.mutationUuid, { ...command });
+  }
+
+  async getCommand(mutationUuid: string): Promise<SyncCommandRecord | undefined> {
+    const c = this.commands.get(mutationUuid);
+    return c ? { ...c } : undefined;
   }
 
   async listCommands(tenantId: string): Promise<SyncCommandRecord[]> {
@@ -146,8 +181,11 @@ export interface EnqueueDraftParams {
 }
 
 /**
- * Persists an unsigned local clinical/proforma draft immediately and enqueues an idempotent sync command.
- * Enforces V4.1 offline capability matrix & unexpired offline lease when offline.
+ * Persists an unsigned local clinical/proforma draft immediately under an author-scoped key and
+ * enqueues an idempotent sync command.
+ * - Enforces V4.1 offline capability matrix & server-signed identity-bound offline lease when offline.
+ * - If another clinician holds an unsynced/quarantined draft for the same entity, preserves that
+ *   clinician's draft untouched and records the new clinician's entry as a linked addendum draft.
  */
 export async function saveLocalDraftAndEnqueue(
   params: EnqueueDraftParams,
@@ -161,17 +199,51 @@ export async function saveLocalDraftAndEnqueue(
     );
   }
 
-  if (!params.isOnline && !isOfflineLeaseValid(params.offlineLease, now)) {
-    throw new OfflineCapabilityError(
-      'OFFLINE_LEASE_EXPIRED',
-      'An unexpired device/user offline lease is required to edit drafts while offline.',
-    );
+  if (!params.isOnline) {
+    const scope = {
+      tenantId: params.tenantId,
+      branchId: params.branchId,
+      deviceId: params.deviceId,
+      actorId: params.authorId,
+    };
+    if (!params.offlineLease || new Date(params.offlineLease.expiresAtUtc).getTime() <= now.getTime()) {
+      throw new OfflineCapabilityError(
+        'OFFLINE_LEASE_EXPIRED',
+        'An unexpired server-issued offline lease is required to edit drafts while offline.',
+      );
+    }
+    if (!isOfflineLeaseValid(params.offlineLease, scope, now)) {
+      throw new OfflineCapabilityError(
+        'OFFLINE_LEASE_SCOPE_MISMATCH',
+        'Offline lease is unsigned or does not match the active tenant, branch, device, and clinician identity.',
+      );
+    }
   }
 
   const nowIso = now.toISOString();
-  const draftId = `${params.tenantId}:${params.entityType}:${params.entityId}`;
+  const draftId = buildAuthorScopedDraftId(
+    params.tenantId,
+    params.entityType,
+    params.entityId,
+    params.authorId,
+  );
+
+  // Check if another clinician has an unsynced/quarantined draft for the same entity -> link as addendum
+  const existingTenantDrafts = await params.storage.listDrafts(params.tenantId);
+  const priorOtherAuthorDraft = existingTenantDrafts.find(
+    (d) =>
+      d.entityType === params.entityType &&
+      d.entityId === params.entityId &&
+      d.originalAuthorId !== params.authorId &&
+      d.syncState !== 'SYNCHRONIZED',
+  );
+
   const mutationUuid = generateUuid();
-  const payloadJson = JSON.stringify(params.payload);
+  const payloadJson = JSON.stringify(
+    priorOtherAuthorDraft
+      ? { ...params.payload, addendumToDraftId: priorOtherAuthorDraft.draftId }
+      : params.payload,
+  );
 
   const draft: LocalDraftRecord = {
     draftId,
@@ -184,6 +256,7 @@ export async function saveLocalDraftAndEnqueue(
     baseVersion: params.baseVersion,
     payloadJson,
     syncState: 'LOCAL_ONLY',
+    ...(priorOtherAuthorDraft ? { addendumToDraftId: priorOtherAuthorDraft.draftId } : {}),
     observedAtLocalIso: nowIso,
     updatedAtIso: nowIso,
   };
@@ -246,16 +319,53 @@ export async function quarantineUnsyncedDrafts(
   return { quarantinedDrafts, reviewCommands };
 }
 
+/**
+ * Explicitly resolves a previously blocked command (`CONFLICT`, `AUTH_REQUIRED`, `REVIEW_REQUIRED`)
+ * by either requeueing it (e.g. after reauth or conflict merge) or marking it superseded/applied.
+ */
+export async function resolveBlockedCommand(params: {
+  storage: OfflineStorageAdapter;
+  mutationUuid: string;
+  resolution: 'REQUEUE' | 'DISCARD_AS_APPLIED';
+  updatedBaseVersion?: number;
+  updatedPayloadJson?: string;
+}): Promise<SyncCommandRecord | null> {
+  const cmd = await params.storage.getCommand(params.mutationUuid);
+  if (!cmd) return null;
+  const updated: SyncCommandRecord = {
+    ...cmd,
+    baseVersion: params.updatedBaseVersion ?? cmd.baseVersion,
+    payloadJson: params.updatedPayloadJson ?? cmd.payloadJson,
+    status: params.resolution === 'REQUEUE' ? 'QUEUED' : 'APPLIED',
+    lastError: undefined,
+  };
+  await params.storage.putCommand(updated);
+  const draftId = buildAuthorScopedDraftId(cmd.tenantId, cmd.entityType, cmd.entityId, cmd.originalAuthorId);
+  const draft = await params.storage.getDraft(draftId);
+  if (draft) {
+    await params.storage.putDraft({
+      ...draft,
+      baseVersion: updated.baseVersion,
+      payloadJson: updated.payloadJson,
+      syncState: params.resolution === 'REQUEUE' ? 'LOCAL_ONLY' : 'SYNCHRONIZED',
+    });
+  }
+  return updated;
+}
+
 export interface ReplaySyncResult {
   applied: number;
   conflicts: number;
   reviewRequired: number;
   authRequired: number;
   retryable: number;
+  blockedSkipped: number;
 }
 
 /**
  * Replays queued commands in FIFO order per aggregate (`entityId`) upon reconnect.
+ * - Pre-seeds `blockedAggregates` from ANY existing unresolved `CONFLICT`, `AUTH_REQUIRED`,
+ *   `REVIEW_REQUIRED`, or `IN_FLIGHT` command so unresolved predecessors keep blocking across replays.
  * - Blocks clinician impersonation (`originalAuthorId !== currentActorId` -> REVIEW_REQUIRED).
  * - Isolates failures per aggregate so one conflicted patient never blocks other patients' syncs.
  */
@@ -265,25 +375,41 @@ export async function replayQueuedCommands(params: {
   currentActorId: string;
   dispatch: (command: SyncCommandRecord) => Promise<ServerSyncOutcome>;
 }): Promise<ReplaySyncResult> {
-  const commands = (await params.storage.listCommands(params.tenantId))
+  const allCommands = await params.storage.listCommands(params.tenantId);
+
+  // Persist blocking across repeated replay invocations until explicit resolution
+  const blockedAggregates = new Set<string>();
+  for (const cmd of allCommands) {
+    if (BLOCKING_COMMAND_STATUSES.has(cmd.status)) {
+      blockedAggregates.add(cmd.entityId);
+    }
+  }
+
+  const queuedCommands = allCommands
     .filter((c) => c.status === 'QUEUED')
     .sort((a, b) => a.observedAtLocalIso.localeCompare(b.observedAtLocalIso));
 
-  const blockedAggregates = new Set<string>();
   const summary: ReplaySyncResult = {
     applied: 0,
     conflicts: 0,
     reviewRequired: 0,
     authRequired: 0,
     retryable: 0,
+    blockedSkipped: 0,
   };
 
-  for (const cmd of commands) {
+  for (const cmd of queuedCommands) {
     if (blockedAggregates.has(cmd.entityId)) {
+      summary.blockedSkipped += 1;
       continue;
     }
 
-    const draftId = `${cmd.tenantId}:${cmd.entityType}:${cmd.entityId}`;
+    const draftId = buildAuthorScopedDraftId(
+      cmd.tenantId,
+      cmd.entityType,
+      cmd.entityId,
+      cmd.originalAuthorId,
+    );
     const draft = await params.storage.getDraft(draftId);
 
     // Prevent clinician impersonation across workstation handoff (SECURITY-AND-OFFLINE.md §7)

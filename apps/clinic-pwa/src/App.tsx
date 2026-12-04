@@ -103,9 +103,24 @@ export function App() {
   // Scoped IndexedDB offline draft & sync queue state
   const activeTenantId = principal?.tenantId || entitlements?.tenantId || '00000000-0000-0000-0000-000000000000';
   const activeActorId = principal?.principalId || 'local-demo-clinician';
+  const activeBranchId = principal?.branchIds[0] || '';
+  const [boundDeviceId, setBoundDeviceId] = useState<string | null>(null);
+  const activeDeviceId = boundDeviceId || WORKSTATION_DEVICE_ID;
+  const activeLeaseScope = useMemo(
+    () =>
+      principal?.tenantId && activeBranchId && boundDeviceId
+        ? {
+            tenantId: principal.tenantId,
+            branchId: activeBranchId,
+            deviceId: boundDeviceId,
+            actorId: principal.principalId,
+          }
+        : undefined,
+    [principal, activeBranchId, boundDeviceId],
+  );
   const offlineDb = useMemo(
-    () => new DpmsOfflineDatabase(`${activeTenantId}_${WORKSTATION_DEVICE_ID}`),
-    [activeTenantId],
+    () => new DpmsOfflineDatabase(`${activeTenantId}_${activeDeviceId}`),
+    [activeTenantId, activeDeviceId],
   );
   const offlineStorage = useMemo(() => new DexieOfflineStorageAdapter(offlineDb), [offlineDb]);
 
@@ -270,7 +285,14 @@ export function App() {
 
   const handleLogout = async () => {
     setAuthError(null);
-    const quarantined = await quarantineUnsyncedDrafts(offlineStorage, activeTenantId, activeActorId);
+    let quarantinedDrafts = 0;
+    let quarantineFailed = false;
+    try {
+      const quarantined = await quarantineUnsyncedDrafts(offlineStorage, activeTenantId, activeActorId);
+      quarantinedDrafts = quarantined.quarantinedDrafts;
+    } catch {
+      quarantineFailed = true;
+    }
     if (accessToken && isOnline) {
       try {
         await clinicApi.logoutSession(accessToken);
@@ -279,14 +301,21 @@ export function App() {
       }
     }
     clearAuthSession();
+    setOfflineLease(null);
+    setTenantSettings(null);
+    setUsageSummary(null);
     setEnrollData(null);
     setRecoveryCodes(null);
     await refreshLocalQueue();
-    setAuthStatus(
-      quarantined.quarantinedDrafts > 0
-        ? `Signed out. ${quarantined.quarantinedDrafts} unsynced draft(s) quarantined for safe recovery.`
-        : 'Signed out cleanly.',
-    );
+    if (quarantineFailed) {
+      setAuthError('Signed out, but local IndexedDB quarantine encountered a storage error. Check local drafts.');
+    } else {
+      setAuthStatus(
+        quarantinedDrafts > 0
+          ? `Signed out. ${quarantinedDrafts} unsynced draft(s) quarantined for safe recovery.`
+          : 'Signed out cleanly.',
+      );
+    }
   };
 
   const handleStartMfaEnroll = async () => {
@@ -375,20 +404,42 @@ export function App() {
     }
   };
 
-  const handleGrantDevLease = () => {
-    const now = new Date();
-    const expires = new Date(now.getTime() + 8 * 60 * 60 * 1000);
-    setOfflineLease({
-      leaseId: crypto.randomUUID(),
-      tenantId: activeTenantId,
-      branchId: principal?.branchIds[0] || 'branch-main',
-      deviceId: WORKSTATION_DEVICE_ID,
-      actorId: activeActorId,
-      policyVersion: 1,
-      issuedAtUtc: now.toISOString(),
-      expiresAtUtc: expires.toISOString(),
-    });
-    setOfflineFeedback('Active 8-hour offline lease bound to this workstation session.');
+  const handleBindWorkstationAndLease = async () => {
+    setOfflineError(null);
+    setOfflineFeedback(null);
+    if (!accessToken || !principal?.tenantId || !isOnline) {
+      setOfflineError('Online authenticated session is required to obtain a server-signed offline lease.');
+      return;
+    }
+    if (!activeBranchId) {
+      setOfflineError('Staff membership must be assigned to an active branch to issue an offline lease.');
+      return;
+    }
+    try {
+      let deviceId = boundDeviceId;
+      if (!deviceId) {
+        const bound = await clinicApi.bindWorkstationDevice(accessToken, {
+          branchId: activeBranchId,
+          deviceName: 'Clinic PWA Workstation',
+        });
+        deviceId = bound.deviceId;
+        setBoundDeviceId(deviceId);
+      }
+      const lease = await clinicApi.issueOfflineLease(accessToken, {
+        branchId: activeBranchId,
+        deviceId,
+        ttlHours: 8,
+      });
+      await offlineDb.leases.put(lease).catch(() => {});
+      setOfflineLease(lease);
+      setOfflineFeedback(
+        `Server-signed offline lease issued for device ${deviceId.slice(0, 8)}… (expires ${lease.expiresAtUtc}).`,
+      );
+    } catch (err) {
+      setOfflineError(
+        err instanceof ApiClientError ? `${err.code}: ${err.message}` : 'Failed to issue server offline lease.',
+      );
+    }
   };
 
   const handleSaveOfflineDraft = async (e: FormEvent) => {
@@ -396,13 +447,13 @@ export function App() {
     setOfflineError(null);
     setOfflineFeedback(null);
     try {
-      const { command } = await saveLocalDraftAndEnqueue({
+      const { command, draft } = await saveLocalDraftAndEnqueue({
         storage: offlineStorage,
         isOnline,
         offlineLease,
         tenantId: activeTenantId,
-        branchId: principal?.branchIds[0] || 'branch-main',
-        deviceId: WORKSTATION_DEVICE_ID,
+        branchId: activeBranchId || 'branch-main',
+        deviceId: activeDeviceId,
         authorId: activeActorId,
         entityType: 'ENCOUNTER_DRAFT',
         entityId: draftPatientRef.trim() || 'encounter-draft-001',
@@ -416,7 +467,9 @@ export function App() {
       setDraftNoteText('');
       await refreshLocalQueue();
       setOfflineFeedback(
-        `Saved locally to IndexedDB (0 ms) and queued idempotent command ${command.mutationUuid.slice(0, 8)}…`,
+        draft.addendumToDraftId
+          ? `Saved addendum draft locally (${command.mutationUuid.slice(0, 8)}…) without overwriting prior clinician's draft.`
+          : `Saved locally to IndexedDB (0 ms) and queued idempotent command ${command.mutationUuid.slice(0, 8)}…`,
       );
     } catch (err) {
       setOfflineError(
@@ -427,19 +480,19 @@ export function App() {
 
   const handleReplaySyncQueue = async () => {
     setOfflineError(null);
-    if (!isOnline) {
-      setOfflineError('Device is offline; queued commands will replay once connectivity returns.');
+    if (!isOnline || !accessToken || !principal?.tenantId) {
+      setOfflineError('Online authenticated session is required to replay queued commands to the server.');
       return;
     }
     const res = await replayQueuedCommands({
       storage: offlineStorage,
       tenantId: activeTenantId,
       currentActorId: activeActorId,
-      dispatch: async () => ({ status: 'APPLIED' }),
+      dispatch: (cmd) => clinicApi.replayOfflineCommand(accessToken, cmd),
     });
     await refreshLocalQueue();
     setOfflineFeedback(
-      `Replay complete: ${res.applied} applied, ${res.conflicts} conflicts, ${res.reviewRequired} review-required, ${res.retryable} retryable.`,
+      `Server replay complete: ${res.applied} applied, ${res.conflicts} conflicts, ${res.reviewRequired} review-required, ${res.authRequired} auth-required, ${res.blockedSkipped} blocked, ${res.retryable} retryable.`,
     );
   };
 
@@ -519,8 +572,8 @@ export function App() {
             <span className={isOnline ? 'pill pill-ok' : 'pill pill-warn'}>
               {isOnline ? 'Online' : 'Offline Mode'}
             </span>
-            <span className={hasValidOfflineLease() ? 'pill pill-ok' : 'pill pill-muted'}>
-              {hasValidOfflineLease() ? 'Offline Lease Active' : 'No Offline Lease'}
+            <span className={hasValidOfflineLease(activeLeaseScope) ? 'pill pill-ok' : 'pill pill-muted'}>
+              {hasValidOfflineLease(activeLeaseScope) ? 'Server Offline Lease Active' : 'No Offline Lease'}
             </span>
             <span className={queuedCount > 0 ? 'pill pill-warn' : 'pill pill-muted'}>
               Sync Queue: {queuedCount}
@@ -764,14 +817,19 @@ export function App() {
             <div className="dpms-card-head">
               <h2>Offline Drafts & Idempotent Sync Queue (FR-PLAT-05 / US-P0-011)</h2>
               <div className="dpms-btn-row">
-                <button type="button" className="dpms-btn-secondary" onClick={handleGrantDevLease}>
-                  Bind 8h Offline Lease
+                <button
+                  type="button"
+                  className="dpms-btn-secondary"
+                  disabled={!isOnline || !accessToken || !activeBranchId || (!boundDeviceId && !isOwnerMfa)}
+                  onClick={() => void handleBindWorkstationAndLease()}
+                >
+                  {boundDeviceId ? 'Request Server Offline Lease' : 'Bind Workstation & Issue Lease'}
                 </button>
                 <button
                   type="button"
                   className="dpms-btn-primary"
-                  onClick={handleReplaySyncQueue}
-                  disabled={!isOnline || queuedCount === 0}
+                  onClick={() => void handleReplaySyncQueue()}
+                  disabled={!isOnline || !accessToken || queuedCount === 0}
                 >
                   Replay Queued ({queuedCount})
                 </button>

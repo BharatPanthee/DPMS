@@ -303,24 +303,21 @@ export class UsageMeterService {
         }
       }
 
-      const [usedRes, pendingRes] = await Promise.all([
-        client.query(
-          `SELECT COALESCE(SUM(delta_quantity), 0)::bigint AS total
-             FROM usage_events
-            WHERE tenant_id = $1 AND meter_type = 'SMS_SEGMENTS' AND billing_period = $2`,
-          [params.tenantId, billingPeriod],
-        ),
-        client.query(
-          `SELECT COALESCE(SUM(quantity), 0)::bigint AS total
-             FROM usage_reservations
-            WHERE tenant_id = $1 AND meter_type = 'SMS_SEGMENTS'
-              AND status = 'RESERVED' AND expires_at_utc > now()`,
-          [params.tenantId],
-        ),
-      ]);
+      // Single combined statement snapshot under dpms:sms_quota:<tenantId>:<period> lock
+      const smsSnapshot = await client.query(
+        `SELECT
+           (SELECT COALESCE(SUM(delta_quantity), 0)::bigint
+              FROM usage_events
+             WHERE tenant_id = $1 AND meter_type = 'SMS_SEGMENTS' AND billing_period = $2) AS used_total,
+           (SELECT COALESCE(SUM(quantity), 0)::bigint
+              FROM usage_reservations
+             WHERE tenant_id = $1 AND meter_type = 'SMS_SEGMENTS'
+               AND status = 'RESERVED' AND expires_at_utc > now()) AS reserved_total`,
+        [params.tenantId, billingPeriod],
+      );
 
-      const used = Number(usedRes.rows[0]?.total ?? 0);
-      const pending = Number(pendingRes.rows[0]?.total ?? 0);
+      const used = Number(smsSnapshot.rows[0]?.used_total ?? 0);
+      const pending = Number(smsSnapshot.rows[0]?.reserved_total ?? 0);
       const projected = used + pending + seg.billableSegments;
 
       if (projected > effectiveLimit) {
@@ -395,6 +392,10 @@ export class UsageMeterService {
   }): Promise<void> {
     const period = params.billingPeriod || this.currentBillingPeriod();
     await this.db.withTenantTransaction(params.tenantId, async (client) => {
+      // Serialize finalization under the exact same advisory lock as reservation checks
+      await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
+        `dpms:sms_quota:${params.tenantId}:${period}`,
+      ]);
       const res = await client.query(
         `UPDATE usage_reservations
             SET status = 'COMMITTED'
@@ -413,8 +414,12 @@ export class UsageMeterService {
     });
   }
 
-  async releaseSmsReservation(tenantId: string, reservationId: string): Promise<void> {
+  async releaseSmsReservation(tenantId: string, reservationId: string, billingPeriod?: string): Promise<void> {
+    const period = billingPeriod || this.currentBillingPeriod();
     await this.db.withTenantTransaction(tenantId, async (client) => {
+      await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
+        `dpms:sms_quota:${tenantId}:${period}`,
+      ]);
       await client.query(
         `UPDATE usage_reservations
             SET status = 'RELEASED'

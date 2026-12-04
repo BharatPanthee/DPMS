@@ -22,13 +22,22 @@ export interface OfflineLeaseRecord {
   branchId: string;
   deviceId: string;
   actorId: string;
+  membershipId?: string;
   policyVersion: number;
   issuedAtUtc: string;
   expiresAtUtc: string; // Max 8h server-signed lease (D09)
+  serverSignature: string; // Required HMAC-SHA256 signature issued by /api/v1/offline/leases
+}
+
+export interface OfflineLeaseScope {
+  tenantId: string;
+  branchId: string;
+  deviceId: string;
+  actorId: string;
 }
 
 export interface LocalDraftRecord {
-  draftId: string;
+  draftId: string; // Author-scoped: `${tenantId}:${entityType}:${entityId}:${originalAuthorId}`
   tenantId: string;
   branchId: string;
   deviceId: string;
@@ -38,6 +47,7 @@ export interface LocalDraftRecord {
   baseVersion: number;
   payloadJson: string;
   syncState: DraftSyncState;
+  addendumToDraftId?: string;
   observedAtLocalIso: string;
   updatedAtIso: string;
 }
@@ -68,6 +78,13 @@ export interface CachedTenantSnapshot {
   cachedAtUtc: string;
 }
 
+export const DEXIE_SCHEMA_V2 = Object.freeze({
+  leases: 'leaseId, tenantId, [tenantId+deviceId+actorId], expiresAtUtc',
+  localDrafts: 'draftId, tenantId, [tenantId+originalAuthorId], syncState, entityId',
+  syncCommands: 'mutationUuid, tenantId, [tenantId+status], entityId',
+  tenantSnapshots: 'tenantId',
+});
+
 export class DpmsOfflineDatabase extends Dexie {
   leases!: Table<OfflineLeaseRecord, string>;
   localDrafts!: Table<LocalDraftRecord, string>;
@@ -82,10 +99,32 @@ export class DpmsOfflineDatabase extends Dexie {
       syncCommands: 'mutationUuid, [tenantId+status], entityId',
       tenantSnapshots: 'tenantId',
     });
+    // v2 migration: add standalone tenantId indexes required by DexieOfflineStorageAdapter queries
+    this.version(2).stores(DEXIE_SCHEMA_V2);
   }
 }
 
-export function isOfflineLeaseValid(lease: OfflineLeaseRecord | null, now = new Date()): boolean {
+/**
+ * Validates that an offline lease is unexpired, carries a server-issued signature,
+ * and matches the active tenant, branch, workstation device, and clinician actor scope.
+ */
+export function isOfflineLeaseValid(
+  lease: OfflineLeaseRecord | null,
+  expectedScope?: OfflineLeaseScope,
+  now = new Date(),
+): boolean {
   if (!lease) return false;
-  return new Date(lease.expiresAtUtc).getTime() > now.getTime();
+  if (!lease.serverSignature || lease.serverSignature.length < 32) return false;
+  if (new Date(lease.expiresAtUtc).getTime() <= now.getTime()) return false;
+  if (expectedScope) {
+    if (
+      lease.tenantId !== expectedScope.tenantId ||
+      lease.branchId !== expectedScope.branchId ||
+      lease.deviceId !== expectedScope.deviceId ||
+      lease.actorId !== expectedScope.actorId
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
