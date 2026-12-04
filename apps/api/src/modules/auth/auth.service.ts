@@ -272,9 +272,9 @@ export class AuthService {
       for (const s of nextStates) {
         await client.query(
           `UPDATE auth_rate_limits
-              SET attempt_count = $2,
-                  window_started_at_utc = CASE WHEN $3 THEN now() ELSE window_started_at_utc END,
-                  locked_until_utc = CASE WHEN $4::int IS NOT NULL THEN now() + make_interval(secs => $4) ELSE NULL END,
+              SET attempt_count = $2::int,
+                  window_started_at_utc = CASE WHEN $3::boolean THEN now() ELSE window_started_at_utc END,
+                  locked_until_utc = CASE WHEN $4::int IS NOT NULL THEN now() + make_interval(secs => $4::int) ELSE NULL END,
                   updated_at_utc = now()
             WHERE bucket_key = $1`,
           [s.key, s.nextCount, s.resetWindow, s.lockSeconds],
@@ -314,8 +314,8 @@ export class AuthService {
         const nextCount = Math.max(0, Number(row.attempt_count) - 1);
         await client.query(
           `UPDATE auth_rate_limits
-              SET attempt_count = $2,
-                  locked_until_utc = CASE WHEN $2 < $3 THEN NULL ELSE locked_until_utc END,
+              SET attempt_count = $2::int,
+                  locked_until_utc = CASE WHEN $2::int < $3::int THEN NULL ELSE locked_until_utc END,
                   updated_at_utc = now()
             WHERE bucket_key = $1`,
           [bucket.key, nextCount, bucket.maxAttempts],

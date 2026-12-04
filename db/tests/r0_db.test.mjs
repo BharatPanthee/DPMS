@@ -740,8 +740,8 @@ if (!adminUrl || !runtimeUrl) {
 
       // --- Part B: Platform path (MFA session replacement + 5 concurrent rotation/reuse races) ---
       await adminPool.query(
-        `INSERT INTO platform_accounts (email, password_hash, mfa_enabled, is_active)
-         VALUES ($1, $2, FALSE, TRUE)`,
+        `INSERT INTO platform_accounts (email, full_name, password_hash, mfa_enabled, is_active)
+         VALUES ($1, 'Platform Race Admin', $2, FALSE, TRUE)`,
         [raceCreds.platform.email, platHash],
       );
 
@@ -875,7 +875,8 @@ if (!adminUrl || !runtimeUrl) {
       });
 
       await adminPool.query(
-        'INSERT INTO platform_accounts (email, password_hash, mfa_enabled, is_active) VALUES ($1, $2, FALSE, TRUE)',
+        `INSERT INTO platform_accounts (email, full_name, password_hash, mfa_enabled, is_active)
+         VALUES ($1, 'Platform RateLimit Admin', $2, FALSE, TRUE)`,
         [limitCreds.platform.email, platHash],
       );
 
