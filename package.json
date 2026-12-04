@@ -15,6 +15,7 @@
     "typecheck": "npm run build --workspace=@dpms/shared && npm run build --workspace=@dpms/bs-calendar && npm run typecheck --workspace=@dpms/shared && npm run typecheck --workspace=@dpms/bs-calendar && npm run typecheck --workspace=@dpms/api && npm run typecheck --workspace=@dpms/clinic-pwa",
     "test": "npm run test --workspace=@dpms/shared && npm run test --workspace=@dpms/bs-calendar && npm run test --workspace=@dpms/api && npm run test --workspace=@dpms/clinic-pwa",
     "db:migrate": "node db/scripts/migrate.mjs",
+    "dr:drill": "node db/scripts/dr-drill.mjs",
     "test:db": "node --test db/tests/r0_db.test.mjs",
     "validate:docs": "python3 docs/v4.1/validate_docs.py"
   },
