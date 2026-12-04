@@ -1,0 +1,8 @@
+{
+  "name": "DPMS Clinic Workspace",
+  "short_name": "DPMS Clinic",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f8fafc",
+  "theme_color": "#0F4C81"
+}

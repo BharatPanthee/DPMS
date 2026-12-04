@@ -1,0 +1,68 @@
+name: DPMS CI (V4.1 Docs, Typecheck, Build, Unit & PostgreSQL 16 RLS Tests)
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+jobs:
+  docs-and-app:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: dpms_admin
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: dpms
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate V4.1 documentation & financial fixtures
+        run: python3 docs/v4.1/validate_docs.py
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build all workspaces (packages + API + Clinic PWA)
+        run: npm run build
+
+      - name: Typecheck all workspaces
+        run: npm run typecheck
+
+      - name: Run unit tests (@dpms/shared, @dpms/bs-calendar, @dpms/api)
+        run: npm test
+
+      - name: Apply PostgreSQL 16 R0 migrations & runtime grants
+        env:
+          DATABASE_ADMIN_URL: postgres://dpms_admin@127.0.0.1:5432/dpms
+        run: npm run db:migrate
+
+      - name: Run live PostgreSQL 16 RLS, Seat Quota Race & Audit Immutability tests (AT-PLAT-01/02)
+        env:
+          DATABASE_ADMIN_URL: postgres://dpms_admin@127.0.0.1:5432/dpms
+          DATABASE_URL: postgres://dpms_runtime@127.0.0.1:5432/dpms
+        run: npm run test:db

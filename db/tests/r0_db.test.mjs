@@ -1,0 +1,403 @@
+/**
+ * Live PostgreSQL 16 R0 Foundation Integration Tests (AT-PLAT-01 & AT-PLAT-02 + PR #119 fixes).
+ *
+ * Requires:
+ *   DATABASE_ADMIN_URL (migration/control-plane owner)
+ *   DATABASE_URL       (non-owner dpms_runtime role with NOBYPASSRLS)
+ */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import { createRequire } from 'node:module';
+import pg from 'pg';
+
+const require = createRequire(import.meta.url);
+const { IdempotencyService } = require('../../apps/api/dist/common/idempotency/idempotency.service.js');
+const { dispatchOutboxBatch, processOutboxEventAtomically } = require('../../apps/api/dist/worker.js');
+
+const adminUrl = process.env.DATABASE_ADMIN_URL;
+const runtimeUrl = process.env.DATABASE_URL;
+
+if (!adminUrl || !runtimeUrl) {
+  test.skip('Live PostgreSQL R0 tests skipped: set DATABASE_ADMIN_URL and DATABASE_URL', () => {});
+} else {
+  const adminPool = new pg.Pool({ connectionString: adminUrl });
+  const runtimePool = new pg.Pool({ connectionString: runtimeUrl });
+
+  async function withTenant(pool, tenantId, fn) {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
+      const result = await fn(client);
+      await client.query('COMMIT');
+      return result;
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async function provisionTenant(slug, maxUsers, roleSeatLimits = null) {
+    const tenantId = crypto.randomUUID();
+    const legalEntityId = crypto.randomUUID();
+    const branchId = crypto.randomUUID();
+
+    await adminPool.query('INSERT INTO tenants (id, slug, name) VALUES ($1, $2, $3)', [
+      tenantId,
+      `${slug}-${tenantId.slice(0, 8)}`,
+      `Clinic ${slug}`,
+    ]);
+    await adminPool.query(
+      `INSERT INTO tenant_licenses (tenant_id, max_active_users, role_seat_limits, max_branches, max_dental_chairs)
+       VALUES ($1, $2, $3, 2, 2)`,
+      [tenantId, maxUsers, roleSeatLimits ? JSON.stringify(roleSeatLimits) : null],
+    );
+    await withTenant(runtimePool, tenantId, async (c) => {
+      await c.query(
+        'INSERT INTO legal_entities (id, tenant_id, legal_name) VALUES ($1, $2, $3)',
+        [legalEntityId, tenantId, `Legal ${slug}`],
+      );
+      await c.query(
+        'INSERT INTO branches (id, tenant_id, legal_entity_id, name, code) VALUES ($1, $2, $3, $4, $5)',
+        [branchId, tenantId, legalEntityId, 'Main', 'MAIN'],
+      );
+    });
+    return { tenantId, legalEntityId, branchId };
+  }
+
+  test.after(async () => {
+    await adminPool.end();
+    await runtimePool.end();
+  });
+
+  test('AT-PLAT-02 (P1 fix): dpms_runtime has ZERO direct access to control-plane tables', async () => {
+    for (const table of ['platform_accounts', 'tenants', 'tenant_licenses', 'license_versions', 'schema_migrations']) {
+      await assert.rejects(
+        runtimePool.query(`SELECT 1 FROM ${table} LIMIT 1`),
+        /permission denied/,
+        `dpms_runtime must NOT be able to SELECT from ${table}`,
+      );
+    }
+    await assert.rejects(
+      runtimePool.query('UPDATE tenant_licenses SET max_active_users = 999'),
+      /permission denied/,
+      'dpms_runtime must NOT be able to UPDATE tenant_licenses',
+    );
+  });
+
+  test('AT-PLAT-02: Non-owner RLS and composite FKs isolate Tenant A from Tenant B', async () => {
+    const a = await provisionTenant('rls-a', 5);
+    const b = await provisionTenant('rls-b', 5);
+
+    const noCtx = await runtimePool.query('SELECT id FROM branches WHERE id IN ($1, $2)', [a.branchId, b.branchId]);
+    assert.equal(noCtx.rowCount, 0);
+
+    const aReadB = await withTenant(runtimePool, a.tenantId, (c) =>
+      c.query('SELECT id FROM branches WHERE id = $1', [b.branchId]),
+    );
+    assert.equal(aReadB.rowCount, 0);
+
+    await assert.rejects(
+      withTenant(runtimePool, a.tenantId, (c) =>
+        c.query(
+          'INSERT INTO dental_chairs (tenant_id, branch_id, chair_label) VALUES ($1, $2, $3)',
+          [a.tenantId, b.branchId, 'Chair-Illegal'],
+        ),
+      ),
+    );
+  });
+
+  test('AT-PLAT-01 (P1 fix): Concurrent seat activations allow 1 winner & last-owner guard blocks deactivation, role delete, and role demotion', async () => {
+    const t = await provisionTenant('race', 3);
+
+    const mkStaff = (email, active, role) =>
+      withTenant(runtimePool, t.tenantId, async (c) => {
+        const acc = crypto.randomUUID();
+        const mem = crypto.randomUUID();
+        await c.query(
+          'INSERT INTO staff_accounts (id, tenant_id, email, full_name, password_hash) VALUES ($1,$2,$3,$4,$5)',
+          [acc, t.tenantId, email, email, 'argon2id$stub'],
+        );
+        await c.query(
+          'INSERT INTO staff_memberships (id, tenant_id, staff_account_id, is_active) VALUES ($1,$2,$3,$4)',
+          [mem, t.tenantId, acc, active],
+        );
+        await c.query(
+          'INSERT INTO membership_roles (tenant_id, membership_id, role) VALUES ($1,$2,$3)',
+          [t.tenantId, mem, role],
+        );
+        return mem;
+      });
+
+    const owner1 = await mkStaff('owner1@clinic.np', true, 'CLINIC_OWNER_ADMIN');
+    const r0 = await mkStaff('rec0@clinic.np', true, 'RECEPTIONIST');
+    assert.ok(r0);
+    const r1 = await mkStaff('rec1@clinic.np', false, 'RECEPTIONIST');
+    const r2 = await mkStaff('rec2@clinic.np', false, 'RECEPTIONIST');
+
+    // Race two concurrent activations for the single remaining seat (2 active of max 3)
+    const outcomes = await Promise.allSettled([
+      withTenant(runtimePool, t.tenantId, (c) =>
+        c.query('UPDATE staff_memberships SET is_active = TRUE WHERE id = $1', [r1]),
+      ),
+      withTenant(runtimePool, t.tenantId, (c) =>
+        c.query('UPDATE staff_memberships SET is_active = TRUE WHERE id = $1', [r2]),
+      ),
+    ]);
+
+    const fulfilled = outcomes.filter((o) => o.status === 'fulfilled');
+    const rejected = outcomes.filter((o) => o.status === 'rejected');
+    assert.equal(fulfilled.length, 1);
+    assert.equal(rejected.length, 1);
+    assert.match(String(rejected[0].reason), /SEAT_QUOTA_EXCEEDED/);
+
+    // Last owner cannot be deactivated
+    await assert.rejects(
+      withTenant(runtimePool, t.tenantId, (c) =>
+        c.query('UPDATE staff_memberships SET is_active = FALSE WHERE id = $1', [owner1]),
+      ),
+      /LAST_OWNER_CANNOT_DEACTIVATE/,
+    );
+
+    // Last owner cannot have CLINIC_OWNER_ADMIN deleted or demoted via membership_roles
+    await assert.rejects(
+      withTenant(runtimePool, t.tenantId, (c) =>
+        c.query(
+          "DELETE FROM membership_roles WHERE tenant_id = $1 AND membership_id = $2 AND role = 'CLINIC_OWNER_ADMIN'",
+          [t.tenantId, owner1],
+        ),
+      ),
+      /LAST_OWNER_CANNOT_DEMOTE/,
+    );
+    await assert.rejects(
+      withTenant(runtimePool, t.tenantId, (c) =>
+        c.query(
+          "UPDATE membership_roles SET role = 'RECEPTIONIST' WHERE tenant_id = $1 AND membership_id = $2 AND role = 'CLINIC_OWNER_ADMIN'",
+          [t.tenantId, owner1],
+        ),
+      ),
+      /LAST_OWNER_CANNOT_DEMOTE/,
+    );
+
+    // Once a second active owner holds CLINIC_OWNER_ADMIN, demoting owner1 succeeds cleanly
+    await withTenant(runtimePool, t.tenantId, (c) =>
+      c.query(
+        "INSERT INTO membership_roles (tenant_id, membership_id, role) VALUES ($1, $2, 'CLINIC_OWNER_ADMIN')",
+        [t.tenantId, r0],
+      ),
+    );
+    await withTenant(runtimePool, t.tenantId, (c) =>
+      c.query(
+        "DELETE FROM membership_roles WHERE tenant_id = $1 AND membership_id = $2 AND role = 'CLINIC_OWNER_ADMIN'",
+        [t.tenantId, owner1],
+      ),
+    );
+  });
+
+  test('AT-PLAT-01: Per-Role Seat Cap mode permits 2 RECEPTIONISTs when configured and rejects omitted role', async () => {
+    const t = await provisionTenant('rolecap', 5, {
+      CLINIC_OWNER_ADMIN: 1,
+      RECEPTIONIST: 2,
+      DENTIST_SPECIALIST: 2,
+    });
+
+    const addActive = (email, role) =>
+      withTenant(runtimePool, t.tenantId, async (c) => {
+        const acc = crypto.randomUUID();
+        const mem = crypto.randomUUID();
+        await c.query(
+          'INSERT INTO staff_accounts (id, tenant_id, email, full_name, password_hash) VALUES ($1,$2,$3,$4,$5)',
+          [acc, t.tenantId, email, email, 'argon2id$stub'],
+        );
+        await c.query(
+          'INSERT INTO staff_memberships (id, tenant_id, staff_account_id, is_active) VALUES ($1,$2,$3,TRUE)',
+          [mem, t.tenantId, acc],
+        );
+        await c.query(
+          'INSERT INTO membership_roles (tenant_id, membership_id, role) VALUES ($1,$2,$3)',
+          [t.tenantId, mem, role],
+        );
+      });
+
+    await addActive('r1@clinic.np', 'RECEPTIONIST');
+    await addActive('r2@clinic.np', 'RECEPTIONIST');
+    await assert.rejects(addActive('r3@clinic.np', 'RECEPTIONIST'), /ROLE_SEAT_QUOTA_EXCEEDED/);
+    await assert.rejects(addActive('h1@clinic.np', 'HYGIENIST'), /ROLE_DISALLOWED_BY_LICENSE/);
+  });
+
+  test('AT-PLAT-02: audit_events rejects UPDATE and DELETE for runtime role and trigger', async () => {
+    const t = await provisionTenant('audit', 5);
+    const auditId = crypto.randomUUID();
+    await withTenant(runtimePool, t.tenantId, (c) =>
+      c.query(
+        `INSERT INTO audit_events (id, tenant_id, actor_role, request_id, entity_type, operation)
+         VALUES ($1, $2, 'CLINIC_OWNER_ADMIN', 'req-1', 'tenant_settings', 'UPDATE')`,
+        [auditId, t.tenantId],
+      ),
+    );
+    await assert.rejects(
+      withTenant(runtimePool, t.tenantId, (c) =>
+        c.query("UPDATE audit_events SET outcome = 'FAILED' WHERE id = $1", [auditId]),
+      ),
+    );
+    await assert.rejects(
+      withTenant(runtimePool, t.tenantId, (c) =>
+        c.query('DELETE FROM audit_events WHERE id = $1', [auditId]),
+      ),
+    );
+  });
+
+  test('P1 fix: Outbox consumer crash rolls back business effect + ack, Redis-loss regenerates job, and retry commits effect exactly once', async () => {
+    const t = await provisionTenant('outbox', 5);
+    const eventId = crypto.randomUUID();
+    const sourceRef = `outbox-effect-${eventId}`;
+    await withTenant(runtimePool, t.tenantId, (c) =>
+      c.query(
+        `INSERT INTO outbox_events (id, tenant_id, aggregate_type, aggregate_id, aggregate_version, event_type, payload_json)
+         VALUES ($1, $2, 'tenant_license', $2, 1, 'entitlement.changed', '{"v":1}'::jsonb)`,
+        [eventId, t.tenantId],
+      ),
+    );
+
+    const enqueued = [];
+    const fakeQueue = {
+      async add(name, data, opts) {
+        enqueued.push({ name, data, opts });
+      },
+    };
+
+    const countEffects = () =>
+      withTenant(runtimePool, t.tenantId, async (c) => {
+        const res = await c.query(
+          'SELECT COUNT(*)::int AS cnt FROM usage_events WHERE tenant_id = $1 AND source_ref = $2',
+          [t.tenantId, sourceRef],
+        );
+        return res.rows[0].cnt;
+      });
+
+    // 1. Initial dispatch marks PUBLISHED with an ack lease
+    const first = await dispatchOutboxBatch(adminPool, fakeQueue, { publishAckTimeoutSeconds: 60 });
+    assert.ok(first.dispatched >= 1);
+    assert.equal(enqueued.filter((j) => j.data.event_id === eventId).length, 1);
+
+    // 2. Simulate consumer writing its business effect then crashing before COMMIT
+    await assert.rejects(
+      processOutboxEventAtomically(
+        runtimePool,
+        { tenantId: t.tenantId, consumerName: 'usage-projector', eventId },
+        async (client) => {
+          await client.query(
+            `INSERT INTO usage_events (tenant_id, meter_type, delta_quantity, source_ref, billing_period)
+             VALUES ($1, 'SMS_SEGMENTS', 1, $2, '2083-08')`,
+            [t.tenantId, sourceRef],
+          );
+          throw new Error('SIMULATED_CONSUMER_CRASH');
+        },
+      ),
+      /SIMULATED_CONSUMER_CRASH/,
+    );
+
+    // Neither business effect nor PROCESSED ack may persist after crash rollback
+    assert.equal(await countEffects(), 0, 'Business effect must roll back on consumer crash');
+    const postCrashStatus = await adminPool.query('SELECT status FROM outbox_events WHERE id = $1', [eventId]);
+    assert.equal(postCrashStatus.rows[0].status, 'PUBLISHED');
+
+    // 3. Simulate Redis losing the job (lease expires) -> dispatcher regenerates from PostgreSQL
+    await adminPool.query(
+      "UPDATE outbox_events SET claimed_until_utc = now() - INTERVAL '5 seconds' WHERE id = $1",
+      [eventId],
+    );
+    const second = await dispatchOutboxBatch(adminPool, fakeQueue, { publishAckTimeoutSeconds: 60 });
+    assert.ok(second.dispatched >= 1);
+    const matches = enqueued.filter((j) => j.data.event_id === eventId);
+    assert.equal(matches.length, 2, 'Unacknowledged PUBLISHED event must be regenerated from PostgreSQL');
+    assert.notEqual(matches[0].opts.jobId, matches[1].opts.jobId);
+
+    // 4. Retry succeeds: business effect + consumer_inbox + PROCESSED commit atomically
+    let handlerRuns = 0;
+    const okRun = await processOutboxEventAtomically(
+      runtimePool,
+      { tenantId: t.tenantId, consumerName: 'usage-projector', eventId },
+      async (client) => {
+        handlerRuns += 1;
+        await client.query(
+          `INSERT INTO usage_events (tenant_id, meter_type, delta_quantity, source_ref, billing_period)
+           VALUES ($1, 'SMS_SEGMENTS', 1, $2, '2083-08')`,
+          [t.tenantId, sourceRef],
+        );
+        return { applied: true };
+      },
+    );
+    assert.equal(okRun.duplicate, false);
+    assert.deepEqual(okRun.result, { applied: true });
+    assert.equal(handlerRuns, 1);
+    assert.equal(await countEffects(), 1, 'Business effect must commit exactly once');
+
+    // 5. Duplicate redelivery skips handler and leaves business effect count at 1
+    const dupRun = await processOutboxEventAtomically(
+      runtimePool,
+      { tenantId: t.tenantId, consumerName: 'usage-projector', eventId },
+      async (client) => {
+        handlerRuns += 1;
+        await client.query(
+          `INSERT INTO usage_events (tenant_id, meter_type, delta_quantity, source_ref, billing_period)
+           VALUES ($1, 'SMS_SEGMENTS', 1, $2, '2083-08')`,
+          [t.tenantId, sourceRef],
+        );
+      },
+    );
+    assert.equal(dupRun.duplicate, true);
+    assert.equal(handlerRuns, 1, 'Duplicate delivery must never re-run business handler');
+    assert.equal(await countEffects(), 1, 'Duplicate delivery must not duplicate business effect');
+
+    // 6. PROCESSED event is never re-dispatched
+    await dispatchOutboxBatch(adminPool, fakeQueue, { publishAckTimeoutSeconds: 60 });
+    assert.equal(enqueued.filter((j) => j.data.event_id === eventId).length, 2);
+  });
+
+  test('P2 fix: Concurrent identical idempotent commands execute handler once and both callers receive committed response', async () => {
+    const t = await provisionTenant('idem', 5);
+    const principalId = crypto.randomUUID();
+    const idempotencyKey = `key-${crypto.randomUUID()}`;
+    const service = new IdempotencyService();
+
+    let handlerExecutions = 0;
+    const runCommand = (payload) =>
+      withTenant(runtimePool, t.tenantId, (c) =>
+        service.execute(
+          c,
+          {
+            tenantId: t.tenantId,
+            principalId,
+            routeKey: 'PATCH /api/v1/tenant/settings',
+            idempotencyKey,
+            requestPayload: payload,
+          },
+          async () => {
+            handlerExecutions += 1;
+            await new Promise((r) => setTimeout(r, 40));
+            return { statusCode: 200, body: { savedVersion: 1, ok: true } };
+          },
+        ),
+      );
+
+    // Fire two simultaneous identical requests before any command_results row exists
+    const [res1, res2] = await Promise.all([
+      runCommand({ opdPrefix: 'KDC' }),
+      runCommand({ opdPrefix: 'KDC' }),
+    ]);
+
+    assert.equal(handlerExecutions, 1, 'Handler must execute exactly once under concurrent identical requests');
+    assert.deepEqual(res1.body, res2.body);
+    assert.deepEqual([res1.replayed, res2.replayed].sort(), [false, true]);
+
+    // Same idempotency key with different payload returns 409 IDEMPOTENCY_KEY_REUSED
+    await assert.rejects(
+      runCommand({ opdPrefix: 'DIFF' }),
+      (err) => err?.getResponse?.()?.code === 'IDEMPOTENCY_KEY_REUSED',
+    );
+  });
+}
