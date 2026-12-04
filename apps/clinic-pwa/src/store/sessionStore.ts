@@ -5,13 +5,28 @@ import {
   TenantEntitlements,
   evaluateEntitlement,
 } from '@dpms/shared';
+import type { ApiPrincipal, TenantBrandingState } from '../api/client';
 import { OfflineLeaseRecord, isOfflineLeaseValid } from '../offline/db';
 
 interface ClinicSessionState {
   isOnline: boolean;
+  // Access token is kept strictly in memory (never localStorage or IndexedDB) per SECURITY-AND-OFFLINE.md §§2, 6
+  accessToken: string | null;
+  principal: ApiPrincipal | null;
+  mfaEnrollmentRequired: boolean;
+  calendarPrimaryMode: 'BS_PRIMARY_DUAL' | 'AD_PRIMARY_DUAL';
+  branding: TenantBrandingState | null;
   entitlements: TenantEntitlements | null;
   offlineLease: OfflineLeaseRecord | null;
   setOnline: (online: boolean) => void;
+  setAuthSession: (session: {
+    accessToken: string;
+    principal: ApiPrincipal;
+    mfaEnrollmentRequired: boolean;
+  }) => void;
+  clearAuthSession: () => void;
+  setCalendarPrimaryMode: (mode: 'BS_PRIMARY_DUAL' | 'AD_PRIMARY_DUAL') => void;
+  setBranding: (branding: TenantBrandingState | null) => void;
   setEntitlements: (entitlements: TenantEntitlements | null) => void;
   setOfflineLease: (lease: OfflineLeaseRecord | null) => void;
   canUseFeature: (flag: FeatureFlagKey, actionClass?: EntitlementActionClass) => boolean;
@@ -51,9 +66,24 @@ const DEMO_R0_ENTITLEMENTS: TenantEntitlements = {
 
 export const useClinicSessionStore = create<ClinicSessionState>((set, get) => ({
   isOnline: typeof navigator !== 'undefined' ? navigator.onLine : true,
+  accessToken: null,
+  principal: null,
+  mfaEnrollmentRequired: false,
+  calendarPrimaryMode: 'BS_PRIMARY_DUAL',
+  branding: null,
   entitlements: DEMO_R0_ENTITLEMENTS,
   offlineLease: null,
   setOnline: (isOnline) => set({ isOnline }),
+  setAuthSession: ({ accessToken, principal, mfaEnrollmentRequired }) =>
+    set({ accessToken, principal, mfaEnrollmentRequired }),
+  clearAuthSession: () =>
+    set({ accessToken: null, principal: null, mfaEnrollmentRequired: false }),
+  setCalendarPrimaryMode: (calendarPrimaryMode) => set({ calendarPrimaryMode }),
+  setBranding: (branding) =>
+    set((prev) => ({
+      branding,
+      calendarPrimaryMode: branding?.settings?.calendarPrimaryMode ?? prev.calendarPrimaryMode,
+    })),
   setEntitlements: (entitlements) => set({ entitlements }),
   setOfflineLease: (offlineLease) => set({ offlineLease }),
   canUseFeature: (flag, actionClass = 'NEW_WORK') =>
