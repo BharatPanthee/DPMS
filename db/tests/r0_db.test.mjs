@@ -18,6 +18,8 @@ const { DatabaseService } = require('../../apps/api/dist/common/db/database.serv
 const { AuditService } = require('../../apps/api/dist/modules/audit/audit.service.js');
 const { AuthService } = require('../../apps/api/dist/modules/auth/auth.service.js');
 const { hashPassword, computeTotpForStep } = require('../../apps/api/dist/modules/auth/crypto.util.js');
+const { ObjectStorageService, loadObjectStorageConfig } = require('../../apps/api/dist/common/storage/object-storage.service.js');
+const { TenantBrandingService } = require('../../apps/api/dist/modules/tenant-settings/branding.service.js');
 
 const adminUrl = process.env.DATABASE_ADMIN_URL;
 const runtimeUrl = process.env.DATABASE_URL;
@@ -1013,6 +1015,135 @@ if (!adminUrl || !runtimeUrl) {
           err?.getStatus?.() === 429 &&
           err?.getResponse?.()?.code === 'TOO_MANY_ATTEMPTS' &&
           Number(err?.getResponse?.()?.retryAfterSeconds) > 0,
+      );
+    } finally {
+      await dbService.onModuleDestroy();
+    }
+  });
+
+  test('US-P0-013 / FR-PLAT-01 & FR-PLAT-04: Branding logo upload reserves & debits storage meter, supports branch override fallback, releases failed uploads, and enforces quota', async () => {
+    const dbService = new DatabaseService();
+    const storage = new ObjectStorageService(loadObjectStorageConfig({ NODE_ENV: 'test' }));
+    const brandingService = new TenantBrandingService(dbService, new AuditService(), storage);
+
+    const makePngBase64 = (w, h) => {
+      const buf = Buffer.alloc(24);
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(buf, 0);
+      buf.writeUInt32BE(13, 8);
+      buf.write('IHDR', 12, 'ascii');
+      buf.writeUInt32BE(w, 16);
+      buf.writeUInt32BE(h, 20);
+      return buf.toString('base64');
+    };
+
+    try {
+      const t = await provisionTenant('brandtest', 5);
+      const branch2Id = crypto.randomUUID();
+      await withTenant(runtimePool, t.tenantId, (c) =>
+        c.query(
+          'INSERT INTO branches (id, tenant_id, legal_entity_id, name, code) VALUES ($1,$2,$3,$4,$5)',
+          [branch2Id, t.tenantId, t.legalEntityId, 'Lalitpur Branch', 'LAL'],
+        ),
+      );
+
+      // 1. Upload tenant default logo -> commits settings v1, usage_reservations COMMITTED, usage_events debited, signed URL <= 300s
+      const idem1 = `logo-idem-${crypto.randomUUID()}`;
+      const up1 = await brandingService.uploadLogo({
+        tenantId: t.tenantId,
+        actorId: null,
+        base64Content: makePngBase64(600, 200),
+        primaryColorHex: '#123456',
+        idempotencyKey: idem1,
+        requestId: 'req-brand-up1',
+      });
+      assert.equal(up1.settingsVersion, 1);
+      assert.equal(up1.qualityWarning, null);
+      assert.equal(up1.storageUsedBytes, 24);
+      assert.ok(up1.signedLogoUrl && up1.signedLogoUrl.includes('sig='));
+
+      // Duplicate committed idempotency key rejected with 409 without double-charging usage_events
+      await assert.rejects(
+        brandingService.uploadLogo({
+          tenantId: t.tenantId,
+          actorId: null,
+          base64Content: makePngBase64(600, 200),
+          idempotencyKey: idem1,
+          requestId: 'req-brand-dup',
+        }),
+        (err) => err?.getStatus?.() === 409 && err?.getResponse?.()?.code === 'IDEMPOTENCY_KEY_REUSED',
+      );
+
+      // 2. Branch 2 falls back to tenant default logo before branch override
+      const beforeOverride = await brandingService.getActiveBranding(t.tenantId, branch2Id);
+      assert.equal(beforeOverride.resolvedScope, 'TENANT_DEFAULT');
+      assert.equal(beforeOverride.resolvedLogo?.objectKey, up1.resolvedLogo.objectKey);
+
+      // 3. Upload Branch 2 override logo -> Branch 2 gets BRANCH_OVERRIDE while Main keeps TENANT_DEFAULT
+      const upBranch = await brandingService.uploadLogo({
+        tenantId: t.tenantId,
+        actorId: null,
+        branchId: branch2Id,
+        base64Content: makePngBase64(120, 40),
+        requestId: 'req-brand-branch2',
+      });
+      assert.equal(upBranch.settingsVersion, 2);
+      assert.equal(upBranch.qualityWarning, 'LOW_RESOLUTION_FOR_PRINT');
+      assert.equal(upBranch.storageUsedBytes, 48);
+
+      const branch2State = await brandingService.getActiveBranding(t.tenantId, branch2Id);
+      const mainState = await brandingService.getActiveBranding(t.tenantId, t.branchId);
+      assert.equal(branch2State.resolvedScope, 'BRANCH_OVERRIDE');
+      assert.equal(branch2State.resolvedLogo?.objectKey, upBranch.resolvedLogo.objectKey);
+      assert.equal(mainState.resolvedScope, 'TENANT_DEFAULT');
+      assert.equal(mainState.resolvedLogo?.objectKey, up1.resolvedLogo.objectKey);
+
+      // 4. Failed S3 putObject releases reservation cleanly so quota is never leaked
+      const failingStorage = {
+        putObject: async () => {
+          throw new Error('Simulated MinIO outage');
+        },
+        getPresignedDownloadUrl: storage.getPresignedDownloadUrl.bind(storage),
+      };
+      const failingBranding = new TenantBrandingService(dbService, new AuditService(), failingStorage);
+      const failIdem = `logo-fail-${crypto.randomUUID()}`;
+      await assert.rejects(
+        failingBranding.uploadLogo({
+          tenantId: t.tenantId,
+          actorId: null,
+          base64Content: makePngBase64(400, 120),
+          idempotencyKey: failIdem,
+          requestId: 'req-brand-s3fail',
+        }),
+        /Simulated MinIO outage/,
+      );
+      const relRes = await withTenant(runtimePool, t.tenantId, (c) =>
+        c.query(
+          "SELECT status FROM usage_reservations WHERE tenant_id = $1 AND meter_type = 'STORAGE_BYTES' AND idempotency_key = $2",
+          [t.tenantId, failIdem],
+        ),
+      );
+      assert.equal(relRes.rows[0].status, 'RELEASED');
+
+      // 5. Removing active logo creates immutable v3 while preserving v1/v2 and stored S3 objects
+      const removed = await brandingService.removeLogo({
+        tenantId: t.tenantId,
+        actorId: null,
+        requestId: 'req-brand-remove',
+      });
+      assert.equal(removed.settingsVersion, 3);
+      assert.equal(removed.branding.logo, null);
+      assert.ok(storage.getLocalObject(up1.resolvedLogo.objectKey), 'Historical S3 logo object must be retained');
+
+      // 6. Enforcing storage quota: zero remaining quota blocks new uploads with 403 STORAGE_QUOTA_EXCEEDED
+      await adminPool.query('UPDATE tenant_licenses SET storage_quota_gb = 0 WHERE tenant_id = $1', [t.tenantId]);
+      await assert.rejects(
+        brandingService.uploadLogo({
+          tenantId: t.tenantId,
+          actorId: null,
+          base64Content: makePngBase64(400, 120),
+          requestId: 'req-brand-quota-exceeded',
+        }),
+        (err) => err?.getStatus?.() === 403 && err?.getResponse?.()?.code === 'STORAGE_QUOTA_EXCEEDED',
       );
     } finally {
       await dbService.onModuleDestroy();

@@ -2,21 +2,29 @@ import {
   BadRequestException,
   Body,
   Controller,
+  Delete,
   ForbiddenException,
+  Get,
+  NotFoundException,
   Patch,
   Post,
+  Query,
   Req,
+  Res,
 } from '@nestjs/common';
+import type { FastifyReply } from 'fastify';
 import { z } from 'zod';
 import { DatabaseService } from '../../common/db/database.service';
+import { ObjectStorageService } from '../../common/storage/object-storage.service';
 import {
   AuthenticatedRequest,
+  RequireAuth,
   RequireFeature,
   RequireMfa,
   RequireRoles,
 } from '../../common/guards/access-control.guard';
 import { AuditService } from '../audit/audit.service';
-import { validateClinicLogoBuffer } from './branding.validator';
+import { TenantBrandingService } from './branding.service';
 
 const updateSettingsSchema = z.object({
   opdPrefix: z.string().regex(/^[A-Z0-9]{2,8}$/).optional(),
@@ -36,20 +44,80 @@ const brandingUploadSchema = z.object({
   primaryColorHex: z.string().regex(/^#[0-9A-Fa-f]{6}$/).optional(),
 });
 
+const uuidSchema = z.string().uuid();
+
 /**
  * Versioned clinic settings and raster branding endpoints (FR-PLAT-04 / US-P0-008, 009, 013).
  * Settings changes create new immutable versions affecting future documents only.
  */
 @Controller('tenant')
-@RequireRoles('CLINIC_OWNER_ADMIN')
-@RequireMfa()
+@RequireAuth()
 export class TenantSettingsController {
   constructor(
     private readonly db: DatabaseService,
     private readonly audit: AuditService,
+    private readonly branding: TenantBrandingService,
+    private readonly storage: ObjectStorageService,
   ) {}
 
+  @Get('branding')
+  @RequireFeature('FEAT_CORE_PMS_5WAY_LOOKUP', 'HISTORICAL_READ_EXPORT')
+  async getBranding(
+    @Query('branchId') branchId: string | undefined,
+    @Req() req: AuthenticatedRequest,
+    @Res({ passthrough: true }) reply: FastifyReply,
+  ) {
+    const tenantId = req.principal?.tenantId;
+    if (!tenantId) {
+      throw new ForbiddenException({ code: 'TENANT_CONTEXT_REQUIRED', message: 'Tenant context missing.' });
+    }
+    if (branchId && !uuidSchema.safeParse(branchId).success) {
+      throw new BadRequestException({ code: 'VALIDATION_ERROR', message: 'Invalid branchId UUID.' });
+    }
+    reply.header('Cache-Control', 'no-store');
+    const data = await this.branding.getActiveBranding(tenantId, branchId);
+    return { data, meta: { request_id: req.id || 'req-unknown' }, error: null };
+  }
+
+  /**
+   * Local/dev authenticated signed-object download route (used only when ObjectStorageService runs in local_memory mode).
+   * Enforces tenant prefix isolation + HMAC signature expiry + safe inline headers.
+   */
+  @Get('branding/logo/object')
+  @RequireFeature('FEAT_CORE_PMS_5WAY_LOOKUP', 'HISTORICAL_READ_EXPORT')
+  async streamLocalLogo(
+    @Query('key') key: string | undefined,
+    @Query('exp') expRaw: string | undefined,
+    @Query('sig') sig: string | undefined,
+    @Req() req: AuthenticatedRequest,
+    @Res() reply: FastifyReply,
+  ) {
+    const tenantId = req.principal?.tenantId;
+    if (!tenantId) {
+      throw new ForbiddenException({ code: 'TENANT_CONTEXT_REQUIRED', message: 'Tenant context missing.' });
+    }
+    const expectedPrefix = `tenants/${tenantId}/branding/`;
+    if (!key || !key.startsWith(expectedPrefix) || !expRaw || !sig) {
+      throw new ForbiddenException({ code: 'FORBIDDEN_OBJECT_ACCESS', message: 'Object access denied.' });
+    }
+    if (!this.storage.verifyLocalDownloadSignature(key, Number(expRaw), sig)) {
+      throw new ForbiddenException({ code: 'INVALID_OR_EXPIRED_SIGNATURE', message: 'Signed URL is invalid or expired.' });
+    }
+    const obj = this.storage.getLocalObject(key);
+    if (!obj) {
+      throw new NotFoundException({ code: 'OBJECT_NOT_FOUND', message: 'Logo object not found.' });
+    }
+    reply
+      .header('Content-Type', obj.contentType)
+      .header('Cache-Control', 'no-store')
+      .header('X-Content-Type-Options', 'nosniff')
+      .header('Content-Security-Policy', 'sandbox')
+      .send(obj.body);
+  }
+
   @Patch('settings')
+  @RequireRoles('CLINIC_OWNER_ADMIN')
+  @RequireMfa()
   @RequireFeature('FEAT_CORE_PMS_5WAY_LOOKUP', 'NEW_WORK')
   async updateSettings(@Body() rawBody: unknown, @Req() req: AuthenticatedRequest) {
     const tenantId = req.principal?.tenantId;
@@ -67,6 +135,10 @@ export class TenantSettingsController {
     const requestId = req.id || 'req-unknown';
 
     const saved = await this.db.withTenantTransaction(tenantId, async (client) => {
+      await client.query(
+        'SELECT pg_advisory_xact_lock(hashtextextended($1, 0))',
+        [`dpms:tenant_settings:${tenantId}`],
+      );
       const latest = await client.query(
         `SELECT settings_version, settings_json, branding_json
            FROM tenant_settings_versions
@@ -108,9 +180,7 @@ export class TenantSettingsController {
     return { data: saved, meta: { request_id: requestId }, error: null };
   }
 
-  @Post('branding')
-  @RequireFeature('FEAT_CORE_PMS_5WAY_LOOKUP', 'NEW_WORK')
-  async uploadBranding(@Body() rawBody: unknown, @Req() req: AuthenticatedRequest) {
+  private async handleLogoUpload(rawBody: unknown, req: AuthenticatedRequest) {
     const tenantId = req.principal?.tenantId;
     if (!tenantId) {
       throw new ForbiddenException({ code: 'TENANT_CONTEXT_REQUIRED', message: 'Tenant context missing.' });
@@ -123,65 +193,60 @@ export class TenantSettingsController {
         details: parsed.error.flatten(),
       });
     }
-
-    const buffer = Buffer.from(parsed.data.base64Content, 'base64');
-    const validation = validateClinicLogoBuffer(buffer);
-    if (!validation.valid) {
-      throw new BadRequestException({
-        code: validation.errorCode,
-        message: validation.message,
-      });
-    }
-
     const requestId = req.id || 'req-unknown';
-    const ext = validation.detectedMime === 'image/png' ? 'png' : validation.detectedMime === 'image/jpeg' ? 'jpg' : 'webp';
-    const objectKey = `tenants/${tenantId}/branding/logo-${Date.now()}.${ext}`;
+    const rawIdem = req.headers?.['x-idempotency-key'];
+    const idempotencyKey = typeof rawIdem === 'string' && rawIdem.trim() ? rawIdem.trim() : undefined;
 
-    const saved = await this.db.withTenantTransaction(tenantId, async (client) => {
-      const latest = await client.query(
-        `SELECT settings_version, settings_json, branding_json
-           FROM tenant_settings_versions
-          WHERE tenant_id = $1
-          ORDER BY settings_version DESC
-          LIMIT 1`,
-        [tenantId],
-      );
-      const nextVersion = latest.rowCount ? Number(latest.rows[0].settings_version) + 1 : 1;
-      const brandingJson = {
-        ...(latest.rows[0]?.branding_json || {}),
-        logoObjectKey: objectKey,
-        logoMimeType: validation.detectedMime,
-        logoBytes: buffer.length,
-        primaryColorHex: parsed.data.primaryColorHex ?? latest.rows[0]?.branding_json?.primaryColorHex ?? '#0F4C81',
-      };
-
-      await client.query(
-        `INSERT INTO tenant_settings_versions
-           (tenant_id, settings_version, settings_json, branding_json, changed_by_id)
-         VALUES ($1, $2, $3, $4, $5)`,
-        [
-          tenantId,
-          nextVersion,
-          JSON.stringify(latest.rows[0]?.settings_json || {}),
-          JSON.stringify(brandingJson),
-          req.principal?.principalId ?? null,
-        ],
-      );
-
-      await this.audit.record(client, {
-        tenantId,
-        branchId: parsed.data.branchId ?? null,
-        actorId: req.principal?.principalId ?? null,
-        actorRole: 'CLINIC_OWNER_ADMIN',
-        requestId,
-        entityType: 'tenant_branding',
-        operation: 'UPLOAD_LOGO',
-        change: { settingsVersion: nextVersion, objectKey, mimeType: validation.detectedMime },
-      });
-
-      return { settingsVersion: nextVersion, branding: brandingJson };
+    const saved = await this.branding.uploadLogo({
+      tenantId,
+      actorId: req.principal?.principalId ?? null,
+      branchId: parsed.data.branchId,
+      base64Content: parsed.data.base64Content,
+      primaryColorHex: parsed.data.primaryColorHex,
+      idempotencyKey,
+      requestId,
     });
-
     return { data: saved, meta: { request_id: requestId }, error: null };
+  }
+
+  @Post('branding/logo')
+  @RequireRoles('CLINIC_OWNER_ADMIN')
+  @RequireMfa()
+  @RequireFeature('FEAT_CORE_PMS_5WAY_LOOKUP', 'NEW_WORK')
+  async uploadBrandingLogo(@Body() rawBody: unknown, @Req() req: AuthenticatedRequest) {
+    return this.handleLogoUpload(rawBody, req);
+  }
+
+  @Post('branding')
+  @RequireRoles('CLINIC_OWNER_ADMIN')
+  @RequireMfa()
+  @RequireFeature('FEAT_CORE_PMS_5WAY_LOOKUP', 'NEW_WORK')
+  async uploadBranding(@Body() rawBody: unknown, @Req() req: AuthenticatedRequest) {
+    return this.handleLogoUpload(rawBody, req);
+  }
+
+  @Delete('branding/logo')
+  @RequireRoles('CLINIC_OWNER_ADMIN')
+  @RequireMfa()
+  @RequireFeature('FEAT_CORE_PMS_5WAY_LOOKUP', 'NEW_WORK')
+  async removeBrandingLogo(
+    @Query('branchId') branchId: string | undefined,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    const tenantId = req.principal?.tenantId;
+    if (!tenantId) {
+      throw new ForbiddenException({ code: 'TENANT_CONTEXT_REQUIRED', message: 'Tenant context missing.' });
+    }
+    if (branchId && !uuidSchema.safeParse(branchId).success) {
+      throw new BadRequestException({ code: 'VALIDATION_ERROR', message: 'Invalid branchId UUID.' });
+    }
+    const requestId = req.id || 'req-unknown';
+    const data = await this.branding.removeLogo({
+      tenantId,
+      actorId: req.principal?.principalId ?? null,
+      branchId,
+      requestId,
+    });
+    return { data, meta: { request_id: requestId }, error: null };
   }
 }
