@@ -46,6 +46,13 @@ const EXPECTED_RLS_TABLES = [
   'registered_devices',
   'offline_leases',
   'offline_drafts',
+  'opd_counters',
+  'patients',
+  'patient_contacts',
+  'patient_identifiers',
+  'patient_demographic_versions',
+  'patient_relationships',
+  'communication_authorizations',
   'command_results',
   'outbox_events',
   'consumer_inbox',
@@ -69,6 +76,7 @@ const EXPECTED_IMMUTABLE_TRIGGERS = [
   { table: 'audit_events', trigger: 'trg_audit_events_immutable' },
   { table: 'license_versions', trigger: 'trg_license_versions_immutable' },
   { table: 'tenant_settings_versions', trigger: 'trg_settings_versions_immutable' },
+  { table: 'patient_demographic_versions', trigger: 'trg_patient_demo_versions_immutable' },
 ];
 
 // ALL 27 application tables backed up & restored in strict FK dependency order
@@ -96,6 +104,13 @@ const RESTORE_TABLES = [
   { name: 'registered_devices', orderBy: ['id'], tenantScoped: true },
   { name: 'offline_leases', orderBy: ['id'], tenantScoped: true },
   { name: 'offline_drafts', orderBy: ['id'], tenantScoped: true },
+  { name: 'opd_counters', orderBy: ['tenant_id', 'bs_year'], tenantScoped: true },
+  { name: 'patients', orderBy: ['id'], tenantScoped: true },
+  { name: 'patient_contacts', orderBy: ['id'], tenantScoped: true },
+  { name: 'patient_identifiers', orderBy: ['id'], tenantScoped: true },
+  { name: 'patient_demographic_versions', orderBy: ['id'], tenantScoped: true },
+  { name: 'patient_relationships', orderBy: ['id'], tenantScoped: true },
+  { name: 'communication_authorizations', orderBy: ['id'], tenantScoped: true },
   { name: 'command_results', orderBy: ['id'], tenantScoped: true },
   { name: 'outbox_events', orderBy: ['id'], tenantScoped: true },
   { name: 'consumer_inbox', orderBy: ['tenant_id', 'consumer_name', 'event_id'], tenantScoped: true },
@@ -361,6 +376,55 @@ async function seedDrCanaryTenant(adminClient) {
         new Date().toISOString(),
       ],
     );
+    const guardianPatientId = crypto.randomUUID();
+    const dependentPatientId = crypto.randomUUID();
+    const relationshipId = crypto.randomUUID();
+
+    await adminClient.query(
+      `INSERT INTO opd_counters (tenant_id, bs_year, last_seq) VALUES ($1, 2083, 2)`,
+      [canaryId],
+    );
+    await adminClient.query(
+      `INSERT INTO patients (
+         id, tenant_id, branch_id, opd_id, full_name_display, full_name_normalized, full_name_metaphone,
+         gender, is_age_estimated, estimated_age_value, estimated_age_unit, age_observed_on_ad, estimated_birth_year_bs,
+         primary_phone_display, primary_phone_normalized, tole_display, tole_normalized, tole_metaphone
+       ) VALUES ($1,$2,$3,'DRT-2083-0001','Hari Thapa','hari thapa','HR TP','MALE',TRUE,68,'YEARS','2026-12-04',2015,'9841000001','9841000001','Koteshwor','koteshwor','KTXR')`,
+      [guardianPatientId, canaryId, branchId],
+    );
+    await adminClient.query(
+      `INSERT INTO patients (
+         id, tenant_id, branch_id, opd_id, full_name_display, full_name_normalized, full_name_metaphone,
+         gender, dob_ad, is_age_estimated, no_phone_confirmed
+       ) VALUES ($1,$2,$3,'DRT-2083-0002','Aarav Thapa','aarav thapa','ARF TP','MALE','2018-05-10',FALSE,TRUE)`,
+      [dependentPatientId, canaryId, branchId],
+    );
+    await adminClient.query(
+      `INSERT INTO patient_contacts (tenant_id, patient_id, contact_type, display_value, normalized_value, is_primary, is_verified)
+       VALUES ($1,$2,'PHONE','9841000001','9841000001',TRUE,TRUE)`,
+      [canaryId, guardianPatientId],
+    );
+    await adminClient.query(
+      `INSERT INTO patient_identifiers (tenant_id, patient_id, identifier_type, display_value, normalized_value)
+       VALUES ($1,$2,'CITIZENSHIP','27-01-75-01234','27017501234')`,
+      [canaryId, guardianPatientId],
+    );
+    await adminClient.query(
+      `INSERT INTO patient_demographic_versions (tenant_id, patient_id, version, snapshot_json, changed_by_id, change_reason)
+       VALUES ($1,$2,1,$3::jsonb,$4,'DR canary registration')`,
+      [canaryId, guardianPatientId, JSON.stringify({ opdId: 'DRT-2083-0001', canaryMarker }), staffAccId],
+    );
+    await adminClient.query(
+      `INSERT INTO patient_relationships (id, tenant_id, subject_patient_id, related_patient_id, relationship_type, is_financial_responsible, created_by_id)
+       VALUES ($1,$2,$3,$4,'GUARDIAN',TRUE,$5)`,
+      [relationshipId, canaryId, dependentPatientId, guardianPatientId, staffAccId],
+    );
+    await adminClient.query(
+      `INSERT INTO communication_authorizations (tenant_id, patient_id, recipient_patient_id, relationship_id, allowed_categories, allowed_channels, granted_by_id)
+       VALUES ($1,$2,$3,$4,ARRAY['APPOINTMENT_REMINDERS','BILLING_RECEIPTS']::text[],ARRAY['SMS']::text[],$5)`,
+      [canaryId, dependentPatientId, guardianPatientId, relationshipId, staffAccId],
+    );
+
     await adminClient.query(
       `INSERT INTO command_results (id, tenant_id, principal_id, idempotency_key, route_key, request_fingerprint, status_code, response_body_json)
        VALUES ($1, $2, $3, $4, 'POST /api/v1/offline/commands/replay:ENCOUNTER_DRAFT', $5, 200, $6::jsonb)`,

@@ -84,6 +84,12 @@ try {
       registered_devices,
       offline_leases,
       offline_drafts,
+      opd_counters,
+      patients,
+      patient_contacts,
+      patient_identifiers,
+      patient_relationships,
+      communication_authorizations,
       command_results,
       outbox_events,
       consumer_inbox,
@@ -94,7 +100,8 @@ try {
     -- Append-only RLS-protected tenant tables (SELECT + INSERT only; no UPDATE/DELETE/TRUNCATE)
     GRANT SELECT, INSERT ON
       audit_events,
-      tenant_settings_versions
+      tenant_settings_versions,
+      patient_demographic_versions
     TO dpms_runtime;
   `);
 

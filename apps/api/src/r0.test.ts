@@ -24,6 +24,14 @@ import {
   computeQuotaWarning,
 } from './modules/usage/usage-meter.service';
 import {
+  computeEstimatedBirthYearBs,
+  computeNepaliPhoneticKey,
+  computePatientAgeSummary,
+  normalizeNepalPhone,
+  normalizeNepaliRomanizedText,
+  parseFiveWaySearchQuery,
+} from './modules/patients/patient-search.util';
+import {
   computeTotpForStep,
   decryptMfaSecret,
   encryptMfaSecret,
@@ -750,4 +758,65 @@ test('SECURITY-AND-OFFLINE §2: RFC 6238 TOTP verifies skew window, blocks repla
   assert.equal(codes.length, 8);
   assert.equal(new Set(codes.map((c) => c.codeHash)).size, 8);
   assert.equal(normalizeRecoveryCode(codes[0].displayCode).length, 10);
+});
+
+test('US-P1-002 & US-P1-003 / AT-ID-01: Nepali phonetic normalization, 5-way query parsing, and Baisakh 1 auto-aging', () => {
+  // Nepali Romanized spelling corpus produces matching normalized/phonetic keys
+  const pairs: Array<[string, string]> = [
+    ['Shrestha', 'Srestha'],
+    ['Baneshwor', 'Baneswor'],
+    ['Koteshwor', 'Koteswor'],
+    ['Bhattarai', 'Bhattrai'],
+    ['Chhetri', 'Kshetri'],
+    ['Thapa', 'Tapa'],
+  ];
+  for (const [a, b] of pairs) {
+    assert.equal(
+      computeNepaliPhoneticKey(a),
+      computeNepaliPhoneticKey(b),
+      `Expected matching phonetic key for ${a} vs ${b}`,
+    );
+  }
+  assert.equal(normalizeNepaliRomanizedText('Baneshwor'), normalizeNepaliRomanizedText('Baneswor'));
+  assert.equal(normalizeNepalPhone('+977-9841-234567'), '9841234567');
+  assert.equal(normalizeNepalPhone('09841234567'), '9841234567');
+
+  // 5-Way search query parser detects OPD ID, Phone, Email, National ID, and Name+Age+Tole
+  assert.equal(parseFiveWaySearchQuery('OPD-2083-0412').kind, 'OPD_ID');
+  assert.equal(parseFiveWaySearchQuery('+977 9841-000111').normalizedPhone, '9841000111');
+  assert.equal(parseFiveWaySearchQuery('Sita@Clinic.NP').normalizedEmail, 'sita@clinic.np');
+  assert.equal(parseFiveWaySearchQuery('27-01-75-01234').kind, 'IDENTIFIER');
+  const parsedFree = parseFiveWaySearchQuery('Hari Thapa 68 Koteshwor');
+  assert.equal(parsedFree.kind, 'FREE_TEXT');
+  assert.equal(parsedFree.nameText, 'Hari Thapa');
+  assert.equal(parsedFree.extractedApproxAge, 68);
+  assert.equal(parsedFree.locationText, 'Koteshwor');
+
+  // Baisakh 1 auto-aging: 2026-04-13 (BS 2082-12-30) -> 2026-04-14 (BS 2083-01-01) increments estimated age by 1
+  const beforeNewYear = new Date('2026-04-13T06:00:00Z'); // Asia/Kathmandu: 2026-04-13 = BS 2082-12-30
+  const onBaisakh1 = new Date('2026-04-14T06:00:00Z'); // Asia/Kathmandu: 2026-04-14 = BS 2083-01-01
+  const estBirthYearBs = computeEstimatedBirthYearBs(68, 'YEARS', beforeNewYear);
+  assert.equal(estBirthYearBs, 2014);
+
+  const ageBefore = computePatientAgeSummary(
+    { dobAd: null, isAgeEstimated: true, estimatedBirthYearBs: estBirthYearBs, estimatedAgeValue: 68, estimatedAgeUnit: 'YEARS' },
+    beforeNewYear,
+  );
+  const ageAfter = computePatientAgeSummary(
+    { dobAd: null, isAgeEstimated: true, estimatedBirthYearBs: estBirthYearBs, estimatedAgeValue: 68, estimatedAgeUnit: 'YEARS' },
+    onBaisakh1,
+  );
+  assert.equal(ageBefore.displayAgeYears, 68);
+  assert.equal(ageBefore.precision, 'ESTIMATED');
+  assert.equal(ageAfter.displayAgeYears, 69);
+  assert.match(ageAfter.displayLabel, /~69 yrs \(Est\. BS 2014\)/);
+
+  // Exact DOB patient computes exact age and dentition bracket
+  const childExact = computePatientAgeSummary(
+    { dobAd: '2018-05-10', isAgeEstimated: false, estimatedBirthYearBs: 2075 },
+    onBaisakh1,
+  );
+  assert.equal(childExact.precision, 'EXACT');
+  assert.equal(childExact.displayAgeYears, 7);
+  assert.equal(childExact.dentitionBracket, 'MIXED');
 });

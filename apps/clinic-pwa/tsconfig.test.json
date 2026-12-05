@@ -12,6 +12,7 @@
     "src/offline/workstationStore.ts",
     "src/offline/syncQueue.ts",
     "src/offline/syncQueue.test.ts",
-    "src/components/taxFormState.ts"
+    "src/components/taxFormState.ts",
+    "src/components/patientIntakeState.ts"
   ]
 }
