@@ -853,6 +853,18 @@ export const clinicApi = {
     });
   },
 
+  fetchPublicQrStandee(publicCode: string) {
+    return requestJson<{
+      publicCode: string;
+      clinicName: string;
+      branchName: string;
+      standeeTitle: string;
+      requiresLogin: boolean;
+    }>(`/public/qr/${encodeURIComponent(publicCode)}`, {
+      method: 'GET',
+    });
+  },
+
   submitPublicQrCheckin(
     publicCode: string,
     input: {
@@ -1001,6 +1013,77 @@ export const clinicApi = {
     });
   },
 
+  uploadPatientAsset(
+    accessToken: string,
+    input: {
+      patientId: string;
+      mimeType: 'application/pdf' | 'image/png' | 'image/jpeg' | 'image/webp';
+      base64Content: string;
+    },
+  ) {
+    return requestJson<{
+      assetId: string;
+      patientId: string;
+      branchId: string;
+      mimeType: string;
+      sizeBytes: number;
+      sha256Hex: string;
+      storageUsedBytes: number;
+    }>('/portal/staff/assets', {
+      method: 'POST',
+      accessToken,
+      body: input,
+    });
+  },
+
+  publishSharedRecord(
+    accessToken: string,
+    input: {
+      patientId: string;
+      recordType: 'CONSENT_PDF' | 'RX_PDF' | 'IRD_RECEIPT_PDF' | 'SHARED_IMAGE';
+      title: string;
+      sharedWithPatient: boolean;
+      assetId?: string | null;
+    },
+  ) {
+    return requestJson<{
+      recordId: string;
+      patientId: string;
+      recordType: string;
+      title: string;
+      sharedWithPatient: boolean;
+    }>('/portal/staff/shared-records', {
+      method: 'POST',
+      accessToken,
+      body: input,
+    });
+  },
+
+  requestPortalEmailChange(
+    portalAccessToken: string,
+    input: { patientId: string; newEmail: string; locale?: 'en' | 'ne' },
+  ) {
+    return requestJson<{ challengeSent: boolean; expiresInSeconds: number }>('/portal/me/contact-change/request', {
+      method: 'POST',
+      accessToken: portalAccessToken,
+      body: input,
+    });
+  },
+
+  confirmPortalEmailChange(
+    portalAccessToken: string,
+    input: { patientId: string; newEmail: string; otpCode: string },
+  ) {
+    return requestJson<{ patientId: string; email: string; verified: boolean; grantsUnchanged: boolean }>(
+      '/portal/me/contact-change/confirm',
+      {
+        method: 'POST',
+        accessToken: portalAccessToken,
+        body: input,
+      },
+    );
+  },
+
   requestPortalOtp(
     tenantSlug: string,
     input: { channel: 'SMS' | 'EMAIL'; contactValue: string; locale: 'en' | 'ne' },
@@ -1088,6 +1171,116 @@ export const clinicApi = {
     }>(`/portal/patients/${encodeURIComponent(patientId)}/documents/${encodeURIComponent(recordId)}/download`, {
       method: 'POST',
       accessToken: portalAccessToken,
+    });
+  },
+
+  // =========================================================================
+  // SaaS Platform Super-Admin Control Plane (US-P0-001..004)
+  // =========================================================================
+  loginPlatform(input: { email: string; password: string; totpCode?: string; recoveryCode?: string }) {
+    return requestJson<AuthSessionResponse>('/auth/platform/login', {
+      method: 'POST',
+      body: input,
+    });
+  },
+
+  listPlatformTenants(accessToken: string) {
+    return requestJson<{
+      tenants: Array<{
+        tenantId: string;
+        slug: string;
+        name: string;
+        createdAtUtc: string;
+        planTier: string;
+        licenseStatus: string;
+        licenseVersion: number;
+        maxActiveUsers: number;
+        maxBranches: number;
+        maxDentalChairs: number;
+        storageQuotaGb: number;
+        monthlySmsCredits: number;
+        featureFlags: Record<string, boolean>;
+      }>;
+    }>('/platform/tenants', {
+      method: 'GET',
+      accessToken,
+    });
+  },
+
+  provisionPlatformTenant(
+    accessToken: string,
+    input: {
+      slug: string;
+      name: string;
+      legalName: string;
+      initialBranchName: string;
+      initialBranchCode: string;
+      planTier: 'CLINIC_STARTER' | 'POLYCLINIC_PRO' | 'ENTERPRISE_CUSTOM';
+      maxActiveUsers: number;
+      maxBranches: number;
+      maxDentalChairs: number;
+      storageQuotaGb: number;
+      monthlySmsCredits: number;
+      featureFlags: Record<string, boolean>;
+      initialOwner?: { fullName: string; email: string; password: string };
+    },
+  ) {
+    return requestJson<{
+      tenantId: string;
+      slug: string;
+      legalEntityId: string;
+      initialBranchId: string;
+      ownerAccountId: string | null;
+      ownerEmail: string | null;
+    }>('/platform/tenants', {
+      method: 'POST',
+      accessToken,
+      body: input,
+    });
+  },
+
+  getPlatformTenantLicense(accessToken: string, tenantId: string) {
+    return requestJson<TenantEntitlements>(`/platform/tenants/${encodeURIComponent(tenantId)}/license`, {
+      method: 'GET',
+      accessToken,
+    });
+  },
+
+  getPlatformTenantUsage(accessToken: string, tenantId: string) {
+    return requestJson<TenantUsageState>(`/platform/tenants/${encodeURIComponent(tenantId)}/usage`, {
+      method: 'GET',
+      accessToken,
+    });
+  },
+
+  updatePlatformTenantLicense(
+    accessToken: string,
+    tenantId: string,
+    input: {
+      licenseStatus?: string;
+      maxActiveUsers?: number;
+      maxBranches?: number;
+      maxDentalChairs?: number;
+      storageQuotaGb?: number;
+      monthlySmsCredits?: number;
+      featureFlags?: Record<string, boolean>;
+      reason: string;
+    },
+  ) {
+    return requestJson<{
+      tenantId: string;
+      licenseVersion: number;
+      licenseStatus: string;
+      maxActiveUsers: number;
+      maxBranches: number;
+      maxDentalChairs: number;
+      storageQuotaGb: number;
+      monthlySmsCredits: number;
+      featureFlags: Record<string, boolean>;
+    }>(`/platform/tenants/${encodeURIComponent(tenantId)}/license`, {
+      method: 'PATCH',
+      accessToken,
+      body: input,
     });
   },
 };

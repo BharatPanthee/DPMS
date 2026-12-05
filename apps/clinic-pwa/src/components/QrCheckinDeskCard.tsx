@@ -1,4 +1,4 @@
-import { FormEvent, useCallback, useId, useState } from 'react';
+import { FormEvent, useCallback, useEffect, useId, useState } from 'react';
 import { ApiClientError, clinicApi } from '../api/client';
 
 export interface QrCheckinDeskCardProps {
@@ -9,6 +9,7 @@ export interface QrCheckinDeskCardProps {
   isOwnerMfa: boolean;
   wallQrEnabled: boolean;
   canApprove: boolean;
+  onOpenPublicQr?: (publicCode: string) => void;
 }
 
 export function QrCheckinDeskCard({
@@ -19,6 +20,7 @@ export function QrCheckinDeskCard({
   isOwnerMfa,
   wallQrEnabled,
   canApprove,
+  onOpenPublicQr,
 }: QrCheckinDeskCardProps) {
   const standeeTitleId = useId();
   const [standeeTitle, setStandeeTitle] = useState('Waiting Room Self Check-In');
@@ -79,6 +81,12 @@ export function QrCheckinDeskCard({
       setBusy(false);
     }
   }, [accessToken, tenantId, branchId]);
+
+  useEffect(() => {
+    if (accessToken && tenantId && branchId && wallQrEnabled && isOnline) {
+      void refreshQueue();
+    }
+  }, [accessToken, tenantId, branchId, wallQrEnabled, isOnline, refreshQueue]);
 
   const handleRotateStandee = async (e: FormEvent) => {
     e.preventDefault();
@@ -222,6 +230,15 @@ export function QrCheckinDeskCard({
             >
               Print Bilingual Standee PDF
             </button>
+            {standee && onOpenPublicQr && (
+              <button
+                type="button"
+                className="dpms-btn-secondary"
+                onClick={() => onOpenPublicQr(standee.publicCode)}
+              >
+                Open Mobile Check-In Page ↗
+              </button>
+            )}
           </div>
         </div>
       </form>

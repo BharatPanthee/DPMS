@@ -21,9 +21,59 @@ body {
 .dpms-brand-identity { display: flex; align-items: center; gap: 8px; }
 .dpms-brand-logo { border-radius: 6px; object-fit: contain; background: #fff; padding: 2px; }
 .dpms-badge { font-size: 11px; background: rgba(255,255,255,0.18); padding: 3px 8px; border-radius: 999px; }
-.dpms-nav-title { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; opacity: 0.8; margin-bottom: 8px; }
+.dpms-nav-title { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; opacity: 0.8; margin: 14px 0 8px; }
 .dpms-sidebar ul { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 6px; }
-.dpms-sidebar li { display: flex; justify-content: space-between; padding: 8px 10px; border-radius: 6px; background: rgba(255,255,255,0.08); font-size: 13px; }
+.dpms-sidebar li { padding: 0; margin: 0; }
+.dpms-nav-btn {
+  width: 100%;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 9px 11px;
+  border-radius: 7px;
+  background: rgba(255,255,255,0.08);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+  border: 1px solid transparent;
+  transition: background 0.15s ease;
+}
+.dpms-nav-btn:hover:not(:disabled) { background: rgba(255,255,255,0.16); }
+.dpms-nav-btn-active {
+  background: #ffffff !important;
+  color: var(--dpms-primary) !important;
+  font-weight: 700;
+  box-shadow: 0 1px 3px rgba(0,0,0,0.14);
+}
+.dpms-nav-btn small { font-size: 10px; opacity: 0.8; padding: 1px 6px; border-radius: 999px; background: rgba(0,0,0,0.15); }
+.dpms-nav-btn-active small { background: #e0f2fe; color: #0369a1; opacity: 1; }
+
+.dpms-login-shell {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: linear-gradient(180deg, #eff6ff 0%, var(--dpms-bg) 100%);
+}
+.dpms-login-box { width: 100%; max-width: 460px; display: flex; flex-direction: column; gap: 16px; }
+
+.dpms-public-shell { min-height: 100vh; background: var(--dpms-bg); display: flex; flex-direction: column; }
+.dpms-public-topbar {
+  background: var(--dpms-surface);
+  border-bottom: 1px solid var(--dpms-border);
+  padding: 14px 24px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.dpms-public-container { width: 100%; max-width: 580px; margin: 28px auto; padding: 0 16px; }
+.dpms-public-wide { max-width: 780px; }
+.dpms-page-h1 { margin: 0 0 6px; font-size: 20px; color: var(--dpms-primary); }
 .dpms-sidebar-footer { margin-top: auto; padding-top: 16px; border-top: 1px solid rgba(255,255,255,0.2); }
 .dpms-actor-meta { margin: 0 0 10px; font-size: 12px; display: flex; flex-direction: column; gap: 2px; }
 
