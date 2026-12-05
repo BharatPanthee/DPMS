@@ -157,6 +157,7 @@ export class PatientsController {
 
     const data = await this.patients.searchPatients({
       tenantId,
+      actorBranchIds: req.principal?.branchIds,
       q,
       approxAge,
       tole,
@@ -185,7 +186,11 @@ export class PatientsController {
       });
     }
     const requestId = req.id || 'req-unknown';
-    const data = await this.patients.checkDuplicates({ tenantId, ...parsed.data });
+    const data = await this.patients.checkDuplicates({
+      tenantId,
+      actorBranchIds: req.principal?.branchIds,
+      ...parsed.data,
+    });
     return { data, meta: { request_id: requestId }, error: null };
   }
 
@@ -238,7 +243,34 @@ export class PatientsController {
     }
     const patientId = assertUuidParam(rawPatientId, 'patientId');
     const requestId = req.id || 'req-unknown';
-    const data = await this.patients.getPatientDetail(tenantId, patientId);
+    const data = await this.patients.getPatientDetail(tenantId, patientId, req.principal?.branchIds);
+    return { data, meta: { request_id: requestId }, error: null };
+  }
+
+  @Post(':id/contacts/:contactId/verify')
+  @RequireRoles('CLINIC_OWNER_ADMIN', 'RECEPTIONIST', 'DENTIST_SPECIALIST')
+  @RequireFeature('FEAT_CORE_PMS_5WAY_LOOKUP', 'NEW_WORK')
+  async verifyContact(
+    @Param('id') rawPatientId: string,
+    @Param('contactId') rawContactId: string,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    const p = req.principal;
+    if (!p?.tenantId) {
+      throw new ForbiddenException({ code: 'TENANT_CONTEXT_REQUIRED', message: 'Tenant context missing.' });
+    }
+    const patientId = assertUuidParam(rawPatientId, 'patientId');
+    const contactId = assertUuidParam(rawContactId, 'contactId');
+    const requestId = req.id || 'req-unknown';
+    const data = await this.patients.verifyPatientContact({
+      tenantId: p.tenantId,
+      patientId,
+      contactId,
+      actorId: p.principalId,
+      actorRole: p.roles[0] || 'RECEPTIONIST',
+      actorBranchIds: p.branchIds,
+      requestId,
+    });
     return { data, meta: { request_id: requestId }, error: null };
   }
 
@@ -269,6 +301,7 @@ export class PatientsController {
       subjectPatientId: patientId,
       actorId: p.principalId,
       actorRole: p.roles[0] || 'RECEPTIONIST',
+      actorBranchIds: p.branchIds,
       requestId,
       ...parsed.data,
     });
@@ -305,6 +338,7 @@ export class PatientsController {
       reason: parsed.data.reason,
       actorId: p.principalId,
       actorRole: p.roles[0] || 'RECEPTIONIST',
+      actorBranchIds: p.branchIds,
       requestId,
     });
     return { data, meta: { request_id: requestId }, error: null };
@@ -337,6 +371,7 @@ export class PatientsController {
       patientId,
       actorId: p.principalId,
       actorRole: p.roles[0] || 'RECEPTIONIST',
+      actorBranchIds: p.branchIds,
       requestId,
       ...parsed.data,
     });
@@ -373,6 +408,7 @@ export class PatientsController {
       reason: parsed.data.reason,
       actorId: p.principalId,
       actorRole: p.roles[0] || 'RECEPTIONIST',
+      actorBranchIds: p.branchIds,
       requestId,
     });
     return { data, meta: { request_id: requestId }, error: null };
@@ -406,6 +442,7 @@ export class PatientsController {
       patientId,
       category: catCheck.data as CommunicationCategory,
       channel: chCheck.data as CommunicationChannel,
+      actorBranchIds: req.principal?.branchIds,
     });
     return { data, meta: { request_id: requestId }, error: null };
   }

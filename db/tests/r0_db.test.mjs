@@ -1696,8 +1696,14 @@ if (!adminUrl || !runtimeUrl) {
       assert.equal(guardian.opdId, 'SMC-2082-0001');
       assert.equal(guardian.age.displayAgeYears, 68);
       assert.equal(guardian.age.precision, 'ESTIMATED');
+      // P1 fix: registerPatient returns full PatientDetail shape (defined contacts/identifiers/relationships/communicationAuthorizations)
+      assert.deepEqual(guardian.relationships, []);
+      assert.deepEqual(guardian.communicationAuthorizations, []);
+      assert.equal(guardian.contacts.length, 2);
+      assert.equal(guardian.contacts.every((c) => c.isVerified === false), true);
+      assert.equal(guardian.identifiers.length, 1);
 
-      // Idempotent retry returns identical OPD ID without incrementing sequence
+      // Idempotent retry with IDENTICAL full payload returns identical OPD ID without incrementing sequence
       const guardianRetry = await patientsService.registerPatient({
         tenantId: tA.tenantId,
         branchId: tA.branchId,
@@ -1713,10 +1719,45 @@ if (!adminUrl || !runtimeUrl) {
         email: 'shrestha.family@clinic.np',
         district: 'Kathmandu',
         tole: 'Baneshwor',
+        identifiers: [{ type: 'CITIZENSHIP', value: '27-01-75-01234' }],
+        medicalHistoryStatus: 'RECORDED',
+        triageRedFlags: { bp: true },
+        chiefComplaint: 'Molar sensitivity',
+        painScore: 4,
+        primaryDoctorId: doctorId,
         now: regTime,
       });
       assert.equal(guardianRetry.patientId, guardian.patientId);
       assert.equal(guardianRetry.opdId, 'SMC-2082-0001');
+
+      // P2 fix: Reusing the same idempotency key with CHANGED clinical flags/painScore MUST fail with 409!
+      await assert.rejects(
+        patientsService.registerPatient({
+          tenantId: tA.tenantId,
+          branchId: tA.branchId,
+          actorId,
+          actorRole: 'RECEPTIONIST',
+          idempotencyKey: 'reg-hari-1',
+          requestId: 'req-reg-hari-changed-triage',
+          fullName: 'Hari Bahadur Shrestha',
+          gender: 'MALE',
+          estimatedAgeValue: 68,
+          estimatedAgeUnit: 'YEARS',
+          phonePrimary: '+977-9841-223344',
+          email: 'shrestha.family@clinic.np',
+          district: 'Kathmandu',
+          tole: 'Baneshwor',
+          identifiers: [{ type: 'CITIZENSHIP', value: '27-01-75-01234' }],
+          medicalHistoryStatus: 'RECORDED',
+          triageRedFlags: { bp: true, allergies: true },
+          chiefComplaint: 'Molar sensitivity',
+          painScore: 9,
+          primaryDoctorId: doctorId,
+          now: regTime,
+        }),
+        (err) => err?.getStatus?.() === 409,
+        'Reusing registration idempotency key with changed clinical fields must reject with 409',
+      );
 
       // OPD ID immutability trigger rejects mutation even under admin/runtime update
       await assert.rejects(
@@ -1895,6 +1936,71 @@ if (!adminUrl || !runtimeUrl) {
       });
       assert.equal(rxRouteDenied.allowed, false, 'Guardian without CLINICAL_DOCUMENTS grant must NOT receive Rx');
 
+      // P1 fix (Verified Contact Required for CLINICAL_DOCUMENTS — FR-ID-03):
+      // Even WITH a CLINICAL_DOCUMENTS category grant, an UNVERIFIED guardian email MUST be rejected!
+      const clinGrant = await patientsService.grantCommunicationAuthorization({
+        tenantId: tA.tenantId,
+        patientId: child.patientId,
+        recipientPatientId: guardian.patientId,
+        relationshipId: link.relationshipId,
+        allowedCategories: ['CLINICAL_DOCUMENTS'],
+        allowedChannels: ['EMAIL'],
+        actorId,
+        actorRole: 'RECEPTIONIST',
+        requestId: 'req-grant-clin-docs',
+      });
+      const rxUnverifiedDenied = await patientsService.resolveCommunicationDestination({
+        tenantId: tA.tenantId,
+        patientId: child.patientId,
+        category: 'CLINICAL_DOCUMENTS',
+        channel: 'EMAIL',
+      });
+      assert.equal(rxUnverifiedDenied.allowed, false, 'Unverified guardian email must NOT receive CLINICAL_DOCUMENTS');
+      assert.match(rxUnverifiedDenied.reason, /UNVERIFIED_RECIPIENT_CONTACT/);
+
+      // Unverified self email also cannot receive CLINICAL_DOCUMENTS until verified
+      const selfUnverifiedDenied = await patientsService.resolveCommunicationDestination({
+        tenantId: tA.tenantId,
+        patientId: guardian.patientId,
+        category: 'CLINICAL_DOCUMENTS',
+        channel: 'EMAIL',
+      });
+      assert.equal(selfUnverifiedDenied.allowed, false);
+      assert.match(selfUnverifiedDenied.reason, /UNVERIFIED_RECIPIENT_CONTACT/);
+
+      // Explicitly verify guardian's EMAIL contact -> now CLINICAL_DOCUMENTS routing succeeds!
+      const guardianEmailContact = guardian.contacts.find((c) => c.type === 'EMAIL');
+      assert.ok(guardianEmailContact);
+      await patientsService.verifyPatientContact({
+        tenantId: tA.tenantId,
+        patientId: guardian.patientId,
+        contactId: guardianEmailContact.id,
+        actorId,
+        actorRole: 'RECEPTIONIST',
+        requestId: 'req-verify-guardian-email',
+      });
+      const rxVerifiedAllowed = await patientsService.resolveCommunicationDestination({
+        tenantId: tA.tenantId,
+        patientId: child.patientId,
+        category: 'CLINICAL_DOCUMENTS',
+        channel: 'EMAIL',
+      });
+      assert.equal(rxVerifiedAllowed.allowed, true);
+      assert.equal(rxVerifiedAllowed.source, 'AUTHORIZED_GUARDIAN');
+      assert.equal(rxVerifiedAllowed.contactVerified, true);
+      assert.equal(rxVerifiedAllowed.destination, 'shrestha.family@clinic.np');
+
+      // Revoke explicit clinical docs grant before continuing
+      await patientsService.revokeCommunicationAuthorization({
+        tenantId: tA.tenantId,
+        patientId: child.patientId,
+        authorizationId: clinGrant.authorizationId,
+        reason: 'Reset after verification test',
+        actorId,
+        actorRole: 'RECEPTIONIST',
+        requestId: 'req-revoke-clin-grant',
+      });
+
       // 5. All 5 Search Paths live against PostgreSQL 16 (pg_trgm + dmetaphone + Baisakh 1 auto-aging)
       const onBaisakh1 = new Date('2026-04-14T06:00:00Z'); // BS 2083-01-01 -> Hari auto-aged from 68 to 69!
 
@@ -1977,6 +2083,84 @@ if (!adminUrl || !runtimeUrl) {
         patientsService.getPatientDetail(tB.tenantId, guardian.patientId),
         (err) => err?.getStatus?.() === 404,
       );
+
+      // 8. P1 fix (Branch Scope Isolation): Branch-A receptionist cannot search, read, link, or manage Branch-B patients
+      const branch2Id = crypto.randomUUID();
+      await withTenant(runtimePool, tA.tenantId, (c) =>
+        c.query(
+          'INSERT INTO branches (id, tenant_id, legal_entity_id, name, code) VALUES ($1,$2,$3,$4,$5)',
+          [branch2Id, tA.tenantId, tA.legalEntityId, 'Pokhara Branch', 'PKR'],
+        ),
+      );
+      const branch2Patient = await patientsService.registerPatient({
+        tenantId: tA.tenantId,
+        branchId: branch2Id,
+        actorId,
+        actorRole: 'CLINIC_OWNER_ADMIN',
+        actorBranchIds: [], // Owner has tenant-wide branch access
+        idempotencyKey: 'reg-branch2-patient',
+        requestId: 'req-reg-branch2',
+        fullName: 'Prakash Poudel',
+        gender: 'MALE',
+        estimatedAgeValue: 35,
+        estimatedAgeUnit: 'YEARS',
+        phonePrimary: '9856000099',
+        tole: 'Lakeside',
+        now: regTime,
+      });
+
+      const branchAScope = [tA.branchId];
+      const branchASearch = await patientsService.searchPatients({
+        tenantId: tA.tenantId,
+        actorBranchIds: branchAScope,
+        q: branch2Patient.opdId,
+        now: onBaisakh1,
+      });
+      assert.equal(branchASearch.results.length, 0, 'Branch-A staff must NOT discover Branch-B patients via search');
+
+      await assert.rejects(
+        patientsService.getPatientDetail(tA.tenantId, branch2Patient.patientId, branchAScope),
+        (err) => err?.getStatus?.() === 403 && err?.getResponse?.()?.code === 'BRANCH_SCOPE_DENIED',
+      );
+      await assert.rejects(
+        patientsService.linkFamilyRelationship({
+          tenantId: tA.tenantId,
+          subjectPatientId: guardian.patientId,
+          relatedPatientId: branch2Patient.patientId,
+          relationshipType: 'SIBLING',
+          actorId,
+          actorRole: 'RECEPTIONIST',
+          actorBranchIds: branchAScope,
+          requestId: 'req-cross-branch-link',
+        }),
+        (err) => err?.getStatus?.() === 403 && err?.getResponse?.()?.code === 'BRANCH_SCOPE_DENIED',
+      );
+      await assert.rejects(
+        patientsService.grantCommunicationAuthorization({
+          tenantId: tA.tenantId,
+          patientId: branch2Patient.patientId,
+          recipientPatientId: guardian.patientId,
+          allowedCategories: ['APPOINTMENT_REMINDERS'],
+          actorId,
+          actorRole: 'RECEPTIONIST',
+          actorBranchIds: branchAScope,
+          requestId: 'req-cross-branch-grant',
+        }),
+        (err) => err?.getStatus?.() === 403 && err?.getResponse?.()?.code === 'BRANCH_SCOPE_DENIED',
+      );
+      await assert.rejects(
+        patientsService.resolveCommunicationDestination({
+          tenantId: tA.tenantId,
+          patientId: branch2Patient.patientId,
+          category: 'APPOINTMENT_REMINDERS',
+          channel: 'SMS',
+          actorBranchIds: branchAScope,
+        }),
+        (err) => err?.getStatus?.() === 403 && err?.getResponse?.()?.code === 'BRANCH_SCOPE_DENIED',
+      );
+      // Owner with tenant-wide scope (`[]`) can still access Branch-B patient cleanly
+      const ownerReadB2 = await patientsService.getPatientDetail(tA.tenantId, branch2Patient.patientId, []);
+      assert.equal(ownerReadB2.patientId, branch2Patient.patientId);
     } finally {
       await dbService.onModuleDestroy();
     }

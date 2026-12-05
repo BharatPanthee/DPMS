@@ -30,6 +30,10 @@ import {
   editTaxFormFields,
   syncTaxFormWithServer,
 } from '../components/taxFormState';
+import {
+  createEmptyPatientIntakeFormState,
+  normalizePatientDetailShape,
+} from '../components/patientIntakeState';
 
 async function createTestEs256Signer() {
   const kp = await globalThis.crypto.subtle.generateKey(
@@ -750,4 +754,64 @@ test('P1 fix (Persistent Conflict Blocking): Unresolved conflict stays blocked a
   });
   assert.deepEqual(dispatchedRound3, [cmdB.command.mutationUuid]);
   assert.equal(res3.applied, 1);
+});
+
+test('P1 fixes (Reception Intake Reset & Detail Normalization): Reset clears all clinical flags/demographics and detail shape never crashes on .relationships.length', () => {
+  // Simulate a prior patient with high-risk medical red flags, RECORDED history, exact DOB, gender & address
+  const dirtyPatient = {
+    ...createEmptyPatientIntakeFormState(),
+    fullName: 'Sita Devi',
+    gender: 'FEMALE' as const,
+    ageMode: 'EXACT_DOB' as const,
+    dobAd: '1992-03-15',
+    approxAge: '34',
+    noPhone: true,
+    district: 'Lalitpur',
+    tole: 'Patan',
+    medicalHistoryStatus: 'RECORDED' as const,
+    redFlags: {
+      bp: true,
+      diabetes: true,
+      bloodThinners: true,
+      allergies: true,
+      pregnancy: true,
+    },
+    painScoreInput: '8',
+    chiefComplaint: 'Severe molar pain',
+    duplicateOverrideReason: 'Different person',
+  };
+  assert.equal(dirtyPatient.redFlags.pregnancy, true);
+  assert.equal(dirtyPatient.medicalHistoryStatus, 'RECORDED');
+
+  // After registration succeeds, reset MUST clear every patient-specific field so next walk-in inherits nothing
+  const reset = createEmptyPatientIntakeFormState();
+  assert.equal(reset.fullName, '');
+  assert.equal(reset.gender, 'UNDISCLOSED');
+  assert.equal(reset.ageMode, 'APPROXIMATE');
+  assert.equal(reset.dobAd, '');
+  assert.equal(reset.approxAge, '');
+  assert.equal(reset.district, '');
+  assert.equal(reset.tole, '');
+  assert.equal(reset.medicalHistoryStatus, 'UNKNOWN');
+  assert.deepEqual(reset.redFlags, {
+    bp: false,
+    diabetes: false,
+    bloodThinners: false,
+    allergies: false,
+    pregnancy: false,
+  });
+  assert.equal(reset.painScoreInput, '');
+  assert.equal(reset.chiefComplaint, '');
+  assert.equal(reset.duplicateOverrideReason, '');
+
+  // Detail normalization guarantees defined arrays so selectedPatient.relationships.length never throws TypeError
+  const normalized = normalizePatientDetailShape({
+    patientId: 'p-1',
+    opdId: 'OPD-2083-0001',
+    fullName: 'Hari Thapa',
+  });
+  assert.equal(normalized.relationships.length, 0);
+  assert.equal(normalized.contacts.length, 0);
+  assert.equal(normalized.identifiers.length, 0);
+  assert.equal(normalized.communicationAuthorizations.length, 0);
 });

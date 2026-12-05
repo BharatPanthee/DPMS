@@ -211,6 +211,31 @@ function mapPatientRowToSummary(row: Record<string, any>, now: Date) {
   };
 }
 
+function normalizeBranchScope(actorBranchIds?: string[] | null): string[] | null {
+  return actorBranchIds && actorBranchIds.length > 0 ? actorBranchIds : null;
+}
+
+function assertBranchAllowed(actorBranchIds: string[] | undefined | null, targetBranchId: string): void {
+  const scope = normalizeBranchScope(actorBranchIds);
+  if (scope && !scope.includes(targetBranchId)) {
+    throw new ForbiddenException({
+      code: 'BRANCH_SCOPE_DENIED',
+      message: 'Caller is not authorized to access or modify patient records in this branch.',
+    });
+  }
+}
+
+function normalizeTriageRedFlags(flags?: TriageRedFlags | null) {
+  return {
+    bp: Boolean(flags?.bp),
+    diabetes: Boolean(flags?.diabetes),
+    bloodThinners: Boolean(flags?.bloodThinners),
+    allergies: Boolean(flags?.allergies),
+    pregnancy: Boolean(flags?.pregnancy),
+    notes: flags?.notes?.trim() || null,
+  };
+}
+
 @Injectable()
 export class PatientsService {
   constructor(
@@ -223,6 +248,7 @@ export class PatientsService {
     client: PoolClient,
     params: {
       tenantId: string;
+      actorBranchIds?: string[] | null;
       fullName?: string | null;
       phonePrimary?: string | null;
       email?: string | null;
@@ -232,6 +258,7 @@ export class PatientsService {
       now: Date;
     },
   ): Promise<DuplicateCandidate[]> {
+    const branchScope = normalizeBranchScope(params.actorBranchIds);
     const phoneNorm = normalizeNepalPhone(params.phonePrimary);
     const emailNorm = normalizeEmail(params.email);
     const nameNorm = normalizeNepaliRomanizedText(params.fullName);
@@ -260,9 +287,10 @@ export class PatientsService {
            LEFT JOIN patient_contacts pc
              ON pc.tenant_id = p.tenant_id AND pc.patient_id = p.id AND pc.contact_type = 'PHONE'
           WHERE p.tenant_id = $1
+            AND ($3::uuid[] IS NULL OR p.branch_id = ANY($3::uuid[]))
             AND (p.primary_phone_normalized = $2 OR pc.normalized_value = $2)
           LIMIT 15`,
-        [params.tenantId, phoneNorm],
+        [params.tenantId, phoneNorm, branchScope],
       );
       for (const r of res.rows) addScore(r, 65, 'PHONE_MATCH');
     }
@@ -274,9 +302,10 @@ export class PatientsService {
            LEFT JOIN patient_contacts pc
              ON pc.tenant_id = p.tenant_id AND pc.patient_id = p.id AND pc.contact_type = 'EMAIL'
           WHERE p.tenant_id = $1
+            AND ($3::uuid[] IS NULL OR p.branch_id = ANY($3::uuid[]))
             AND (p.primary_email_normalized = $2 OR pc.normalized_value = $2)
           LIMIT 15`,
-        [params.tenantId, emailNorm],
+        [params.tenantId, emailNorm, branchScope],
       );
       for (const r of res.rows) addScore(r, 65, 'EMAIL_MATCH');
     }
@@ -288,9 +317,10 @@ export class PatientsService {
            JOIN patient_identifiers pi
              ON pi.tenant_id = p.tenant_id AND pi.patient_id = p.id
           WHERE p.tenant_id = $1
+            AND ($3::uuid[] IS NULL OR p.branch_id = ANY($3::uuid[]))
             AND pi.normalized_value = ANY($2::text[])
           LIMIT 15`,
-        [params.tenantId, idNorms],
+        [params.tenantId, idNorms, branchScope],
       );
       for (const r of res.rows) addScore(r, 85, 'IDENTIFIER_MATCH');
     }
@@ -308,6 +338,7 @@ export class PatientsService {
                 END AS tole_sim
            FROM patients p
           WHERE p.tenant_id = $1
+            AND ($6::uuid[] IS NULL OR p.branch_id = ANY($6::uuid[]))
             AND (
               p.full_name_normalized = $2
               OR similarity(p.full_name_normalized, $2) >= 0.35
@@ -321,7 +352,7 @@ export class PatientsService {
             )
           ORDER BY name_sim DESC, phon_sim DESC
           LIMIT 15`,
-        [params.tenantId, nameNorm, namePhon, toleNorm, birthYear],
+        [params.tenantId, nameNorm, namePhon, toleNorm, birthYear, branchScope],
       );
 
       for (const r of res.rows) {
@@ -371,6 +402,7 @@ export class PatientsService {
    */
   async checkDuplicates(params: {
     tenantId: string;
+    actorBranchIds?: string[];
     fullName?: string | null;
     dobAd?: string | null;
     estimatedAgeValue?: number | null;
@@ -396,6 +428,7 @@ export class PatientsService {
     return this.db.withTenantTransaction(params.tenantId, async (client) => {
       const candidates = await this.findDuplicateCandidatesInTx(client, {
         tenantId: params.tenantId,
+        actorBranchIds: params.actorBranchIds,
         fullName: params.fullName,
         phonePrimary: params.phonePrimary,
         email: params.email,
@@ -495,6 +528,32 @@ export class PatientsService {
         throw new NotFoundException({ code: 'BRANCH_NOT_FOUND', message: 'Active branch not found.' });
       }
 
+      const normalizedIdentifiers = (input.identifiers || [])
+        .map((ident) => ({
+          type: ident.type,
+          displayValue: ident.value.trim(),
+          normalizedValue: normalizeIdentifier(ident.value),
+        }))
+        .filter((i): i is { type: PatientIdentifierType; displayValue: string; normalizedValue: string } =>
+          Boolean(i.normalizedValue),
+        )
+        .sort((a, b) =>
+          `${a.type}:${a.normalizedValue}`.localeCompare(`${b.type}:${b.normalizedValue}`),
+        );
+
+      const normalizedRedFlags = normalizeTriageRedFlags(input.triageRedFlags);
+      const effectiveNoPhone = Boolean(input.noPhoneConfirmed || !phoneNorm);
+      const effectiveNoEmail = Boolean(input.noEmailConfirmed || !emailNorm);
+      const effectiveMedicalHistoryStatus = input.medicalHistoryStatus ?? 'UNKNOWN';
+      const normalizedProvince = input.province?.trim() || null;
+      const normalizedDistrict = input.district?.trim() || null;
+      const normalizedMunicipality = input.municipality?.trim() || null;
+      const normalizedWardNo = input.wardNo ?? null;
+      const normalizedChiefComplaint = input.chiefComplaint?.trim() || null;
+      const normalizedPainScore = input.painScore ?? null;
+      const normalizedPrimaryDoctorId = input.primaryDoctorId ?? null;
+      const normalizedOverrideReason = input.duplicateOverrideReason?.trim() || null;
+
       const idempRes = await this.idempotency.execute(
         client,
         {
@@ -502,6 +561,7 @@ export class PatientsService {
           principalId: input.actorId,
           routeKey: 'POST /api/v1/patients',
           idempotencyKey: input.idempotencyKey,
+          // P2 fix: fingerprint the COMPLETE normalized registration payload including clinical/triage/address/identifier fields
           requestPayload: {
             branchId: input.branchId,
             fullName,
@@ -509,16 +569,36 @@ export class PatientsService {
             dobAd: hasExactDob ? input.dobAd!.trim() : null,
             estimatedAgeValue: estValue,
             estimatedAgeUnit: estUnit,
+            phoneDisplay,
             phoneNorm,
+            emailDisplay,
             emailNorm,
+            noPhoneConfirmed: effectiveNoPhone,
+            noEmailConfirmed: effectiveNoEmail,
+            province: normalizedProvince,
+            district: normalizedDistrict,
+            municipality: normalizedMunicipality,
+            wardNo: normalizedWardNo,
+            toleDisplay,
             toleNorm,
+            identifiers: normalizedIdentifiers.map((i) => ({
+              type: i.type,
+              normalizedValue: i.normalizedValue,
+            })),
+            medicalHistoryStatus: effectiveMedicalHistoryStatus,
+            triageRedFlags: normalizedRedFlags,
+            chiefComplaint: normalizedChiefComplaint,
+            painScore: normalizedPainScore,
+            primaryDoctorId: normalizedPrimaryDoctorId,
             duplicateReviewDecision: input.duplicateReviewDecision ?? 'NONE',
+            duplicateOverrideReason: normalizedOverrideReason,
           },
         },
         async () => {
           // Mandatory duplicate candidate check before creating a new patient (FR-ID-02)
           const candidates = await this.findDuplicateCandidatesInTx(client, {
             tenantId: input.tenantId,
+            actorBranchIds: input.actorBranchIds,
             fullName,
             phonePrimary: phoneDisplay,
             email: emailDisplay,
@@ -629,32 +709,70 @@ export class PatientsService {
           );
           const pRow = ins.rows[0];
 
+          const createdContacts: Array<{
+            id: string;
+            type: string;
+            value: string;
+            isPrimary: boolean;
+            isVerified: boolean;
+          }> = [];
           if (phoneNorm && phoneDisplay) {
-            await client.query(
+            const cRes = await client.query(
               `INSERT INTO patient_contacts (tenant_id, patient_id, contact_type, display_value, normalized_value, is_primary)
-               VALUES ($1,$2,'PHONE',$3,$4,TRUE)`,
+               VALUES ($1,$2,'PHONE',$3,$4,TRUE)
+               RETURNING id`,
               [input.tenantId, pRow.id, phoneDisplay, phoneNorm],
             );
+            createdContacts.push({
+              id: cRes.rows[0].id as string,
+              type: 'PHONE',
+              value: phoneDisplay,
+              isPrimary: true,
+              isVerified: false,
+            });
           }
           if (emailNorm && emailDisplay) {
-            await client.query(
+            const cRes = await client.query(
               `INSERT INTO patient_contacts (tenant_id, patient_id, contact_type, display_value, normalized_value, is_primary)
-               VALUES ($1,$2,'EMAIL',$3,$4,TRUE)`,
+               VALUES ($1,$2,'EMAIL',$3,$4,TRUE)
+               RETURNING id`,
               [input.tenantId, pRow.id, emailDisplay, emailNorm],
             );
+            createdContacts.push({
+              id: cRes.rows[0].id as string,
+              type: 'EMAIL',
+              value: emailDisplay,
+              isPrimary: true,
+              isVerified: false,
+            });
           }
-          for (const ident of input.identifiers || []) {
-            const normVal = normalizeIdentifier(ident.value);
-            if (normVal) {
-              await client.query(
-                `INSERT INTO patient_identifiers (tenant_id, patient_id, identifier_type, display_value, normalized_value)
-                 VALUES ($1,$2,$3,$4,$5)`,
-                [input.tenantId, pRow.id, ident.type, ident.value.trim(), normVal],
-              );
-            }
+          const createdIdentifiers: Array<{
+            id: string;
+            type: PatientIdentifierType;
+            value: string;
+          }> = [];
+          for (const ident of normalizedIdentifiers) {
+            const iRes = await client.query(
+              `INSERT INTO patient_identifiers (tenant_id, patient_id, identifier_type, display_value, normalized_value)
+               VALUES ($1,$2,$3,$4,$5)
+               RETURNING id`,
+              [input.tenantId, pRow.id, ident.type, ident.displayValue, ident.normalizedValue],
+            );
+            createdIdentifiers.push({
+              id: iRes.rows[0].id as string,
+              type: ident.type,
+              value: ident.displayValue,
+            });
           }
 
           const summary = mapPatientRowToSummary(pRow, now);
+          const fullDetail = {
+            ...summary,
+            contacts: createdContacts,
+            identifiers: createdIdentifiers,
+            relationships: [],
+            communicationAuthorizations: [],
+          };
 
           await client.query(
             `INSERT INTO patient_demographic_versions (tenant_id, patient_id, version, snapshot_json, changed_by_id, change_reason)
@@ -713,12 +831,17 @@ export class PatientsService {
 
           return {
             statusCode: 201,
-            body: summary,
+            body: fullDetail,
           };
         },
       );
 
-      return idempRes.body as ReturnType<typeof mapPatientRowToSummary>;
+      return idempRes.body as ReturnType<typeof mapPatientRowToSummary> & {
+        contacts: Array<{ id: string; type: string; value: string; isPrimary: boolean; isVerified: boolean }>;
+        identifiers: Array<{ id: string; type: PatientIdentifierType; value: string }>;
+        relationships: unknown[];
+        communicationAuthorizations: unknown[];
+      };
     });
   }
 
@@ -733,6 +856,7 @@ export class PatientsService {
    */
   async searchPatients(params: {
     tenantId: string;
+    actorBranchIds?: string[];
     q?: string;
     approxAge?: number;
     tole?: string;
@@ -745,6 +869,7 @@ export class PatientsService {
     const now = params.now ?? new Date();
     const currentBsYear = getCurrentBsYear(now);
     const limit = Math.max(1, Math.min(params.limit ?? 20, 25));
+    const branchScope = normalizeBranchScope(params.actorBranchIds);
 
     const parsed = parseFiveWaySearchQuery(params.q || '');
     const explicitIdNorm = normalizeIdentifier(params.nationalId);
@@ -803,8 +928,12 @@ export class PatientsService {
       // Method 2: Exact OPD Card ID
       if (parsed.kind === 'OPD_ID' && parsed.opdId) {
         const res = await client.query(
-          `SELECT * FROM patients WHERE tenant_id = $1 AND upper(opd_id) = $2 LIMIT 5`,
-          [params.tenantId, parsed.opdId],
+          `SELECT * FROM patients
+            WHERE tenant_id = $1
+              AND upper(opd_id) = $2
+              AND ($3::uuid[] IS NULL OR branch_id = ANY($3::uuid[]))
+            LIMIT 5`,
+          [params.tenantId, parsed.opdId, branchScope],
         );
         for (const r of res.rows) recordHit(r, 100, 'OPD_EXACT');
       }
@@ -817,9 +946,10 @@ export class PatientsService {
              LEFT JOIN patient_contacts pc
                ON pc.tenant_id = p.tenant_id AND pc.patient_id = p.id AND pc.contact_type = 'PHONE'
             WHERE p.tenant_id = $1
+              AND ($4::uuid[] IS NULL OR p.branch_id = ANY($4::uuid[]))
               AND (p.primary_phone_normalized = $2 OR pc.normalized_value = $2)
             LIMIT $3`,
-          [params.tenantId, parsed.normalizedPhone, limit],
+          [params.tenantId, parsed.normalizedPhone, limit, branchScope],
         );
         for (const r of res.rows) recordHit(r, 95, 'PHONE_DIRECT');
       }
@@ -832,9 +962,10 @@ export class PatientsService {
              LEFT JOIN patient_contacts pc
                ON pc.tenant_id = p.tenant_id AND pc.patient_id = p.id AND pc.contact_type = 'EMAIL'
             WHERE p.tenant_id = $1
+              AND ($4::uuid[] IS NULL OR p.branch_id = ANY($4::uuid[]))
               AND (p.primary_email_normalized = $2 OR pc.normalized_value = $2)
             LIMIT $3`,
-          [params.tenantId, parsed.normalizedEmail, limit],
+          [params.tenantId, parsed.normalizedEmail, limit, branchScope],
         );
         for (const r of res.rows) recordHit(r, 95, 'EMAIL_DIRECT');
       }
@@ -848,9 +979,10 @@ export class PatientsService {
              JOIN patient_identifiers pi
                ON pi.tenant_id = p.tenant_id AND pi.patient_id = p.id
             WHERE p.tenant_id = $1
+              AND ($4::uuid[] IS NULL OR p.branch_id = ANY($4::uuid[]))
               AND pi.normalized_value = $2
             LIMIT $3`,
-          [params.tenantId, idToSearch, limit],
+          [params.tenantId, idToSearch, limit, branchScope],
         );
         for (const r of res.rows) recordHit(r, 98, 'IDENTIFIER_EXACT');
       }
@@ -861,11 +993,12 @@ export class PatientsService {
           `SELECT *
              FROM patients
             WHERE tenant_id = $1
+              AND ($5::uuid[] IS NULL OR branch_id = ANY($5::uuid[]))
               AND ($2::uuid IS NULL OR primary_doctor_id = $2::uuid)
               AND ($3::date IS NULL OR last_visit_date_ad = $3::date)
             ORDER BY last_visit_date_ad DESC NULLS LAST, created_at_utc DESC
             LIMIT $4`,
-          [params.tenantId, params.doctorId ?? null, params.visitDateAd ?? null, limit],
+          [params.tenantId, params.doctorId ?? null, params.visitDateAd ?? null, limit, branchScope],
         );
         for (const r of res.rows) recordHit(r, 85, 'DOCTOR_VISIT_FILTER');
       }
@@ -887,6 +1020,7 @@ export class PatientsService {
                   END AS tole_sim
              FROM patients p
             WHERE p.tenant_id = $1
+              AND ($7::uuid[] IS NULL OR p.branch_id = ANY($7::uuid[]))
               AND (
                 ($2::text <> '' AND (
                   p.full_name_normalized ILIKE '%' || $2 || '%'
@@ -910,7 +1044,7 @@ export class PatientsService {
               DESC,
               p.created_at_utc DESC
             LIMIT $6`,
-          [params.tenantId, nameNorm, namePhon, effectiveToleNorm, targetBirthYear, limit],
+          [params.tenantId, nameNorm, namePhon, effectiveToleNorm, targetBirthYear, limit, branchScope],
         );
 
         for (const r of res.rows) {
@@ -973,8 +1107,11 @@ export class PatientsService {
         ];
         if (missingLinkedIds.length > 0) {
           const linkedPatientsRes = await client.query(
-            `SELECT * FROM patients WHERE tenant_id = $1 AND id = ANY($2::uuid[])`,
-            [params.tenantId, missingLinkedIds],
+            `SELECT * FROM patients
+              WHERE tenant_id = $1
+                AND id = ANY($2::uuid[])
+                AND ($3::uuid[] IS NULL OR branch_id = ANY($3::uuid[]))`,
+            [params.tenantId, missingLinkedIds, branchScope],
           );
           const byId = new Map(linkedPatientsRes.rows.map((p) => [p.id as string, p]));
           for (const rel of relRes.rows) {
@@ -1027,7 +1164,12 @@ export class PatientsService {
     });
   }
 
-  async getPatientDetail(tenantId: string, patientId: string, now: Date = new Date()) {
+  async getPatientDetail(
+    tenantId: string,
+    patientId: string,
+    actorBranchIds?: string[],
+    now: Date = new Date(),
+  ) {
     return this.db.withTenantTransaction(tenantId, async (client) => {
       const pRes = await client.query(
         'SELECT * FROM patients WHERE tenant_id = $1 AND id = $2',
@@ -1036,6 +1178,7 @@ export class PatientsService {
       if (pRes.rowCount === 0) {
         throw new NotFoundException({ code: 'PATIENT_NOT_FOUND', message: 'Patient not found.' });
       }
+      assertBranchAllowed(actorBranchIds, pRes.rows[0].branch_id as string);
       const patient = mapPatientRowToSummary(pRes.rows[0], now);
 
       const [contactsRes, idsRes, relsRes, authsRes] = await Promise.all([
@@ -1134,6 +1277,7 @@ export class PatientsService {
     };
     actorId: string;
     actorRole: string;
+    actorBranchIds?: string[];
     requestId: string;
   }) {
     if (params.subjectPatientId === params.relatedPatientId) {
@@ -1149,9 +1293,9 @@ export class PatientsService {
         params.tenantId,
       ]);
 
-      // Verify both patients exist in this tenant
+      // Verify both patients exist in this tenant AND caller is authorized for both branches
       const bothRes = await client.query(
-        'SELECT id FROM patients WHERE tenant_id = $1 AND id = ANY($2::uuid[])',
+        'SELECT id, branch_id FROM patients WHERE tenant_id = $1 AND id = ANY($2::uuid[])',
         [params.tenantId, [params.subjectPatientId, params.relatedPatientId]],
       );
       if (bothRes.rowCount !== 2) {
@@ -1159,6 +1303,9 @@ export class PatientsService {
           code: 'PATIENT_NOT_FOUND',
           message: 'Both subject and related patients must exist in the same tenant.',
         });
+      }
+      for (const row of bothRes.rows) {
+        assertBranchAllowed(params.actorBranchIds, row.branch_id as string);
       }
 
       // Cycle prevention: verify `subjectPatientId` is NOT already reachable from `relatedPatientId`
@@ -1267,6 +1414,7 @@ export class PatientsService {
     effectiveToUtc?: string | null;
     actorId: string;
     actorRole: string;
+    actorBranchIds?: string[];
     requestId: string;
   }) {
     if (params.patientId === params.recipientPatientId) {
@@ -1288,6 +1436,20 @@ export class PatientsService {
         : (['SMS', 'EMAIL'] as CommunicationChannel[]);
 
     return this.db.withTenantTransaction(params.tenantId, async (client) => {
+      const bothRes = await client.query(
+        'SELECT id, branch_id FROM patients WHERE tenant_id = $1 AND id = ANY($2::uuid[])',
+        [params.tenantId, [params.patientId, params.recipientPatientId]],
+      );
+      if (bothRes.rowCount !== 2) {
+        throw new NotFoundException({
+          code: 'PATIENT_NOT_FOUND',
+          message: 'Both patient and recipient must exist in the same tenant.',
+        });
+      }
+      for (const row of bothRes.rows) {
+        assertBranchAllowed(params.actorBranchIds, row.branch_id as string);
+      }
+
       const ins = await client.query(
         `INSERT INTO communication_authorizations (
            tenant_id, patient_id, recipient_patient_id, relationship_id,
@@ -1344,25 +1506,36 @@ export class PatientsService {
     reason: string;
     actorId: string;
     actorRole: string;
+    actorBranchIds?: string[];
     requestId: string;
   }) {
     return this.db.withTenantTransaction(params.tenantId, async (client) => {
-      const upd = await client.query(
-        `UPDATE patient_relationships
-            SET revoked_at_utc = now(), revoked_reason = $4
-          WHERE tenant_id = $1
-            AND id = $2
-            AND (subject_patient_id = $3 OR related_patient_id = $3)
-            AND revoked_at_utc IS NULL
-          RETURNING id`,
-        [params.tenantId, params.relationshipId, params.patientId, params.reason.trim()],
+      const checkRes = await client.query(
+        `SELECT r.id, subj.branch_id AS subj_branch_id, relp.branch_id AS relp_branch_id
+           FROM patient_relationships r
+           JOIN patients subj ON subj.tenant_id = r.tenant_id AND subj.id = r.subject_patient_id
+           JOIN patients relp ON relp.tenant_id = r.tenant_id AND relp.id = r.related_patient_id
+          WHERE r.tenant_id = $1
+            AND r.id = $2
+            AND (r.subject_patient_id = $3 OR r.related_patient_id = $3)
+            AND r.revoked_at_utc IS NULL`,
+        [params.tenantId, params.relationshipId, params.patientId],
       );
-      if (upd.rowCount === 0) {
+      if (checkRes.rowCount === 0) {
         throw new NotFoundException({
           code: 'RELATIONSHIP_NOT_FOUND',
           message: 'Active household relationship not found.',
         });
       }
+      assertBranchAllowed(params.actorBranchIds, checkRes.rows[0].subj_branch_id as string);
+      assertBranchAllowed(params.actorBranchIds, checkRes.rows[0].relp_branch_id as string);
+
+      await client.query(
+        `UPDATE patient_relationships
+            SET revoked_at_utc = now(), revoked_reason = $3
+          WHERE tenant_id = $1 AND id = $2`,
+        [params.tenantId, params.relationshipId, params.reason.trim()],
+      );
 
       const authRev = await client.query(
         `UPDATE communication_authorizations
@@ -1399,22 +1572,31 @@ export class PatientsService {
     reason: string;
     actorId: string;
     actorRole: string;
+    actorBranchIds?: string[];
     requestId: string;
   }) {
     return this.db.withTenantTransaction(params.tenantId, async (client) => {
-      const upd = await client.query(
-        `UPDATE communication_authorizations
-            SET revoked_at_utc = now(), revoked_reason = $4
-          WHERE tenant_id = $1 AND id = $2 AND patient_id = $3 AND revoked_at_utc IS NULL
-          RETURNING id`,
-        [params.tenantId, params.authorizationId, params.patientId, params.reason.trim()],
+      const checkRes = await client.query(
+        `SELECT ca.id, p.branch_id
+           FROM communication_authorizations ca
+           JOIN patients p ON p.tenant_id = ca.tenant_id AND p.id = ca.patient_id
+          WHERE ca.tenant_id = $1 AND ca.id = $2 AND ca.patient_id = $3 AND ca.revoked_at_utc IS NULL`,
+        [params.tenantId, params.authorizationId, params.patientId],
       );
-      if (upd.rowCount === 0) {
+      if (checkRes.rowCount === 0) {
         throw new NotFoundException({
           code: 'AUTHORIZATION_NOT_FOUND',
           message: 'Active communication authorization not found.',
         });
       }
+      assertBranchAllowed(params.actorBranchIds, checkRes.rows[0].branch_id as string);
+
+      await client.query(
+        `UPDATE communication_authorizations
+            SET revoked_at_utc = now(), revoked_reason = $3
+          WHERE tenant_id = $1 AND id = $2`,
+        [params.tenantId, params.authorizationId, params.reason.trim()],
+      );
 
       await this.audit.record(client, {
         tenantId: params.tenantId,
@@ -1432,10 +1614,71 @@ export class PatientsService {
   }
 
   /**
+   * Explicitly marks a patient's phone/email contact as verified (e.g. after OTP or desk verification)
+   * so it can serve as a verified destination for `CLINICAL_DOCUMENTS` under FR-ID-03 / FR-COM-01.
+   */
+  async verifyPatientContact(params: {
+    tenantId: string;
+    patientId: string;
+    contactId: string;
+    actorId: string;
+    actorRole: string;
+    actorBranchIds?: string[];
+    requestId: string;
+  }) {
+    return this.db.withTenantTransaction(params.tenantId, async (client) => {
+      const checkRes = await client.query(
+        `SELECT pc.id, pc.contact_type, pc.normalized_value, p.branch_id
+           FROM patient_contacts pc
+           JOIN patients p ON p.tenant_id = pc.tenant_id AND p.id = pc.patient_id
+          WHERE pc.tenant_id = $1 AND pc.patient_id = $2 AND pc.id = $3`,
+        [params.tenantId, params.patientId, params.contactId],
+      );
+      if (checkRes.rowCount === 0) {
+        throw new NotFoundException({
+          code: 'CONTACT_NOT_FOUND',
+          message: 'Patient contact not found.',
+        });
+      }
+      assertBranchAllowed(params.actorBranchIds, checkRes.rows[0].branch_id as string);
+
+      const upd = await client.query(
+        `UPDATE patient_contacts
+            SET is_verified = TRUE, verified_at_utc = now()
+          WHERE tenant_id = $1 AND id = $2
+          RETURNING id, contact_type, display_value, is_verified, verified_at_utc`,
+        [params.tenantId, params.contactId],
+      );
+      const row = upd.rows[0];
+
+      await this.audit.record(client, {
+        tenantId: params.tenantId,
+        branchId: checkRes.rows[0].branch_id as string,
+        actorId: params.actorId,
+        actorRole: params.actorRole,
+        requestId: params.requestId,
+        entityType: 'patient_contact',
+        entityId: row.id as string,
+        operation: 'VERIFY_PATIENT_CONTACT',
+        change: { patientId: params.patientId, contactType: row.contact_type },
+      });
+
+      return {
+        contactId: row.id as string,
+        patientId: params.patientId,
+        contactType: row.contact_type as string,
+        value: row.display_value as string,
+        isVerified: Boolean(row.is_verified),
+        verifiedAtUtc: new Date(row.verified_at_utc).toISOString(),
+      };
+    });
+  }
+
+  /**
    * Resolves the authorized communication destination for a patient, category, and channel (FR-ID-03 / AT-ID-03).
-   * - Direct patient contact is used if present.
-   * - Otherwise, requires an ACTIVE, non-revoked, category- and channel-scoped `communication_authorizations`
-   *   row (and active linked `patient_relationships` row if tied to one).
+   * - Enforces branch scope for branch-restricted callers.
+   * - For `CLINICAL_DOCUMENTS`, STRICTLY requires a verified destination contact (`patient_contacts.is_verified = TRUE`)
+   *   alongside an active category grant (for guardians) or verified self contact (for the patient).
    * - Adult shared contacts without explicit authorization NEVER grant cross-patient routing.
    * - Guardians authorized only for reminders/receipts NEVER receive `CLINICAL_DOCUMENTS`.
    */
@@ -1444,12 +1687,14 @@ export class PatientsService {
     patientId: string;
     category: CommunicationCategory;
     channel: CommunicationChannel;
+    actorBranchIds?: string[];
   }): Promise<
     | {
         allowed: true;
         source: 'PATIENT_SELF';
         destination: string;
         recipientPatientId: string;
+        contactVerified: boolean;
       }
     | {
         allowed: true;
@@ -1457,6 +1702,7 @@ export class PatientsService {
         destination: string;
         recipientPatientId: string;
         authorizationId: string;
+        contactVerified: boolean;
       }
     | {
         allowed: false;
@@ -1465,9 +1711,12 @@ export class PatientsService {
         reason: string;
       }
   > {
+    const contactType = params.channel === 'SMS' ? 'PHONE' : 'EMAIL';
+    const requireVerified = params.category === 'CLINICAL_DOCUMENTS';
+
     return this.db.withTenantTransaction(params.tenantId, async (client) => {
       const pRes = await client.query(
-        `SELECT id, primary_phone_normalized, primary_email_normalized
+        `SELECT id, branch_id
            FROM patients
           WHERE tenant_id = $1 AND id = $2`,
         [params.tenantId, params.patientId],
@@ -1475,30 +1724,46 @@ export class PatientsService {
       if (pRes.rowCount === 0) {
         throw new NotFoundException({ code: 'PATIENT_NOT_FOUND', message: 'Patient not found.' });
       }
-      const p = pRes.rows[0];
-      const selfDest =
-        params.channel === 'SMS'
-          ? (p.primary_phone_normalized as string | null)
-          : (p.primary_email_normalized as string | null);
+      assertBranchAllowed(params.actorBranchIds, pRes.rows[0].branch_id as string);
 
-      if (selfDest) {
+      // 1. Check patient's own contacts in `patient_contacts` (strictly requiring `is_verified = TRUE` for CLINICAL_DOCUMENTS)
+      const selfContactsRes = await client.query(
+        `SELECT normalized_value, is_verified
+           FROM patient_contacts
+          WHERE tenant_id = $1
+            AND patient_id = $2
+            AND contact_type = $3
+          ORDER BY is_verified DESC, is_primary DESC, created_at_utc ASC`,
+        [params.tenantId, params.patientId, contactType],
+      );
+
+      let sawUnverifiedSelf = false;
+      for (const c of selfContactsRes.rows) {
+        if (requireVerified && !c.is_verified) {
+          sawUnverifiedSelf = true;
+          continue;
+        }
         return {
           allowed: true as const,
           source: 'PATIENT_SELF' as const,
-          destination: selfDest,
+          destination: c.normalized_value as string,
           recipientPatientId: params.patientId,
+          contactVerified: Boolean(c.is_verified),
         };
       }
 
-      // Check ONLY active, non-revoked, category- & channel-scoped communication authorizations
+      // 2. Check ONLY active, non-revoked, category- & channel-scoped communication authorizations
+      //    joined against `patient_contacts` so verification status is enforced per FR-ID-03
       const authRes = await client.query(
         `SELECT ca.id AS authorization_id,
                 ca.recipient_patient_id,
-                rec.primary_phone_normalized,
-                rec.primary_email_normalized
+                pc.normalized_value,
+                pc.is_verified
            FROM communication_authorizations ca
-           JOIN patients rec
-             ON rec.tenant_id = ca.tenant_id AND rec.id = ca.recipient_patient_id
+           JOIN patient_contacts pc
+             ON pc.tenant_id = ca.tenant_id
+            AND pc.patient_id = ca.recipient_patient_id
+            AND pc.contact_type = $5
            LEFT JOIN patient_relationships pr
              ON pr.tenant_id = ca.tenant_id AND pr.id = ca.relationship_id
           WHERE ca.tenant_id = $1
@@ -1516,24 +1781,33 @@ export class PatientsService {
                 AND (pr.effective_to_utc IS NULL OR pr.effective_to_utc > now())
               )
             )
-          ORDER BY ca.created_at_utc DESC`,
-        [params.tenantId, params.patientId, params.category, params.channel],
+          ORDER BY pc.is_verified DESC, pc.is_primary DESC, ca.created_at_utc DESC`,
+        [params.tenantId, params.patientId, params.category, params.channel, contactType],
       );
 
+      let sawUnverifiedGuardian = false;
       for (const row of authRes.rows) {
-        const dest =
-          params.channel === 'SMS'
-            ? (row.primary_phone_normalized as string | null)
-            : (row.primary_email_normalized as string | null);
-        if (dest) {
-          return {
-            allowed: true as const,
-            source: 'AUTHORIZED_GUARDIAN' as const,
-            destination: dest,
-            recipientPatientId: row.recipient_patient_id as string,
-            authorizationId: row.authorization_id as string,
-          };
+        if (requireVerified && !row.is_verified) {
+          sawUnverifiedGuardian = true;
+          continue;
         }
+        return {
+          allowed: true as const,
+          source: 'AUTHORIZED_GUARDIAN' as const,
+          destination: row.normalized_value as string,
+          recipientPatientId: row.recipient_patient_id as string,
+          authorizationId: row.authorization_id as string,
+          contactVerified: Boolean(row.is_verified),
+        };
+      }
+
+      if (requireVerified && (sawUnverifiedSelf || sawUnverifiedGuardian)) {
+        return {
+          allowed: false as const,
+          source: 'NONE' as const,
+          fallback: 'MANUAL_PRINT_FOLLOWUP' as const,
+          reason: `UNVERIFIED_RECIPIENT_CONTACT: Sending ${params.category} via ${params.channel} requires a verified recipient contact (FR-ID-03).`,
+        };
       }
 
       return {

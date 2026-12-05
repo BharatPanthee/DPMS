@@ -261,6 +261,18 @@ export interface PatientDetailDto {
   triageRedFlags: Record<string, unknown>;
   initialChiefComplaint: string | null;
   initialPainScore: number | null;
+  contacts: Array<{
+    id: string;
+    type: string;
+    value: string;
+    isPrimary: boolean;
+    isVerified: boolean;
+  }>;
+  identifiers: Array<{
+    id: string;
+    type: 'NATIONAL_ID' | 'CITIZENSHIP' | 'STUDENT_ID' | 'PASSPORT';
+    value: string;
+  }>;
   relationships: Array<{
     relationshipId: string;
     subjectPatientId: string;
@@ -556,6 +568,13 @@ export const clinicApi = {
       method: 'GET',
       accessToken,
     });
+  },
+
+  verifyPatientContact(accessToken: string, patientId: string, contactId: string) {
+    return requestJson<{ contactId: string; isVerified: boolean; verifiedAtUtc: string }>(
+      `/patients/${encodeURIComponent(patientId)}/contacts/${encodeURIComponent(contactId)}/verify`,
+      { method: 'POST', accessToken },
+    );
   },
 
   linkFamilyRelationship(

@@ -7,6 +7,10 @@ import {
   PatientSearchHitDto,
   clinicApi,
 } from '../api/client';
+import {
+  createEmptyPatientIntakeFormState,
+  normalizePatientDetailShape,
+} from './patientIntakeState';
 
 interface PatientReceptionCardProps {
   tenantId: string | null;
@@ -51,33 +55,11 @@ export function PatientReceptionCard({
   const [searchKind, setSearchKind] = useState<string | null>(null);
   const [searching, setSearching] = useState(false);
 
-  // Express Walk-In Registration Form State
-  const [fullName, setFullName] = useState('');
-  const [gender, setGender] = useState<'MALE' | 'FEMALE' | 'OTHER' | 'UNDISCLOSED'>('MALE');
-  const [ageMode, setAgeMode] = useState<'APPROXIMATE' | 'EXACT_DOB'>('APPROXIMATE');
-  const [dobAd, setDobAd] = useState('');
-  const [approxAge, setApproxAge] = useState('32');
-  const [noPhone, setNoPhone] = useState(false);
-  const [phonePrimary, setPhonePrimary] = useState('');
-  const [noEmail, setNoEmail] = useState(true);
-  const [email, setEmail] = useState('');
-  const [district, setDistrict] = useState('Kathmandu');
-  const [tole, setTole] = useState('');
-  const [citizenshipNo, setCitizenshipNo] = useState('');
-  const [medicalHistoryStatus, setMedicalHistoryStatus] = useState<'UNKNOWN' | 'RECORDED'>('UNKNOWN');
-  const [redFlags, setRedFlags] = useState({
-    bp: false,
-    diabetes: false,
-    bloodThinners: false,
-    allergies: false,
-    pregnancy: false,
-  });
-  const [painScoreInput, setPainScoreInput] = useState<string>(''); // '' = Unknown (distinct from 0)
-  const [chiefComplaint, setChiefComplaint] = useState('');
+  // Express Walk-In Registration Form State (reset atomically after every successful registration)
+  const [intake, setIntake] = useState(() => createEmptyPatientIntakeFormState());
 
   // Mandatory Duplicate Review State (FR-ID-02)
   const [duplicateCandidates, setDuplicateCandidates] = useState<PatientDuplicateCandidateDto[]>([]);
-  const [duplicateOverrideReason, setDuplicateOverrideReason] = useState('');
   const [registering, setRegistering] = useState(false);
 
   // Selected Patient Detail & Household Controls State (FR-ID-03)
@@ -94,9 +76,13 @@ export function PatientReceptionCard({
   const [error, setError] = useState<string | null>(null);
 
   const ready = Boolean(tenantId && accessToken && isOnline);
-  const parsedApproxAge = /^\d{1,3}$/.test(approxAge.trim()) ? Number(approxAge.trim()) : null;
+  const parsedApproxAge = /^\d{1,3}$/.test(intake.approxAge.trim())
+    ? Number(intake.approxAge.trim())
+    : null;
   const previewEstBsYear =
-    ageMode === 'APPROXIMATE' && parsedApproxAge !== null ? currentBsYear - parsedApproxAge : null;
+    intake.ageMode === 'APPROXIMATE' && parsedApproxAge !== null
+      ? currentBsYear - parsedApproxAge
+      : null;
 
   const handleSearch = async (e: FormEvent) => {
     e.preventDefault();
@@ -122,7 +108,9 @@ export function PatientReceptionCard({
     if (!accessToken || !ready) return;
     setError(null);
     try {
-      const detail = await clinicApi.getPatientDetail(accessToken, patientId);
+      const detail = normalizePatientDetailShape(
+        await clinicApi.getPatientDetail(accessToken, patientId),
+      );
       setSelectedPatient(detail);
       setDuplicateCandidates([]);
       setFeedback(`Loaded patient chart ${detail.opdId} (${detail.fullName}).`);
@@ -137,43 +125,42 @@ export function PatientReceptionCard({
     setFeedback(null);
     setRegistering(true);
     try {
-      const created = await clinicApi.registerPatient(
-        accessToken,
-        {
-          branchId,
-          fullName: fullName.trim(),
-          gender,
-          dobAd: ageMode === 'EXACT_DOB' ? dobAd.trim() || null : null,
-          estimatedAgeValue: ageMode === 'APPROXIMATE' ? parsedApproxAge : null,
-          estimatedAgeUnit: ageMode === 'APPROXIMATE' ? 'YEARS' : null,
-          phonePrimary: noPhone ? null : phonePrimary.trim() || null,
-          email: noEmail ? null : email.trim() || null,
-          noPhoneConfirmed: noPhone,
-          noEmailConfirmed: noEmail,
-          district: district.trim() || null,
-          tole: tole.trim() || null,
-          identifiers: citizenshipNo.trim()
-            ? [{ type: 'CITIZENSHIP', value: citizenshipNo.trim() }]
-            : undefined,
-          medicalHistoryStatus,
-          triageRedFlags: redFlags,
-          chiefComplaint: chiefComplaint.trim() || null,
-          painScore: painScoreInput === '' ? null : Number(painScoreInput),
-          duplicateReviewDecision: confirmNewOverride ? 'CONFIRMED_NEW_PATIENT' : 'NONE',
-          duplicateOverrideReason: confirmNewOverride ? duplicateOverrideReason.trim() : null,
-        },
-        crypto.randomUUID(),
+      const created = normalizePatientDetailShape(
+        await clinicApi.registerPatient(
+          accessToken,
+          {
+            branchId,
+            fullName: intake.fullName.trim(),
+            gender: intake.gender,
+            dobAd: intake.ageMode === 'EXACT_DOB' ? intake.dobAd.trim() || null : null,
+            estimatedAgeValue: intake.ageMode === 'APPROXIMATE' ? parsedApproxAge : null,
+            estimatedAgeUnit: intake.ageMode === 'APPROXIMATE' ? 'YEARS' : null,
+            phonePrimary: intake.noPhone ? null : intake.phonePrimary.trim() || null,
+            email: intake.noEmail ? null : intake.email.trim() || null,
+            noPhoneConfirmed: intake.noPhone,
+            noEmailConfirmed: intake.noEmail,
+            district: intake.district.trim() || null,
+            tole: intake.tole.trim() || null,
+            identifiers: intake.citizenshipNo.trim()
+              ? [{ type: 'CITIZENSHIP', value: intake.citizenshipNo.trim() }]
+              : undefined,
+            medicalHistoryStatus: intake.medicalHistoryStatus,
+            triageRedFlags: intake.redFlags,
+            chiefComplaint: intake.chiefComplaint.trim() || null,
+            painScore: intake.painScoreInput === '' ? null : Number(intake.painScoreInput),
+            duplicateReviewDecision: confirmNewOverride ? 'CONFIRMED_NEW_PATIENT' : 'NONE',
+            duplicateOverrideReason: confirmNewOverride ? intake.duplicateOverrideReason.trim() : null,
+          },
+          crypto.randomUUID(),
+        ),
       );
       setSelectedPatient(created);
       setDuplicateCandidates([]);
-      setDuplicateOverrideReason('');
-      setFullName('');
-      setPhonePrimary('');
-      setEmail('');
-      setCitizenshipNo('');
-      setChiefComplaint('');
-      setPainScoreInput('');
-      setFeedback(`Registered permanent OPD Card ID ${created.opdId} for ${created.fullName} (${created.age.displayLabel}).`);
+      // Reset EVERY patient-specific intake field (including medical red flags, history status, DOB/age, gender & address)
+      setIntake(createEmptyPatientIntakeFormState());
+      setFeedback(
+        `Registered permanent OPD Card ID ${created.opdId} for ${created.fullName} (${created.age.displayLabel}).`,
+      );
     } catch (err) {
       if (err instanceof ApiClientError && err.code === 'DUPLICATE_CANDIDATES_FOUND') {
         const candidates = Array.isArray(err.details?.candidates)
@@ -188,6 +175,21 @@ export function PatientReceptionCard({
       }
     } finally {
       setRegistering(false);
+    }
+  };
+
+  const handleVerifyContact = async (contactId: string) => {
+    if (!accessToken || !selectedPatient) return;
+    setError(null);
+    try {
+      await clinicApi.verifyPatientContact(accessToken, selectedPatient.patientId, contactId);
+      const updated = normalizePatientDetailShape(
+        await clinicApi.getPatientDetail(accessToken, selectedPatient.patientId),
+      );
+      setSelectedPatient(updated);
+      setFeedback('Patient contact marked verified for clinical document routing.');
+    } catch (err) {
+      setError(err instanceof ApiClientError ? `${err.code}: ${err.message}` : 'Failed to verify contact.');
     }
   };
 
@@ -210,7 +212,9 @@ export function PatientReceptionCard({
           ? { communicationAuthorization: { allowedCategories: categories, allowedChannels: ['SMS', 'EMAIL'] } }
           : {}),
       });
-      const updated = await clinicApi.getPatientDetail(accessToken, selectedPatient.patientId);
+      const updated = normalizePatientDetailShape(
+        await clinicApi.getPatientDetail(accessToken, selectedPatient.patientId),
+      );
       setSelectedPatient(updated);
       setRelatedPatientId('');
       setFeedback('Linked household relationship with explicit communication categories.');
@@ -229,7 +233,9 @@ export function PatientReceptionCard({
         relationshipId,
         'Revoked at reception desk',
       );
-      const updated = await clinicApi.getPatientDetail(accessToken, selectedPatient.patientId);
+      const updated = normalizePatientDetailShape(
+        await clinicApi.getPatientDetail(accessToken, selectedPatient.patientId),
+      );
       setSelectedPatient(updated);
       setFeedback('Relationship and linked communication authorizations immediately revoked.');
     } catch (err) {
@@ -328,9 +334,9 @@ export function PatientReceptionCard({
               id={fullNameId}
               type="text"
               placeholder="Hari Bahadur Thapa"
-              value={fullName}
+              value={intake.fullName}
               disabled={!ready || !canRegister}
-              onChange={(e) => setFullName(e.target.value)}
+              onChange={(e) => setIntake((prev) => ({ ...prev, fullName: e.target.value }))}
               required
             />
           </div>
@@ -338,29 +344,39 @@ export function PatientReceptionCard({
             <label htmlFor={genderId}>Gender</label>
             <select
               id={genderId}
-              value={gender}
+              value={intake.gender}
               disabled={!ready || !canRegister}
-              onChange={(e) => setGender(e.target.value as 'MALE' | 'FEMALE' | 'OTHER' | 'UNDISCLOSED')}
+              onChange={(e) =>
+                setIntake((prev) => ({
+                  ...prev,
+                  gender: e.target.value as 'MALE' | 'FEMALE' | 'OTHER' | 'UNDISCLOSED',
+                }))
+              }
             >
+              <option value="UNDISCLOSED">Undisclosed</option>
               <option value="MALE">Male</option>
               <option value="FEMALE">Female</option>
               <option value="OTHER">Other</option>
-              <option value="UNDISCLOSED">Undisclosed</option>
             </select>
           </div>
           <div className="dpms-field">
             <label htmlFor={ageModeId}>Age Input Mode</label>
             <select
               id={ageModeId}
-              value={ageMode}
+              value={intake.ageMode}
               disabled={!ready || !canRegister}
-              onChange={(e) => setAgeMode(e.target.value as 'APPROXIMATE' | 'EXACT_DOB')}
+              onChange={(e) =>
+                setIntake((prev) => ({
+                  ...prev,
+                  ageMode: e.target.value as 'APPROXIMATE' | 'EXACT_DOB',
+                }))
+              }
             >
               <option value="APPROXIMATE">Approximate Age (Auto-Ages Baisakh 1)</option>
               <option value="EXACT_DOB">Exact Date of Birth (AD)</option>
             </select>
           </div>
-          {ageMode === 'APPROXIMATE' ? (
+          {intake.ageMode === 'APPROXIMATE' ? (
             <div className="dpms-field">
               <label htmlFor={approxAgeId}>
                 Approx Age (yrs){previewEstBsYear ? ` · Est. BS ${previewEstBsYear}` : ''}
@@ -370,9 +386,10 @@ export function PatientReceptionCard({
                 type="number"
                 min={0}
                 max={125}
-                value={approxAge}
+                placeholder="e.g. 68"
+                value={intake.approxAge}
                 disabled={!ready || !canRegister}
-                onChange={(e) => setApproxAge(e.target.value)}
+                onChange={(e) => setIntake((prev) => ({ ...prev, approxAge: e.target.value }))}
                 required
               />
             </div>
@@ -382,9 +399,9 @@ export function PatientReceptionCard({
               <input
                 id={dobId}
                 type="date"
-                value={dobAd}
+                value={intake.dobAd}
                 disabled={!ready || !canRegister}
-                onChange={(e) => setDobAd(e.target.value)}
+                onChange={(e) => setIntake((prev) => ({ ...prev, dobAd: e.target.value }))}
                 required
               />
             </div>
@@ -398,8 +415,8 @@ export function PatientReceptionCard({
               <label style={{ fontWeight: 'normal', marginLeft: 8 }}>
                 <input
                   type="checkbox"
-                  checked={noPhone}
-                  onChange={(e) => setNoPhone(e.target.checked)}
+                  checked={intake.noPhone}
+                  onChange={(e) => setIntake((prev) => ({ ...prev, noPhone: e.target.checked }))}
                 />{' '}
                 No Mobile Phone
               </label>
@@ -408,9 +425,9 @@ export function PatientReceptionCard({
               id={phoneId}
               type="tel"
               placeholder="9841XXXXXX (non-unique, shareable)"
-              value={phonePrimary}
-              disabled={!ready || !canRegister || noPhone}
-              onChange={(e) => setPhonePrimary(e.target.value)}
+              value={intake.phonePrimary}
+              disabled={!ready || !canRegister || intake.noPhone}
+              onChange={(e) => setIntake((prev) => ({ ...prev, phonePrimary: e.target.value }))}
             />
           </div>
           <div className="dpms-field">
@@ -419,8 +436,8 @@ export function PatientReceptionCard({
               <label style={{ fontWeight: 'normal', marginLeft: 8 }}>
                 <input
                   type="checkbox"
-                  checked={noEmail}
-                  onChange={(e) => setNoEmail(e.target.checked)}
+                  checked={intake.noEmail}
+                  onChange={(e) => setIntake((prev) => ({ ...prev, noEmail: e.target.checked }))}
                 />{' '}
                 No Email
               </label>
@@ -429,9 +446,9 @@ export function PatientReceptionCard({
               id={emailId}
               type="email"
               placeholder="family@example.com"
-              value={email}
-              disabled={!ready || !canRegister || noEmail}
-              onChange={(e) => setEmail(e.target.value)}
+              value={intake.email}
+              disabled={!ready || !canRegister || intake.noEmail}
+              onChange={(e) => setIntake((prev) => ({ ...prev, email: e.target.value }))}
             />
           </div>
           <div className="dpms-field">
@@ -439,9 +456,10 @@ export function PatientReceptionCard({
             <input
               id={districtId}
               type="text"
-              value={district}
+              placeholder="Kathmandu"
+              value={intake.district}
               disabled={!ready || !canRegister}
-              onChange={(e) => setDistrict(e.target.value)}
+              onChange={(e) => setIntake((prev) => ({ ...prev, district: e.target.value }))}
             />
           </div>
           <div className="dpms-field">
@@ -450,9 +468,9 @@ export function PatientReceptionCard({
               id={toleId}
               type="text"
               placeholder="Koteshwor, Baneshwor…"
-              value={tole}
+              value={intake.tole}
               disabled={!ready || !canRegister}
-              onChange={(e) => setTole(e.target.value)}
+              onChange={(e) => setIntake((prev) => ({ ...prev, tole: e.target.value }))}
             />
           </div>
         </div>
@@ -464,9 +482,9 @@ export function PatientReceptionCard({
               id={nationalIdFieldId}
               type="text"
               placeholder="27-01-75-01234"
-              value={citizenshipNo}
+              value={intake.citizenshipNo}
               disabled={!ready || !canRegister}
-              onChange={(e) => setCitizenshipNo(e.target.value)}
+              onChange={(e) => setIntake((prev) => ({ ...prev, citizenshipNo: e.target.value }))}
             />
           </div>
           <div className="dpms-field">
@@ -477,9 +495,9 @@ export function PatientReceptionCard({
               min={0}
               max={10}
               placeholder="Unknown"
-              value={painScoreInput}
+              value={intake.painScoreInput}
               disabled={!ready || !canRegister}
-              onChange={(e) => setPainScoreInput(e.target.value)}
+              onChange={(e) => setIntake((prev) => ({ ...prev, painScoreInput: e.target.value }))}
             />
           </div>
           <div className="dpms-field">
@@ -488,9 +506,9 @@ export function PatientReceptionCard({
               id={complaintId}
               type="text"
               placeholder="Lower right molar pain"
-              value={chiefComplaint}
+              value={intake.chiefComplaint}
               disabled={!ready || !canRegister}
-              onChange={(e) => setChiefComplaint(e.target.value)}
+              onChange={(e) => setIntake((prev) => ({ ...prev, chiefComplaint: e.target.value }))}
             />
           </div>
           <div className="dpms-field dpms-field-end">
@@ -504,8 +522,13 @@ export function PatientReceptionCard({
           <label>
             Medical History:{' '}
             <select
-              value={medicalHistoryStatus}
-              onChange={(e) => setMedicalHistoryStatus(e.target.value as 'UNKNOWN' | 'RECORDED')}
+              value={intake.medicalHistoryStatus}
+              onChange={(e) =>
+                setIntake((prev) => ({
+                  ...prev,
+                  medicalHistoryStatus: e.target.value as 'UNKNOWN' | 'RECORDED',
+                }))
+              }
             >
               <option value="UNKNOWN">UNKNOWN (Not Yet Verified)</option>
               <option value="RECORDED">RECORDED</option>
@@ -523,8 +546,13 @@ export function PatientReceptionCard({
             <label key={key}>
               <input
                 type="checkbox"
-                checked={redFlags[key]}
-                onChange={(e) => setRedFlags((prev) => ({ ...prev, [key]: e.target.checked }))}
+                checked={intake.redFlags[key]}
+                onChange={(e) =>
+                  setIntake((prev) => ({
+                    ...prev,
+                    redFlags: { ...prev.redFlags, [key]: e.target.checked },
+                  }))
+                }
               />{' '}
               {label}
             </label>
@@ -556,15 +584,17 @@ export function PatientReceptionCard({
                 id={overrideReasonId}
                 type="text"
                 placeholder="e.g. Same household phone — registering younger brother"
-                value={duplicateOverrideReason}
-                onChange={(e) => setDuplicateOverrideReason(e.target.value)}
+                value={intake.duplicateOverrideReason}
+                onChange={(e) =>
+                  setIntake((prev) => ({ ...prev, duplicateOverrideReason: e.target.value }))
+                }
               />
             </div>
             <div className="dpms-field dpms-field-end">
               <button
                 type="button"
                 className="dpms-btn-primary"
-                disabled={duplicateOverrideReason.trim().length < 3 || registering}
+                disabled={intake.duplicateOverrideReason.trim().length < 3 || registering}
                 onClick={() => void submitRegistration(true)}
               >
                 Confirm & Create New OPD ID
@@ -591,6 +621,29 @@ export function PatientReceptionCard({
             {selectedPatient.phonePrimary || 'None (Confirmed)'} · Email:{' '}
             {selectedPatient.email || 'None'} · Medical History: {selectedPatient.medicalHistoryStatus}
           </p>
+
+          {(selectedPatient.contacts ?? []).length > 0 && (
+            <div className="dpms-draft-list">
+              {(selectedPatient.contacts ?? []).map((c) => (
+                <div key={c.id} className="dpms-draft-row">
+                  <div>
+                    <strong>{c.type}</strong>: {c.value}
+                  </div>
+                  {c.isVerified ? (
+                    <span className="pill pill-ok">VERIFIED</span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="dpms-btn-secondary"
+                      onClick={() => void handleVerifyContact(c.id)}
+                    >
+                      Verify Contact (Required for Clinical Docs)
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
 
           <form className="dpms-field-row" onSubmit={handleLinkRelationship}>
             <div className="dpms-field">
@@ -644,9 +697,9 @@ export function PatientReceptionCard({
             </div>
           </form>
 
-          {selectedPatient.relationships.length > 0 && (
+          {(selectedPatient.relationships ?? []).length > 0 && (
             <div className="dpms-draft-list">
-              {selectedPatient.relationships.map((r) => (
+              {(selectedPatient.relationships ?? []).map((r) => (
                 <div key={r.relationshipId} className="dpms-draft-row">
                   <div>
                     <strong>{r.relationshipType}</strong>: {r.subjectOpdId} ({r.subjectFullName}) → {r.relatedOpdId} (
