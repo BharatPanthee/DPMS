@@ -1076,7 +1076,7 @@ export class PatientsService {
         }
       }
 
-      // Method 4: Expand active Family / Guardian links for direct matches (never merging charts!)
+      // Method 4: Expand active Family / Guardian links for direct matches within caller's permitted branches (never merging charts!)
       const directMatchedIds = [...hits.keys()];
       if (directMatchedIds.length > 0 && directMatchedIds.length <= 15) {
         const relRes = await client.query(
@@ -1098,8 +1098,9 @@ export class PatientsService {
               AND r.revoked_at_utc IS NULL
               AND (r.effective_to_utc IS NULL OR r.effective_to_utc > now())
               AND (r.related_patient_id = ANY($2::uuid[]) OR r.subject_patient_id = ANY($2::uuid[]))
+              AND ($3::uuid[] IS NULL OR (subj.branch_id = ANY($3::uuid[]) AND relp.branch_id = ANY($3::uuid[])))
             LIMIT 20`,
-          [params.tenantId, directMatchedIds],
+          [params.tenantId, directMatchedIds, branchScope],
         );
 
         const missingLinkedIds = [
@@ -1179,6 +1180,7 @@ export class PatientsService {
         throw new NotFoundException({ code: 'PATIENT_NOT_FOUND', message: 'Patient not found.' });
       }
       assertBranchAllowed(actorBranchIds, pRes.rows[0].branch_id as string);
+      const branchScope = normalizeBranchScope(actorBranchIds);
       const patient = mapPatientRowToSummary(pRes.rows[0], now);
 
       const [contactsRes, idsRes, relsRes, authsRes] = await Promise.all([
@@ -1197,18 +1199,22 @@ export class PatientsService {
              FROM patient_relationships r
              JOIN patients subj ON subj.tenant_id = r.tenant_id AND subj.id = r.subject_patient_id
              JOIN patients relp ON relp.tenant_id = r.tenant_id AND relp.id = r.related_patient_id
-            WHERE r.tenant_id = $1 AND (r.subject_patient_id = $2 OR r.related_patient_id = $2)
+            WHERE r.tenant_id = $1
+              AND (r.subject_patient_id = $2 OR r.related_patient_id = $2)
+              AND ($3::uuid[] IS NULL OR (subj.branch_id = ANY($3::uuid[]) AND relp.branch_id = ANY($3::uuid[])))
             ORDER BY r.created_at_utc DESC`,
-          [tenantId, patientId],
+          [tenantId, patientId, branchScope],
         ),
         client.query(
           `SELECT ca.*,
                   rec.opd_id AS recipient_opd_id, rec.full_name_display AS recipient_full_name
              FROM communication_authorizations ca
              JOIN patients rec ON rec.tenant_id = ca.tenant_id AND rec.id = ca.recipient_patient_id
-            WHERE ca.tenant_id = $1 AND ca.patient_id = $2
+            WHERE ca.tenant_id = $1
+              AND ca.patient_id = $2
+              AND ($3::uuid[] IS NULL OR rec.branch_id = ANY($3::uuid[]))
             ORDER BY ca.created_at_utc DESC`,
-          [tenantId, patientId],
+          [tenantId, patientId, branchScope],
         ),
       ]);
 
@@ -1577,9 +1583,10 @@ export class PatientsService {
   }) {
     return this.db.withTenantTransaction(params.tenantId, async (client) => {
       const checkRes = await client.query(
-        `SELECT ca.id, p.branch_id
+        `SELECT ca.id, p.branch_id AS patient_branch_id, rec.branch_id AS recipient_branch_id
            FROM communication_authorizations ca
            JOIN patients p ON p.tenant_id = ca.tenant_id AND p.id = ca.patient_id
+           JOIN patients rec ON rec.tenant_id = ca.tenant_id AND rec.id = ca.recipient_patient_id
           WHERE ca.tenant_id = $1 AND ca.id = $2 AND ca.patient_id = $3 AND ca.revoked_at_utc IS NULL`,
         [params.tenantId, params.authorizationId, params.patientId],
       );
@@ -1589,7 +1596,8 @@ export class PatientsService {
           message: 'Active communication authorization not found.',
         });
       }
-      assertBranchAllowed(params.actorBranchIds, checkRes.rows[0].branch_id as string);
+      assertBranchAllowed(params.actorBranchIds, checkRes.rows[0].patient_branch_id as string);
+      assertBranchAllowed(params.actorBranchIds, checkRes.rows[0].recipient_branch_id as string);
 
       await client.query(
         `UPDATE communication_authorizations
@@ -1725,6 +1733,7 @@ export class PatientsService {
         throw new NotFoundException({ code: 'PATIENT_NOT_FOUND', message: 'Patient not found.' });
       }
       assertBranchAllowed(params.actorBranchIds, pRes.rows[0].branch_id as string);
+      const branchScope = normalizeBranchScope(params.actorBranchIds);
 
       // 1. Check patient's own contacts in `patient_contacts` (strictly requiring `is_verified = TRUE` for CLINICAL_DOCUMENTS)
       const selfContactsRes = await client.query(
@@ -1753,13 +1762,15 @@ export class PatientsService {
       }
 
       // 2. Check ONLY active, non-revoked, category- & channel-scoped communication authorizations
-      //    joined against `patient_contacts` so verification status is enforced per FR-ID-03
+      //    joined against `patients rec` (enforcing caller branch scope) and `patient_contacts` (enforcing FR-ID-03 verification)
       const authRes = await client.query(
         `SELECT ca.id AS authorization_id,
                 ca.recipient_patient_id,
                 pc.normalized_value,
                 pc.is_verified
            FROM communication_authorizations ca
+           JOIN patients rec
+             ON rec.tenant_id = ca.tenant_id AND rec.id = ca.recipient_patient_id
            JOIN patient_contacts pc
              ON pc.tenant_id = ca.tenant_id
             AND pc.patient_id = ca.recipient_patient_id
@@ -1773,6 +1784,7 @@ export class PatientsService {
             AND (ca.effective_to_utc IS NULL OR ca.effective_to_utc > now())
             AND $3::text = ANY(ca.allowed_categories)
             AND $4::text = ANY(ca.allowed_channels)
+            AND ($6::uuid[] IS NULL OR rec.branch_id = ANY($6::uuid[]))
             AND (
               ca.relationship_id IS NULL
               OR (
@@ -1782,7 +1794,7 @@ export class PatientsService {
               )
             )
           ORDER BY pc.is_verified DESC, pc.is_primary DESC, ca.created_at_utc DESC`,
-        [params.tenantId, params.patientId, params.category, params.channel, contactType],
+        [params.tenantId, params.patientId, params.category, params.channel, contactType, branchScope],
       );
 
       let sawUnverifiedGuardian = false;

@@ -2158,9 +2158,84 @@ if (!adminUrl || !runtimeUrl) {
         }),
         (err) => err?.getStatus?.() === 403 && err?.getResponse?.()?.code === 'BRANCH_SCOPE_DENIED',
       );
-      // Owner with tenant-wide scope (`[]`) can still access Branch-B patient cleanly
+      // Owner with tenant-wide scope (`[]`) can still access Branch-B patient cleanly AND create a cross-branch link
       const ownerReadB2 = await patientsService.getPatientDetail(tA.tenantId, branch2Patient.patientId, []);
       assert.equal(ownerReadB2.patientId, branch2Patient.patientId);
+
+      // P1 fix (Linked-Record Branch Isolation): When Owner links Branch-A patient (`child`) to Branch-B guardian
+      // (`branch2Patient`), Branch-A staff calling getPatientDetail or resolveCommunicationDestination on `child`
+      // MUST NOT receive Branch-B's UUID, OPD ID, name, relationship, or phone number!
+      const ownerCrossLink = await patientsService.linkFamilyRelationship({
+        tenantId: tA.tenantId,
+        subjectPatientId: child.patientId,
+        relatedPatientId: branch2Patient.patientId,
+        relationshipType: 'GUARDIAN',
+        communicationAuthorization: {
+          allowedCategories: ['APPOINTMENT_REMINDERS'],
+          allowedChannels: ['SMS'],
+        },
+        actorId,
+        actorRole: 'CLINIC_OWNER_ADMIN',
+        actorBranchIds: [],
+        requestId: 'req-owner-cross-branch-link',
+      });
+
+      const branchAChildDetail = await patientsService.getPatientDetail(tA.tenantId, child.patientId, branchAScope);
+      assert.equal(
+        branchAChildDetail.relationships.some((r) => r.relatedPatientId === branch2Patient.patientId),
+        false,
+        'Branch-A staff must NOT see Branch-B linked patient in relationships',
+      );
+      assert.equal(
+        branchAChildDetail.communicationAuthorizations.some(
+          (a) => a.recipientPatientId === branch2Patient.patientId,
+        ),
+        false,
+        'Branch-A staff must NOT see Branch-B recipient in communicationAuthorizations',
+      );
+
+      const branchARoute = await patientsService.resolveCommunicationDestination({
+        tenantId: tA.tenantId,
+        patientId: child.patientId,
+        category: 'APPOINTMENT_REMINDERS',
+        channel: 'SMS',
+        actorBranchIds: branchAScope,
+      });
+      assert.equal(
+        branchARoute.allowed,
+        false,
+        'Branch-A staff must NOT receive Branch-B guardian phone via communication routing',
+      );
+
+      await assert.rejects(
+        patientsService.revokeCommunicationAuthorization({
+          tenantId: tA.tenantId,
+          patientId: child.patientId,
+          authorizationId: ownerCrossLink.authorizationId,
+          reason: 'Unauthorized cross-branch revoke attempt',
+          actorId,
+          actorRole: 'RECEPTIONIST',
+          actorBranchIds: branchAScope,
+          requestId: 'req-cross-branch-auth-revoke',
+        }),
+        (err) => err?.getStatus?.() === 403 && err?.getResponse?.()?.code === 'BRANCH_SCOPE_DENIED',
+      );
+
+      // Tenant-wide Owner (`[]`) DOES see the cross-branch link & routing cleanly
+      const ownerChildDetail = await patientsService.getPatientDetail(tA.tenantId, child.patientId, []);
+      assert.equal(
+        ownerChildDetail.relationships.some((r) => r.relatedPatientId === branch2Patient.patientId),
+        true,
+      );
+      const ownerRoute = await patientsService.resolveCommunicationDestination({
+        tenantId: tA.tenantId,
+        patientId: child.patientId,
+        category: 'APPOINTMENT_REMINDERS',
+        channel: 'SMS',
+        actorBranchIds: [],
+      });
+      assert.equal(ownerRoute.allowed, true);
+      assert.equal(ownerRoute.destination, '9856000099');
     } finally {
       await dbService.onModuleDestroy();
     }
