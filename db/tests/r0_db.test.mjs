@@ -63,9 +63,11 @@ if (!adminUrl || !runtimeUrl) {
     const legalEntityId = crypto.randomUUID();
     const branchId = crypto.randomUUID();
 
+    const fullSlug = `${slug}-${tenantId.slice(0, 8)}`;
+
     await adminPool.query('INSERT INTO tenants (id, slug, name) VALUES ($1, $2, $3)', [
       tenantId,
-      `${slug}-${tenantId.slice(0, 8)}`,
+      fullSlug,
       `Clinic ${slug}`,
     ]);
     await adminPool.query(
@@ -83,7 +85,7 @@ if (!adminUrl || !runtimeUrl) {
         [branchId, tenantId, legalEntityId, 'Main', 'MAIN'],
       );
     });
-    return { tenantId, legalEntityId, branchId };
+    return { tenantId, legalEntityId, branchId, slug: fullSlug };
   }
 
   test.after(async () => {
