@@ -2729,11 +2729,12 @@ if (!adminUrl || !runtimeUrl) {
       assert.equal(emailCalls.length, emailCountBeforeUnverified);
 
       // Verify guardian email -> CLINICAL_DOCUMENTS now dispatches cleanly via guardian fallback!
-      const adultEmailContact = adult.contacts.find((c) => c.contactType === 'EMAIL');
+      const adultEmailContact = adult.contacts.find((c) => c.type === 'EMAIL');
+      assert.ok(adultEmailContact, 'Adult email contact must be present');
       await patientsService.verifyPatientContact({
         tenantId: t.tenantId,
         patientId: adult.patientId,
-        contactId: adultEmailContact.contactId,
+        contactId: adultEmailContact.id,
         actorId,
         actorRole: 'RECEPTIONIST',
         requestId: 'req-notif-verify-email',
