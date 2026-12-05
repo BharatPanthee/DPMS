@@ -19,6 +19,7 @@ import { PatientPortalCard } from './components/PatientPortalCard';
 import { PatientReceptionCard } from './components/PatientReceptionCard';
 import { QrCheckinDeskCard } from './components/QrCheckinDeskCard';
 import { TaxPrintAlignmentCard } from './components/TaxPrintAlignmentCard';
+import { PlatformTenantSetupPage } from './pages/PlatformTenantSetupPage';
 import { PublicPatientPortalPage } from './pages/PublicPatientPortalPage';
 import { PublicQrCheckinPage } from './pages/PublicQrCheckinPage';
 import {
@@ -733,6 +734,13 @@ export function App() {
   const isOwnerMfa = Boolean(principal?.roles.includes('CLINIC_OWNER_ADMIN') && principal.mfaVerified);
 
   // =========================================================================
+  // 0. Dedicated SaaS Platform Super-Admin Tenant Setup Console (/platform)
+  // =========================================================================
+  if (pathname === '/platform' || pathname.startsWith('/platform/')) {
+    return <PlatformTenantSetupPage onNavigate={navigate} />;
+  }
+
+  // =========================================================================
   // 1. Standalone Public Smartphone QR Self-Check-In Route (/qr-checkin/:code)
   // =========================================================================
   if (pathname === '/qr-checkin' || pathname.startsWith('/qr-checkin/')) {
@@ -850,20 +858,23 @@ export function App() {
           </article>
 
           <article className="dpms-card">
-            <h2 style={{ marginBottom: 8 }}>Patient-Facing Public Screens</h2>
+            <h2 style={{ marginBottom: 8 }}>Other Portals &amp; Tenant Setup</h2>
             <p className="dpms-help" style={{ marginBottom: 10 }}>
-              Preview the standalone mobile check-in and 24/7 patient portal routes (separate from the staff desk):
+              Open the standalone SaaS Tenant Setup Console, mobile lobby QR check-in, or 24/7 Patient Portal:
             </p>
             <div className="dpms-btn-row">
+              <button type="button" className="dpms-btn-secondary" onClick={() => navigate('/platform')}>
+                SaaS Tenant Setup (/platform) ↗
+              </button>
               <button type="button" className="dpms-btn-secondary" onClick={() => navigate('/qr-checkin')}>
-                Lobby QR Self Check-In ↗
+                Lobby QR Check-In ↗
               </button>
               <button
                 type="button"
                 className="dpms-btn-secondary"
                 onClick={() => navigate(`/portal/${tenantSlug.trim() || 'everest-dental'}`)}
               >
-                24/7 Patient &amp; Guardian Portal ↗
+                24/7 Patient Portal ↗
               </button>
             </div>
           </article>
@@ -920,8 +931,14 @@ export function App() {
             })}
           </ul>
 
-          <p className="dpms-nav-title">Public Patient Views</p>
+          <p className="dpms-nav-title">Standalone Portals</p>
           <ul>
+            <li>
+              <button type="button" className="dpms-nav-btn" onClick={() => navigate('/platform')}>
+                <span>SaaS Tenant Setup ↗</span>
+                <small>Admin</small>
+              </button>
+            </li>
             <li>
               <button type="button" className="dpms-nav-btn" onClick={() => navigate('/qr-checkin')}>
                 <span>Lobby QR Check-In ↗</span>
