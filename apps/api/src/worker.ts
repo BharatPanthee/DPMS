@@ -247,12 +247,13 @@ export interface SchedulingOutboxJobData {
 /**
  * Consumes scheduling domain outbox events (`APPOINTMENT_T24_REMINDER_QUEUED` &
  * `WAITLIST_SLOT_OFFER_QUEUED`), creates & dispatches multi-channel patient notifications
- * via `NotificationsService`, and atomically marks the outbox event `PROCESSED` in
- * `consumer_inbox` so retries are idempotent and events never dead-letter.
+ * via `NotificationsService`. Intent creation is idempotent; every retry resumes pending
+ * deliveries before acknowledging the event. Failed attempts retain the durable outbox
+ * retry path, including after a crash between intent creation and dispatch.
  */
 export async function handleSchedulingOutboxEvent(
   pool: Pool,
-  notifications: Pick<NotificationsService, 'enqueueNotificationIntent'>,
+  notifications: Pick<NotificationsService, 'enqueueNotificationIntent' | 'dispatchIntentChannels'>,
   eventType: string,
   job: SchedulingOutboxJobData,
 ): Promise<{
@@ -285,30 +286,50 @@ export async function handleSchedulingOutboxEvent(
   }
 
   const isReminder = eventType === 'APPOINTMENT_T24_REMINDER_QUEUED';
+  const actionPath = isReminder ? payload.confirmPath : payload.claimPath;
+  if (typeof actionPath !== 'string' || !actionPath.startsWith(isReminder ? '/confirm/' : '/waitlist-claim/')) {
+    throw new Error(`Missing scheduling action path for event ${job.event_id}`);
+  }
+  const baseUrl = process.env.PUBLIC_PORTAL_BASE_URL || 'https://clinic.dpms.np';
+  const actionUrl = new URL(actionPath, baseUrl).href;
+  const start = new Date(String(payload.startAtUtc));
+  if (!Number.isFinite(start.getTime())) throw new Error('Invalid scheduling startAtUtc');
+  const nepalLocal = new Date(start.getTime() + 20_700_000).toISOString();
   const intent = await notifications.enqueueNotificationIntent({
     tenantId: job.tenant_id,
     patientId,
     sourceEventType: eventType,
     sourceEntityId: job.aggregate_id,
     category: 'APPOINTMENT_REMINDERS',
-    templateKey: isReminder ? 'REMINDER_T24H' : 'APPOINTMENT_ACK',
+    templateKey: isReminder ? 'REMINDER_T24H' : 'WAITLIST_SLOT_OFFER',
     locale: 'en',
     requestedChannels: ['EMAIL', 'SMS'],
     priorityClass: 'STANDARD',
     payloadJson: {
-      appointmentDateBs: payload.bsDateFormatted ?? '',
-      appointmentDateAd:
-        typeof payload.startAtUtc === 'string' ? payload.startAtUtc.slice(0, 10) : '',
-      appointmentTimeLocal:
-        typeof payload.startAtUtc === 'string' ? payload.startAtUtc : '',
-      actionUrl: payload.claimPath ?? '',
+      visitDateBs: payload.bsDateFormatted ?? '',
+      visitTimeLocal: `${nepalLocal.slice(11, 16)} NPT`,
+      confirmationUrl: actionUrl,
     },
     idempotencyKey: `outbox:${job.event_id}`,
-    dispatchImmediately: true,
+    dispatchImmediately: false,
     actorId: null,
     actorRole: 'SYSTEM_WORKER',
     requestId: `outbox-consumer-${job.event_id}`,
   });
+
+  // Always resume the intent, including idempotent replays after a crash. The delivery
+  // service skips accepted/terminal channels and respects backoff and in-flight claims.
+  const dispatched = await notifications.dispatchIntentChannels({
+    tenantId: job.tenant_id,
+    intentId: intent.intentId,
+    actorId: null,
+    actorRole: 'SYSTEM_WORKER',
+    requestId: `outbox-consumer-${job.event_id}`,
+    ignoreBackoff: false,
+  });
+  if (dispatched.results.some((result) => result.status === 'QUEUED' || result.status === 'UNKNOWN_OUTCOME' || 'error' in result)) {
+    throw new Error(`Notification intent ${intent.intentId} still has pending deliveries`);
+  }
 
   const ack = await processOutboxEventAtomically(
     pool,
@@ -324,10 +345,7 @@ export async function handleSchedulingOutboxEvent(
     handled: true,
     duplicate: ack.duplicate,
     intentId: intent.intentId,
-    dispatchedCount:
-      'dispatchedResults' in intent && Array.isArray(intent.dispatchedResults)
-        ? intent.dispatchedResults.length
-        : intent.deliveries.length,
+    dispatchedCount: dispatched.results.length,
   };
 }
 

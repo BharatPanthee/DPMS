@@ -11,6 +11,7 @@
 export type NotificationLocale = 'en' | 'ne';
 
 export type NotificationTemplateKey =
+  | 'WAITLIST_SLOT_OFFER'
   | 'APPOINTMENT_ACK'
   | 'APPOINTMENT_CONFIRMED'
   | 'APPOINTMENT_CANCELLED'
@@ -143,6 +144,13 @@ export function renderLocalizedNotification(params: {
   const visitWhen = [dateBs, timeLocal].filter(Boolean).join(' ') || 'your scheduled time';
 
   switch (params.templateKey) {
+    case 'WAITLIST_SLOT_OFFER': {
+      const msg = localeUsed === 'ne'
+        ? `${clinic}: ${patient}, पहिलेको अपोइन्टमेन्ट समय (${visitWhen}) उपलब्ध छ। बुक गर्न: ${confirmUrl}`
+        : `${clinic}: Hello ${patient}, an earlier appointment (${visitWhen}) is available. Claim this slot: ${confirmUrl}`;
+      return { localeUsed, subject: `${clinic} — Earlier Appointment Available`, emailTextBody: msg, smsTextBody: msg, manualShareText: msg };
+    }
+
     case 'APPOINTMENT_ACK':
       if (localeUsed === 'ne') {
         const msg = `${clinic}: नमस्ते ${patient}, तपाईंको अपोइन्टमेन्ट (${visitWhen}) दर्ता भएको छ।${confirmUrl ? ` पुष्टि: ${confirmUrl}` : ''}`;

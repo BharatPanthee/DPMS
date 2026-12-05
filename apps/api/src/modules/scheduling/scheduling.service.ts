@@ -921,6 +921,7 @@ export class SchedulingService {
             let confirmToken: string | null = null;
             let confirmTokenHash: string | null = null;
             let confirmTokenNonce: string | null = null;
+            let confirmTokenExpiresAtUtc: string | null = null;
 
             if (confirmStatus === 'ACKNOWLEDGED_PENDING') {
               confirmTokenNonce = randomBytes(12).toString('hex');
@@ -928,6 +929,7 @@ export class SchedulingService {
                 Math.floor(Date.now() / 1000) + 300,
                 Math.floor(slot.startAtUtc.getTime() / 1000),
               );
+              confirmTokenExpiresAtUtc = new Date(expEpoch * 1000).toISOString();
               confirmToken = signSchedulingToken(
                 {
                   purpose: 'CONFIRM',
@@ -951,7 +953,7 @@ export class SchedulingService {
                  confirm_status, attendance_status,
                  confirmed_channel, confirmed_at_utc, confirmed_by_staff_id,
                  confirm_token_hash, confirm_token_version, confirm_token_nonce,
-                 series_id, series_calendar, notes, created_by_staff_id
+                 series_id, series_calendar, notes, created_by_staff_id, confirm_token_expires_at_utc
                ) VALUES (
                  $1, $2, $3, $4, $5, $6,
                  $7, $8, $9, $10,
@@ -959,7 +961,7 @@ export class SchedulingService {
                  $15, 'SCHEDULED',
                  $16, $17, $18,
                  $19, 1, $20,
-                 $21, $22, $23, $24
+                 $21, $22, $23, $24, $25
                )`,
               [
                 appointmentId,
@@ -986,6 +988,7 @@ export class SchedulingService {
                 seriesId ? seriesCalendar : null,
                 params.notes?.trim() || null,
                 params.actorId,
+                confirmTokenExpiresAtUtc,
               ],
             );
 
@@ -1418,6 +1421,7 @@ export class SchedulingService {
                   confirm_token_hash = $5,
                   confirm_token_version = $6,
                   confirm_token_nonce = $7,
+                  confirm_token_expires_at_utc = $10,
                   updated_at_utc = now()
             WHERE tenant_id = $1 AND id = $2`,
           [
@@ -1430,6 +1434,7 @@ export class SchedulingService {
             nonce,
             cleanupBufferMinutes,
             chairReservedUntilUtc.toISOString(),
+            new Date(expEpoch * 1000).toISOString(),
           ],
         );
 
@@ -1794,12 +1799,20 @@ export class SchedulingService {
             AND t24_reminder_sent_at_utc IS NULL
             AND start_at_utc > $2
             AND start_at_utc <= $3
-          RETURNING id, branch_id, patient_id, doctor_id, start_at_utc, bs_date_formatted, procedure_label, confirm_token_version`,
+          RETURNING id, branch_id, patient_id, doctor_id, start_at_utc, bs_date_formatted, procedure_label, confirm_token_version, confirm_token_nonce, confirm_token_expires_at_utc, confirm_token_hash`,
         [params.tenantId, now.toISOString(), t24End.toISOString()],
       );
 
       const t24OutboxEventIds: string[] = [];
       for (const row of remRes.rows) {
+        const confirmToken = signSchedulingToken({
+          purpose: 'CONFIRM', tid: params.tenantId, targetId: row.id as string,
+          ver: Number(row.confirm_token_version), nonce: row.confirm_token_nonce as string,
+          exp: Math.floor(new Date(row.confirm_token_expires_at_utc).getTime() / 1000),
+        }, this.tokenSecret);
+        if (sha256Hex(confirmToken) !== row.confirm_token_hash) {
+          throw new Error('Cannot reconstruct appointment confirmation token');
+        }
         const eventId = await this.outbox.append(client, {
           tenantId: params.tenantId,
           aggregateType: 'appointment',
@@ -1808,6 +1821,7 @@ export class SchedulingService {
           eventType: 'APPOINTMENT_T24_REMINDER_QUEUED',
           payload: {
             appointmentId: row.id,
+            confirmPath: `/confirm/${confirmToken}`,
             branchId: row.branch_id,
             patientId: row.patient_id,
             doctorId: row.doctor_id,

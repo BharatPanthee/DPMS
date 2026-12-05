@@ -1219,3 +1219,70 @@ test('Phase 2 (FR-SCH-02..04): HMAC scheduling tokens, immediate chair gap finde
   assert.equal(adSeries.length, 3);
   assert.equal(adSeries[1].startAtUtc.getTime() - adSeries[0].startAtUtc.getTime(), 7 * 86_400_000);
 });
+
+test('Scheduling consumer renders actionable Nepal-local messages and resumes replayed intents', async () => {
+  const { handleSchedulingOutboxEvent } = await import('./worker');
+  let acknowledged = false;
+  const pool = {
+    query: async () => ({ rowCount: acknowledged ? 1 : 0, rows: [] }),
+    connect: async () => ({
+      query: async (sql: string) => {
+        if (sql.includes('INSERT INTO consumer_inbox')) acknowledged = true;
+        return { rowCount: 1, rows: [] };
+      },
+      release: () => {},
+    }),
+  } as unknown as Parameters<typeof handleSchedulingOutboxEvent>[0];
+  let attempts = 0;
+  let pending = true;
+  let crashBeforeDispatch = true;
+  let template: string | undefined;
+  let variables: Record<string, unknown> | undefined;
+  const notifications = {
+    enqueueNotificationIntent: async (input: { templateKey: string; payloadJson: Record<string, unknown>; dispatchImmediately: boolean }) => {
+      assert.equal(input.dispatchImmediately, false);
+      template = input.templateKey;
+      variables = input.payloadJson;
+      return { intentId: 'existing-intent', replayed: true, deliveries: [{ status: 'QUEUED' }] };
+    },
+    dispatchIntentChannels: async (input: { intentId: string; ignoreBackoff: boolean }) => {
+      assert.equal(input.intentId, 'existing-intent');
+      assert.equal(input.ignoreBackoff, false);
+      attempts += 1;
+      if (crashBeforeDispatch) {
+        crashBeforeDispatch = false;
+        throw new Error('simulated crash after intent commit');
+      }
+      return { results: [{ status: pending ? 'QUEUED' : 'PROVIDER_ACCEPTED' }] };
+    },
+  } as unknown as Parameters<typeof handleSchedulingOutboxEvent>[1];
+  const job = {
+    event_id: 'event', tenant_id: 'tenant', aggregate_type: 'waitlist_slot_offer', aggregate_id: 'offer',
+    payload: { patientId: 'patient', bsDateFormatted: '2083-08-20', startAtUtc: '2026-12-06T04:15:00Z', claimPath: '/waitlist-claim/signed-token' },
+  };
+  await assert.rejects(handleSchedulingOutboxEvent(pool, notifications, 'WAITLIST_SLOT_OFFER_QUEUED', job), /simulated crash/);
+  assert.equal(acknowledged, false);
+  await assert.rejects(handleSchedulingOutboxEvent(pool, notifications, 'WAITLIST_SLOT_OFFER_QUEUED', job), /pending deliveries/);
+  assert.equal(acknowledged, false, 'Backoff/pending delivery must retain durable outbox retry');
+  assert.equal(template, 'WAITLIST_SLOT_OFFER');
+  const rendered = renderLocalizedNotification({ templateKey: 'WAITLIST_SLOT_OFFER', clinicName: 'Clinic', patientName: 'Patient', variables });
+  assert.match(rendered.smsTextBody, /2083-08-20 10:00 NPT/);
+  assert.match(rendered.smsTextBody, /https?:\/\/[^\s]+\/waitlist-claim\/signed-token/);
+  assert.doesNotMatch(rendered.smsTextBody, /is booked/);
+  pending = false;
+  await handleSchedulingOutboxEvent(pool, notifications, 'WAITLIST_SLOT_OFFER_QUEUED', job);
+  assert.equal(acknowledged, true);
+  assert.equal(attempts, 3, 'Idempotent intent replay must still resume dispatch');
+  const duplicate = await handleSchedulingOutboxEvent(pool, notifications, 'WAITLIST_SLOT_OFFER_QUEUED', job);
+  assert.equal(duplicate.duplicate, true);
+  assert.equal(attempts, 3, 'Acknowledged event must not dispatch again');
+
+  acknowledged = false;
+  await handleSchedulingOutboxEvent(pool, notifications, 'APPOINTMENT_T24_REMINDER_QUEUED', {
+    ...job, payload: { ...job.payload, confirmPath: '/confirm/confirmation-token' },
+  });
+  assert.equal(template, 'REMINDER_T24H');
+  const reminder = renderLocalizedNotification({ templateKey: 'REMINDER_T24H', clinicName: 'Clinic', patientName: 'Patient', variables });
+  assert.match(reminder.smsTextBody, /2083-08-20 10:00 NPT/);
+  assert.match(reminder.smsTextBody, /https?:\/\/[^\s]+\/confirm\/confirmation-token/);
+});

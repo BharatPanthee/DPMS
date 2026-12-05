@@ -4532,7 +4532,7 @@ if (!adminUrl || !runtimeUrl) {
       assert.equal(attUpdated.attendanceStatus, 'ARRIVED');
 
       // 2. T-4h UNCONFIRMED_AT_RISK evaluation (never auto-cancels) -> Release -> Atomic Single-Winner Waitlist Blast
-      const soonStart = new Date(Date.now() + 2 * 3600_000).toISOString(); // T-2h (< T-4h)
+      const soonStart = new Date(Date.now() + 2 * 60_000).toISOString(); // T-2m also exercises minimum 5-minute token TTL
       const soonAppt = await schedulingService.bookAppointment({
         ...actorBase,
         branchId: t.branchId,
@@ -4556,6 +4556,15 @@ if (!adminUrl || !runtimeUrl) {
       assert.ok(evalRes.t24RemindersQueuedAppointmentIds.includes(soonId));
       assert.equal(evalRes.t24OutboxEventIds.length, 1);
       assert.ok(evalRes.t4AtRiskAppointmentIds.includes(soonId));
+
+      const reminderEvent = await withTenant(runtimePool, t.tenantId, (c) => c.query(
+        "SELECT payload_json FROM outbox_events WHERE tenant_id = $1 AND aggregate_id = $2 AND event_type = 'APPOINTMENT_T24_REMINDER_QUEUED'",
+        [t.tenantId, soonId],
+      ));
+      const reminderToken = reminderEvent.rows[0].payload_json.confirmPath.slice('/confirm/'.length);
+      assert.equal(reminderToken, staleToken, 'Reminder must preserve the original valid confirmation link');
+      const reminderInspection = await schedulingService.inspectConfirmationToken(reminderToken);
+      assert.equal(reminderInspection.canAct, true);
 
       // Verify T-24h reminder outbox event was persisted transactionally
       const remOutbox = await withTenant(runtimePool, t.tenantId, (c) =>

@@ -194,6 +194,7 @@ CREATE TABLE IF NOT EXISTS appointments (
   confirmed_by_staff_id    UUID NULL,
   confirm_token_hash       VARCHAR(64) NULL,
   confirm_token_version    INTEGER NOT NULL DEFAULT 1,
+  confirm_token_expires_at_utc TIMESTAMPTZ NULL,
   confirm_token_nonce      VARCHAR(64) NULL,
   t24_reminder_sent_at_utc TIMESTAMPTZ NULL,
   t4_at_risk_flagged_at_utc TIMESTAMPTZ NULL,
