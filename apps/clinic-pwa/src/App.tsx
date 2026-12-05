@@ -19,6 +19,8 @@ import { PatientPortalCard } from './components/PatientPortalCard';
 import { PatientReceptionCard } from './components/PatientReceptionCard';
 import { QrCheckinDeskCard } from './components/QrCheckinDeskCard';
 import { TaxPrintAlignmentCard } from './components/TaxPrintAlignmentCard';
+import { PublicPatientPortalPage } from './pages/PublicPatientPortalPage';
+import { PublicQrCheckinPage } from './pages/PublicQrCheckinPage';
 import {
   DpmsOfflineDatabase,
   LocalDraftRecord,
@@ -42,17 +44,85 @@ import {
 } from './offline/workstationStore';
 import { useClinicSessionStore } from './store/sessionStore';
 
-const NAV_MODULES: ReadonlyArray<{ label: string; flag: FeatureFlagKey; release: string }> = [
-  { label: 'Reception & 5-Way Lookup', flag: 'FEAT_CORE_PMS_5WAY_LOOKUP', release: 'R1' },
-  { label: '2-Way Visit Confirmation', flag: 'FEAT_2WAY_VISIT_CONFIRM', release: 'R1' },
-  { label: 'Wall QR Staging Queue', flag: 'FEAT_WALL_QR_SELF_CHECKIN', release: 'R2' },
-  { label: 'Patient Portal Admin', flag: 'FEAT_CLIENT_PATIENT_PORTAL', release: 'R2' },
-  { label: 'RVG Sensor Bridge', flag: 'FEAT_RVG_FOLDER_BRIDGE', release: 'R2' },
-  { label: 'External Lab Portal', flag: 'FEAT_EXTERNAL_LAB_PORTAL', release: 'R3' },
-  { label: 'FIFO Inventory & PO/GRN', flag: 'FEAT_FIFO_INVENTORY_PO_GRN', release: 'R3' },
-  { label: 'Specialist Commissions', flag: 'FEAT_SPECIALIST_COMMISSIONS', release: 'R3' },
-  { label: 'Dynamic QR Gateways', flag: 'FEAT_DYNAMIC_QR_WEBHOOKS', release: 'R2' },
-  { label: 'Multi-Branch Roll-Up', flag: 'FEAT_MULTI_BRANCH_ROLLUP', release: 'R3' },
+type StaffPageId =
+  | 'reception'
+  | 'qr-desk'
+  | 'notifications'
+  | 'portal-admin'
+  | 'offline-sync'
+  | 'settings'
+  | 'licensing';
+
+const STAFF_PAGES: ReadonlyArray<{
+  id: StaffPageId;
+  path: string;
+  label: string;
+  subtitle: string;
+  badge: string;
+  requiredFlag?: FeatureFlagKey;
+}> = [
+  {
+    id: 'reception',
+    path: '/reception',
+    label: 'Reception & 5-Way Lookup',
+    subtitle: 'Permanent OPD IDs, 5-way Nepali phonetic lookup, 60s walk-in registration & household links',
+    badge: 'R1',
+    requiredFlag: 'FEAT_CORE_PMS_5WAY_LOOKUP',
+  },
+  {
+    id: 'qr-desk',
+    path: '/qr-desk',
+    label: 'Wall QR & Waiting Board',
+    subtitle: 'Branch Wall QR standee, quarantined reception staging queue & live token waiting board',
+    badge: 'R2',
+    requiredFlag: 'FEAT_WALL_QR_SELF_CHECKIN',
+  },
+  {
+    id: 'notifications',
+    path: '/notifications',
+    label: 'Parallel Notifications',
+    subtitle: 'Event-driven Email (.ics), metered Nepal SMS & 1-click WhatsApp/Viber manual share deep-links',
+    badge: 'R1',
+  },
+  {
+    id: 'portal-admin',
+    path: '/portal-admin',
+    label: 'Patient Portal Admin',
+    subtitle: 'Staff-issued scoped SELF/GUARDIAN grants & quota-metered patient receipts/shared X-rays',
+    badge: 'R2',
+    requiredFlag: 'FEAT_CLIENT_PATIENT_PORTAL',
+  },
+  {
+    id: 'offline-sync',
+    path: '/offline-sync',
+    label: 'Chairside Offline & Sync',
+    subtitle: 'ES256 server-signed workstation offline leases, Dexie chairside drafts & idempotent replay',
+    badge: 'R0',
+  },
+  {
+    id: 'settings',
+    path: '/settings',
+    label: 'Branding, Tax & Calendar',
+    subtitle: 'Clinic logo assets, Nepal IRD PAN/VAT & Rx letterhead margins, and BS/AD Panchanga calendar',
+    badge: 'R0',
+  },
+  {
+    id: 'licensing',
+    path: '/licensing',
+    label: 'Usage Meters & Flags',
+    subtitle: 'Consumable S3 storage & monthly SMS credit meters, critical OTP reserve & 11-flag matrix',
+    badge: 'R0',
+  },
+];
+
+const UPCOMING_MODULES: ReadonlyArray<{ label: string; flag: FeatureFlagKey; release: string }> = [
+  { label: '2-Way Visit Confirmation', flag: 'FEAT_2WAY_VISIT_CONFIRM', release: 'R1 · P2' },
+  { label: 'RVG Sensor Bridge', flag: 'FEAT_RVG_FOLDER_BRIDGE', release: 'R2 · P3' },
+  { label: 'External Lab Portal', flag: 'FEAT_EXTERNAL_LAB_PORTAL', release: 'R3 · P5' },
+  { label: 'FIFO Inventory & PO/GRN', flag: 'FEAT_FIFO_INVENTORY_PO_GRN', release: 'R3 · P5' },
+  { label: 'Specialist Commissions', flag: 'FEAT_SPECIALIST_COMMISSIONS', release: 'R3 · P5' },
+  { label: 'Dynamic QR Gateways', flag: 'FEAT_DYNAMIC_QR_WEBHOOKS', release: 'R2 · P4' },
+  { label: 'Multi-Branch Roll-Up', flag: 'FEAT_MULTI_BRANCH_ROLLUP', release: 'R3 · P5' },
 ];
 
 const WORKSTATION_DEVICE_ID = 'r0-workstation-local';
@@ -86,6 +156,34 @@ export function App() {
   const logoFileId = useId();
   const draftEntityId = useId();
   const draftNotesId = useId();
+
+  // Client-side multi-page URL router (works cleanly with Service Worker /index.html fallback)
+  const [pathname, setPathname] = useState<string>(() =>
+    typeof window !== 'undefined' ? window.location.pathname || '/' : '/',
+  );
+
+  const navigate = useCallback((nextPath: string) => {
+    if (typeof window === 'undefined') return;
+    const normalized = nextPath.startsWith('/') ? nextPath : `/${nextPath}`;
+    if (window.location.pathname === normalized) return;
+    const apply = () => {
+      window.history.pushState({}, '', normalized);
+      setPathname(normalized);
+      window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+    };
+    const docWithVt = document as Document & { startViewTransition?: (cb: () => void) => void };
+    if (typeof docWithVt.startViewTransition === 'function') {
+      docWithVt.startViewTransition(apply);
+    } else {
+      apply();
+    }
+  }, []);
+
+  useEffect(() => {
+    const onPop = () => setPathname(window.location.pathname || '/');
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, []);
 
   // Auth form state
   const [tenantSlug, setTenantSlug] = useState('');
@@ -314,9 +412,12 @@ export function App() {
       if (res.principal.tenantId) {
         await loadLiveBranding(res.accessToken, res.principal.tenantId);
       }
+      if (pathname === '/' || pathname === '/login') {
+        navigate('/reception');
+      }
     } catch (err) {
       if (err instanceof ApiClientError) {
-        if (err.code === 'MFA_CHALLENGE_REQUIRED') {
+        if (err.code === 'MFA_CHALLENGE_REQUIRED' || err.code === 'MFA_REQUIRED') {
           setMfaChallengeNeeded(true);
           setAuthError('Enter your 6-digit authenticator TOTP code to complete login.');
         } else if (err.status === 429) {
@@ -347,6 +448,9 @@ export function App() {
       setAuthStatus('Session refreshed via HttpOnly rotating cookie.');
       if (res.principal.tenantId) {
         await loadLiveBranding(res.accessToken, res.principal.tenantId);
+      }
+      if (pathname === '/' || pathname === '/login') {
+        navigate('/reception');
       }
     } catch (err) {
       setAuthError(err instanceof ApiClientError ? `${err.code}: ${err.message}` : 'Session refresh failed.');
@@ -628,6 +732,153 @@ export function App() {
   const quarantinedCount = drafts.filter((d) => d.syncState === 'QUARANTINED').length;
   const isOwnerMfa = Boolean(principal?.roles.includes('CLINIC_OWNER_ADMIN') && principal.mfaVerified);
 
+  // =========================================================================
+  // 1. Standalone Public Smartphone QR Self-Check-In Route (/qr-checkin/:code)
+  // =========================================================================
+  if (pathname === '/qr-checkin' || pathname.startsWith('/qr-checkin/')) {
+    const publicCode = decodeURIComponent(pathname.replace(/^\/qr-checkin\/?/, ''));
+    return <PublicQrCheckinPage initialPublicCode={publicCode} onNavigate={navigate} />;
+  }
+
+  // =========================================================================
+  // 2. Standalone 24/7 Patient & Family Guardian Portal Route (/portal/:slug)
+  // =========================================================================
+  if (pathname === '/portal' || pathname.startsWith('/portal/')) {
+    const slugFromUrl = decodeURIComponent(pathname.replace(/^\/portal\/?/, ''));
+    return (
+      <PublicPatientPortalPage
+        initialSlug={slugFromUrl || tenantSlug.trim() || 'everest-dental'}
+        onNavigate={navigate}
+      />
+    );
+  }
+
+  // =========================================================================
+  // 3. Dedicated Staff Sign-In & Mandatory MFA Screen (when signed out)
+  // =========================================================================
+  if (!principal || pathname === '/login') {
+    return (
+      <div className="dpms-login-shell">
+        <div className="dpms-login-box">
+          <div style={{ textAlign: 'center' }}>
+            <span className="pill pill-ok">DPMS Nepal Edition · V4.1</span>
+            <h1 style={{ margin: '10px 0 4px', fontSize: 24, color: 'var(--dpms-primary)' }}>
+              Clinic Staff Sign-In
+            </h1>
+            <p className="dpms-subtitle">
+              Business Date (Asia/Kathmandu): <strong>{todayBs} BS</strong> ({todayAd} AD) · FY{' '}
+              <strong>{fiscalYearBs}</strong>
+            </p>
+          </div>
+
+          <article className="dpms-card">
+            {authStatus && (
+              <p className="dpms-alert dpms-alert-ok" role="status" aria-live="polite">
+                {authStatus}
+              </p>
+            )}
+            {authError && (
+              <p className="dpms-alert dpms-alert-error" role="alert">
+                {authError}
+              </p>
+            )}
+
+            <form className="dpms-form" onSubmit={handleStaffLogin}>
+              <div className="dpms-field">
+                <label htmlFor={tenantSlugId}>Clinic Slug</label>
+                <input
+                  id={tenantSlugId}
+                  type="text"
+                  required
+                  placeholder="everest-dental"
+                  value={tenantSlug}
+                  onChange={(e) => setTenantSlug(e.target.value)}
+                />
+              </div>
+              <div className="dpms-field">
+                <label htmlFor={emailId}>Staff Email</label>
+                <input
+                  id={emailId}
+                  type="email"
+                  required
+                  autoComplete="username"
+                  placeholder="owner@everestdental.np"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                />
+              </div>
+              <div className="dpms-field">
+                <label htmlFor={passwordId}>Password</label>
+                <input
+                  id={passwordId}
+                  type="password"
+                  required
+                  autoComplete="current-password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                />
+              </div>
+              {mfaChallengeNeeded && (
+                <div className="dpms-field">
+                  <label htmlFor={totpId}>6-Digit Authenticator TOTP</label>
+                  <input
+                    id={totpId}
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    pattern="\d{6}"
+                    maxLength={6}
+                    value={totpCode}
+                    onChange={(e) => setTotpCode(e.target.value)}
+                  />
+                </div>
+              )}
+              <div className="dpms-btn-row" style={{ marginTop: 4 }}>
+                <button type="submit" className="dpms-btn-primary" disabled={busyAuth || !isOnline}>
+                  {busyAuth ? 'Signing In…' : 'Sign In to Clinic Workspace'}
+                </button>
+                <button
+                  type="button"
+                  className="dpms-btn-secondary"
+                  onClick={handleSilentRefresh}
+                  disabled={busyAuth || !isOnline}
+                >
+                  Restore Session
+                </button>
+              </div>
+            </form>
+          </article>
+
+          <article className="dpms-card">
+            <h2 style={{ marginBottom: 8 }}>Patient-Facing Public Screens</h2>
+            <p className="dpms-help" style={{ marginBottom: 10 }}>
+              Preview the standalone mobile check-in and 24/7 patient portal routes (separate from the staff desk):
+            </p>
+            <div className="dpms-btn-row">
+              <button type="button" className="dpms-btn-secondary" onClick={() => navigate('/qr-checkin')}>
+                Lobby QR Self Check-In ↗
+              </button>
+              <button
+                type="button"
+                className="dpms-btn-secondary"
+                onClick={() => navigate(`/portal/${tenantSlug.trim() || 'everest-dental'}`)}
+              >
+                24/7 Patient &amp; Guardian Portal ↗
+              </button>
+            </div>
+          </article>
+        </div>
+      </div>
+    );
+  }
+
+  // =========================================================================
+  // 4. Authenticated Multi-Page Clinic Staff Workspace
+  // =========================================================================
+  const activePageMeta =
+    STAFF_PAGES.find((p) => pathname === p.path || pathname.startsWith(`${p.path}/`)) ?? STAFF_PAGES[0];
+  const activePage = activePageMeta.id;
+
   return (
     <div className="dpms-shell">
       <aside className="dpms-sidebar">
@@ -644,46 +895,98 @@ export function App() {
             )}
             <strong>DPMS Clinic</strong>
           </div>
-          <span className="dpms-badge">V4.1 · R0 Shell</span>
+          <span className="dpms-badge">V4.1 · Phase 1</span>
         </div>
 
-        <nav aria-label="Feature-gated clinic modules">
-          <p className="dpms-nav-title">Enabled Modules</p>
+        <nav aria-label="Clinic workspace pages">
+          <p className="dpms-nav-title">Workspace Pages</p>
           <ul>
-            {NAV_MODULES.filter((m) => canUseFeature(m.flag, 'NEW_WORK')).map((m) => (
-              <li key={m.flag}>
-                <span>{m.label}</span>
-                <small>{m.release}</small>
-              </li>
-            ))}
+            {STAFF_PAGES.map((page) => {
+              const isCurrent = page.id === activePage;
+              const flagOff = page.requiredFlag ? !canUseFeature(page.requiredFlag, 'NEW_WORK') : false;
+              return (
+                <li key={page.id}>
+                  <button
+                    type="button"
+                    aria-current={isCurrent ? 'page' : undefined}
+                    className={isCurrent ? 'dpms-nav-btn dpms-nav-btn-active' : 'dpms-nav-btn'}
+                    onClick={() => navigate(page.path)}
+                  >
+                    <span>{page.label}</span>
+                    <small>{flagOff ? 'OFF' : page.badge}</small>
+                  </button>
+                </li>
+              );
+            })}
           </ul>
+
+          <p className="dpms-nav-title">Public Patient Views</p>
+          <ul>
+            <li>
+              <button type="button" className="dpms-nav-btn" onClick={() => navigate('/qr-checkin')}>
+                <span>Lobby QR Check-In ↗</span>
+                <small>Public</small>
+              </button>
+            </li>
+            <li>
+              <button
+                type="button"
+                className="dpms-nav-btn"
+                onClick={() => navigate(`/portal/${tenantSlug.trim() || 'everest-dental'}`)}
+              >
+                <span>24/7 Patient Portal ↗</span>
+                <small>OTP</small>
+              </button>
+            </li>
+          </ul>
+
+          {UPCOMING_MODULES.some((m) => canUseFeature(m.flag, 'NEW_WORK')) && (
+            <>
+              <p className="dpms-nav-title">Enabled Phase 2–5 Flags</p>
+              <ul>
+                {UPCOMING_MODULES.filter((m) => canUseFeature(m.flag, 'NEW_WORK')).map((m) => (
+                  <li key={m.flag} style={{ opacity: 0.78, fontSize: 12, padding: '4px 8px' }}>
+                    <span>{m.label}</span> · <small>{m.release}</small>
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
         </nav>
 
-        {principal && (
-          <div className="dpms-sidebar-footer">
-            <p className="dpms-actor-meta">
-              <strong>{principal.roles.join(', ')}</strong>
-              <span>MFA: {principal.mfaVerified ? 'Verified' : 'Required'}</span>
-            </p>
-            <div className="dpms-btn-row">
-              <button type="button" className="dpms-btn-ghost" onClick={handleSilentRefresh} disabled={busyAuth}>
-                Refresh
-              </button>
-              <button type="button" className="dpms-btn-ghost" onClick={handleLogout} disabled={busyAuth}>
-                Sign Out
-              </button>
-            </div>
+        <div className="dpms-sidebar-footer">
+          <p className="dpms-actor-meta">
+            <strong>{principal.roles.join(', ')}</strong>
+            <span>
+              MFA: {principal.mfaVerified ? 'Verified' : 'Required'} · Session{' '}
+              <code>{principal.sessionId.slice(0, 8)}</code>
+            </span>
+          </p>
+          <div className="dpms-btn-row">
+            <button type="button" className="dpms-btn-ghost" onClick={handleSilentRefresh} disabled={busyAuth}>
+              Refresh
+            </button>
+            <button
+              type="button"
+              className="dpms-btn-ghost"
+              onClick={async () => {
+                await handleLogout();
+                navigate('/login');
+              }}
+              disabled={busyAuth}
+            >
+              Sign Out
+            </button>
           </div>
-        )}
+        </div>
       </aside>
 
       <main className="dpms-main">
         <header className="dpms-header">
           <div>
-            <h1>R0 Platform Foundation Workspace</h1>
+            <h1>{activePageMeta.label}</h1>
             <p className="dpms-subtitle">
-              Clinic Business Date (Asia/Kathmandu): <strong>{todayBs} BS</strong> ({todayAd} AD) ·
-              Nepal FY <strong>{fiscalYearBs}</strong>
+              {activePageMeta.subtitle} · <strong>{todayBs} BS</strong> ({todayAd} AD · FY {fiscalYearBs})
             </p>
           </div>
           <div className="dpms-status-pills" aria-live="polite">
@@ -696,480 +999,422 @@ export function App() {
             <span className={queuedCount > 0 ? 'pill pill-warn' : 'pill pill-muted'}>
               Sync Queue: {queuedCount}
             </span>
-            {quarantinedCount > 0 && (
-              <span className="pill pill-warn">Quarantined: {quarantinedCount}</span>
-            )}
+            {quarantinedCount > 0 && <span className="pill pill-warn">Quarantined: {quarantinedCount}</span>}
           </div>
         </header>
 
-        <section className="dpms-grid">
-          {/* Staff Authentication & Mandatory Admin MFA (US-P0-005 / US-P0-011) */}
-          <article className="dpms-card">
-            <h2>Staff Sign-In & Mandatory Admin MFA</h2>
-            {authStatus && (
-              <p className="dpms-alert dpms-alert-ok" role="status" aria-live="polite">
-                {authStatus}
-              </p>
+        {/* Mandatory Admin MFA Enrollment Banner (shown on any page if Owner has not enrolled yet) */}
+        {(mfaEnrollmentRequired || enrollData || recoveryCodes) && (
+          <article className="dpms-card" style={{ marginBottom: 16 }}>
+            <h2>Mandatory Administrator TOTP MFA Setup</h2>
+            {mfaEnrollmentRequired && !enrollData && (
+              <button type="button" className="dpms-btn-primary" onClick={handleStartMfaEnroll}>
+                Enroll Mandatory TOTP MFA
+              </button>
             )}
-            {authError && (
-              <p className="dpms-alert dpms-alert-error" role="alert">
-                {authError}
-              </p>
-            )}
-
-            {!principal ? (
-              <form className="dpms-form" onSubmit={handleStaffLogin}>
+            {enrollData && (
+              <form className="dpms-form" onSubmit={handleVerifyMfaEnroll}>
+                <p className="dpms-help">
+                  Add secret <code>{enrollData.secretBase32}</code> in your authenticator app, then enter the 6-digit
+                  code:
+                </p>
                 <div className="dpms-field">
-                  <label htmlFor={tenantSlugId}>Clinic Slug</label>
+                  <label htmlFor={mfaVerifyId}>Verification Code</label>
                   <input
-                    id={tenantSlugId}
+                    id={mfaVerifyId}
                     type="text"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    pattern="\d{6}"
+                    maxLength={6}
                     required
-                    placeholder="kathmandu-dental"
-                    value={tenantSlug}
-                    onChange={(e) => setTenantSlug(e.target.value)}
+                    value={enrollTotp}
+                    onChange={(e) => setEnrollTotp(e.target.value)}
                   />
                 </div>
-                <div className="dpms-field">
-                  <label htmlFor={emailId}>Staff Email</label>
-                  <input
-                    id={emailId}
-                    type="email"
-                    required
-                    autoComplete="username"
-                    placeholder="owner@clinic.np"
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                  />
+                <button type="submit" className="dpms-btn-primary">
+                  Activate MFA &amp; Rotate Session
+                </button>
+              </form>
+            )}
+            {recoveryCodes && (
+              <div className="dpms-alert dpms-alert-ok">
+                <strong>Save these 8 one-time recovery codes now:</strong>
+                <div className="dpms-code-grid">
+                  {recoveryCodes.map((c) => (
+                    <code key={c}>{c}</code>
+                  ))}
                 </div>
-                <div className="dpms-field">
-                  <label htmlFor={passwordId}>Password</label>
-                  <input
-                    id={passwordId}
-                    type="password"
-                    required
-                    autoComplete="current-password"
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                  />
-                </div>
-                {mfaChallengeNeeded && (
-                  <div className="dpms-field">
-                    <label htmlFor={totpId}>6-Digit Authenticator TOTP</label>
-                    <input
-                      id={totpId}
-                      type="text"
-                      inputMode="numeric"
-                      autoComplete="one-time-code"
-                      pattern="\d{6}"
-                      maxLength={6}
-                      value={totpCode}
-                      onChange={(e) => setTotpCode(e.target.value)}
-                    />
-                  </div>
+              </div>
+            )}
+          </article>
+        )}
+
+        {/* ================================================================= */}
+        {/* PAGE 1: Reception & 5-Way Lookup (/reception)                     */}
+        {/* ================================================================= */}
+        {activePage === 'reception' && (
+          <section className="dpms-grid">
+            <PatientReceptionCard
+              key={`reception:${principal.tenantId ?? 'anon'}`}
+              tenantId={principal.tenantId}
+              branchId={activeBranchId}
+              accessToken={accessToken}
+              isOnline={isOnline}
+              canRegister={principal.roles.some((r) =>
+                ['CLINIC_OWNER_ADMIN', 'RECEPTIONIST', 'DENTIST_SPECIALIST'].includes(r),
+              )}
+            />
+          </section>
+        )}
+
+        {/* ================================================================= */}
+        {/* PAGE 2: Wall QR Staging & Waiting Board (/qr-desk)                */}
+        {/* ================================================================= */}
+        {activePage === 'qr-desk' && (
+          <section className="dpms-grid">
+            <QrCheckinDeskCard
+              key={`qr:${principal.tenantId ?? 'anon'}`}
+              tenantId={principal.tenantId}
+              branchId={activeBranchId}
+              accessToken={accessToken}
+              isOnline={isOnline}
+              isOwnerMfa={isOwnerMfa}
+              wallQrEnabled={canUseFeature('FEAT_WALL_QR_SELF_CHECKIN', 'NEW_WORK')}
+              canApprove={principal.roles.some((r) => ['CLINIC_OWNER_ADMIN', 'RECEPTIONIST'].includes(r))}
+              onOpenPublicQr={(code) => navigate(`/qr-checkin/${encodeURIComponent(code)}`)}
+            />
+          </section>
+        )}
+
+        {/* ================================================================= */}
+        {/* PAGE 3: Parallel Multi-Channel Notification Desk (/notifications) */}
+        {/* ================================================================= */}
+        {activePage === 'notifications' && (
+          <section className="dpms-grid">
+            <NotificationOpsCard
+              key={`notif:${principal.tenantId ?? 'anon'}`}
+              tenantId={principal.tenantId}
+              accessToken={accessToken}
+              isOnline={isOnline}
+              emailEngineEnabled={canUseFeature('FEAT_PARALLEL_EMAIL_ENGINE', 'NEW_WORK')}
+              canDispatch={principal.roles.some((r) =>
+                ['CLINIC_OWNER_ADMIN', 'RECEPTIONIST', 'DENTIST_SPECIALIST', 'HYGIENIST'].includes(r),
+              )}
+            />
+          </section>
+        )}
+
+        {/* ================================================================= */}
+        {/* PAGE 4: Patient Portal Admin (/portal-admin)                      */}
+        {/* ================================================================= */}
+        {activePage === 'portal-admin' && (
+          <section className="dpms-grid">
+            <div className="dpms-card-wide">
+              <PatientPortalCard
+                key={`portal:${principal.tenantId ?? 'anon'}`}
+                tenantId={principal.tenantId}
+                tenantSlug={tenantSlug.trim() || 'everest-dental'}
+                accessToken={accessToken}
+                isOnline={isOnline}
+                portalEnabled={canUseFeature('FEAT_CLIENT_PATIENT_PORTAL', 'NEW_WORK')}
+                canManageGrants={principal.roles.some((r) =>
+                  ['CLINIC_OWNER_ADMIN', 'RECEPTIONIST', 'DENTIST_SPECIALIST'].includes(r),
                 )}
+                onOpenStandalonePortal={(slug) => navigate(`/portal/${encodeURIComponent(slug)}`)}
+              />
+            </div>
+          </section>
+        )}
+
+        {/* ================================================================= */}
+        {/* PAGE 5: Chairside Offline Drafts & Workstation Lease (/offline-sync) */}
+        {/* ================================================================= */}
+        {activePage === 'offline-sync' && (
+          <section className="dpms-grid">
+            <article className="dpms-card dpms-card-wide">
+              <div className="dpms-card-head">
+                <h2>Offline Drafts &amp; Idempotent Sync Queue (FR-PLAT-05 / US-P0-011)</h2>
                 <div className="dpms-btn-row">
-                  <button type="submit" className="dpms-btn-primary" disabled={busyAuth || !isOnline}>
-                    {busyAuth ? 'Signing In…' : 'Sign In'}
-                  </button>
                   <button
                     type="button"
                     className="dpms-btn-secondary"
-                    onClick={handleSilentRefresh}
-                    disabled={busyAuth || !isOnline}
+                    disabled={!isOnline || !accessToken || !activeBranchId || (!activeBinding && !isOwnerMfa)}
+                    onClick={() => void handleBindWorkstationAndLease()}
                   >
-                    Restore Cookie Session
+                    {activeBinding
+                      ? 'Request Server Offline Lease'
+                      : workstationBindingExpired
+                        ? 'Rebind Expired Workstation & Issue Lease'
+                        : 'Bind Workstation & Issue Lease'}
+                  </button>
+                  <button
+                    type="button"
+                    className="dpms-btn-primary"
+                    onClick={() => void handleReplaySyncQueue()}
+                    disabled={!isOnline || !accessToken || queuedCount === 0}
+                  >
+                    Replay Queued ({queuedCount})
                   </button>
                 </div>
-              </form>
-            ) : (
-              <div className="dpms-stack">
-                <dl>
-                  <dt>Session ID</dt>
-                  <dd>
-                    <code>{principal.sessionId.slice(0, 12)}…</code>
-                  </dd>
-                  <dt>Roles</dt>
-                  <dd>{principal.roles.join(', ')}</dd>
-                  <dt>MFA Status</dt>
-                  <dd>{principal.mfaVerified ? 'Verified' : 'Enrollment / Verification Required'}</dd>
-                </dl>
-
-                {mfaEnrollmentRequired && !enrollData && (
-                  <button type="button" className="dpms-btn-primary" onClick={handleStartMfaEnroll}>
-                    Enroll Mandatory TOTP MFA
-                  </button>
-                )}
-
-                {enrollData && (
-                  <form className="dpms-form" onSubmit={handleVerifyMfaEnroll}>
-                    <p className="dpms-help">
-                      Add secret <code>{enrollData.secretBase32}</code> in your authenticator app, then enter the 6-digit code:
-                    </p>
-                    <div className="dpms-field">
-                      <label htmlFor={mfaVerifyId}>Verification Code</label>
-                      <input
-                        id={mfaVerifyId}
-                        type="text"
-                        inputMode="numeric"
-                        autoComplete="one-time-code"
-                        pattern="\d{6}"
-                        maxLength={6}
-                        required
-                        value={enrollTotp}
-                        onChange={(e) => setEnrollTotp(e.target.value)}
-                      />
-                    </div>
-                    <button type="submit" className="dpms-btn-primary">
-                      Activate MFA & Rotate Session
-                    </button>
-                  </form>
-                )}
-
-                {recoveryCodes && (
-                  <div className="dpms-alert dpms-alert-ok">
-                    <strong>Save these 8 one-time recovery codes now:</strong>
-                    <div className="dpms-code-grid">
-                      {recoveryCodes.map((c) => (
-                        <code key={c}>{c}</code>
-                      ))}
-                    </div>
-                  </div>
-                )}
               </div>
-            )}
-          </article>
-
-          {/* Per-Tenant Clinic Branding & Logo Assets (US-P0-013 / #117) */}
-          <article className="dpms-card">
-            <h2>Clinic Branding & Logo (US-P0-013)</h2>
-            {brandingMessage && (
-              <p className="dpms-alert dpms-alert-ok" role="status" aria-live="polite">
-                {brandingMessage}
-              </p>
-            )}
-            {brandingError && (
-              <p className="dpms-alert dpms-alert-error" role="alert">
-                {brandingError}
-              </p>
-            )}
-            <div className="dpms-stack">
-              {logoSrc ? (
-                <div className="dpms-logo-preview">
-                  <img src={logoSrc} alt="Active clinic brand logo" />
-                  <small>
-                    v{branding?.settingsVersion ?? 0} · {branding?.resolvedLogo?.mimeType} ·{' '}
-                    {branding?.resolvedLogo?.width ?? 0}×{branding?.resolvedLogo?.height ?? 0}px
-                  </small>
-                </div>
-              ) : (
-                <p className="dpms-help">No clinic logo uploaded yet (PNG, JPEG, WebP up to 2 MB; SVG deferred).</p>
-              )}
-
-              {branding?.storageWarning && (
+              {workstationBindingExpired && (
                 <p className="dpms-alert dpms-alert-warn" role="status">
-                  Storage Quota Alert: {branding.storageWarning} ({branding.storageUsedBytes} /{' '}
-                  {branding.storageQuotaBytes} bytes)
+                  Workstation binding expired — existing local drafts remain accessible for recovery, but Clinic Owner
+                  rebinding is required before issuing new offline leases.
+                </p>
+              )}
+              {offlineFeedback && (
+                <p className="dpms-alert dpms-alert-ok" role="status" aria-live="polite">
+                  {offlineFeedback}
+                </p>
+              )}
+              {offlineError && (
+                <p className="dpms-alert dpms-alert-error" role="alert">
+                  {offlineError}
                 </p>
               )}
 
-              <div className="dpms-field">
-                <label htmlFor={logoFileId}>Upload Clinic Logo (Owner + MFA required)</label>
-                <input
-                  id={logoFileId}
-                  type="file"
-                  accept="image/png,image/jpeg,image/webp"
-                  disabled={!isOwnerMfa || busyBranding || !isOnline}
-                  onChange={(e) => void handleLogoFileChange(e.target.files?.[0] ?? null)}
-                />
-              </div>
-              <div className="dpms-btn-row">
-                <button
-                  type="button"
-                  className="dpms-btn-secondary"
-                  disabled={!isOwnerMfa || busyBranding || !logoSrc || !isOnline}
-                  onClick={handleRemoveLogo}
-                >
-                  Reset Active Logo
-                </button>
-              </div>
-            </div>
-          </article>
+              <form className="dpms-field-row" onSubmit={handleSaveOfflineDraft}>
+                <div className="dpms-field">
+                  <label htmlFor={draftEntityId}>Encounter Draft ID</label>
+                  <input
+                    id={draftEntityId}
+                    type="text"
+                    value={draftPatientRef}
+                    onChange={(e) => setDraftPatientRef(e.target.value)}
+                  />
+                </div>
+                <div className="dpms-field">
+                  <label htmlFor={draftNotesId}>Unsigned Chairside Note</label>
+                  <input
+                    id={draftNotesId}
+                    type="text"
+                    placeholder="BP 120/80, Tooth 46 occlusal caries observed…"
+                    value={draftNoteText}
+                    onChange={(e) => setDraftNoteText(e.target.value)}
+                  />
+                </div>
+                <div className="dpms-field dpms-field-action">
+                  <button type="submit" className="dpms-btn-primary">
+                    Save Local Draft
+                  </button>
+                </div>
+              </form>
 
-          {/* Dual BS/AD Date Picker & Dataset Metadata (US-P0-010 / #17) */}
-          <article className="dpms-card dpms-card-wide">
-            <div className="dpms-card-head">
-              <h2>Deterministic BS/AD Calendar ({BS_DATASET_METADATA.minBsDate} to {BS_DATASET_METADATA.maxBsDate})</h2>
-              <button
-                type="button"
-                className="dpms-btn-secondary"
-                onClick={() =>
-                  setCalendarPrimaryMode(
-                    calendarPrimaryMode === 'BS_PRIMARY_DUAL' ? 'AD_PRIMARY_DUAL' : 'BS_PRIMARY_DUAL',
-                  )
-                }
-              >
-                Mode: {calendarPrimaryMode}
-              </button>
-            </div>
-            <BsAdDatePicker
-              valueAd={selectedAdDate}
-              onChangeAd={setSelectedAdDate}
-              primaryMode={calendarPrimaryMode}
-              label="Appointment / Recall Date"
-            />
-            <dl className="dpms-meta-inline">
-              <dt>Dataset Version</dt>
-              <dd>{BS_DATASET_METADATA.datasetVersion} ({BS_DATASET_METADATA.totalSupportedDays} days)</dd>
-              <dt>Checksum</dt>
-              <dd>
-                <code>{BS_DATASET_METADATA.checksum}</code>
-              </dd>
-              <dt>Provenance</dt>
-              <dd>{BS_DATASET_METADATA.provenance}</dd>
-            </dl>
-          </article>
-
-          {/* Phase 1 (R1) Reception 5-Way Lookup, Express Walk-In & Household Controls (US-P1-001..005) */}
-          <PatientReceptionCard
-            key={principal?.tenantId ?? 'anonymous-reception'}
-            tenantId={principal?.tenantId ?? null}
-            branchId={activeBranchId}
-            accessToken={accessToken}
-            isOnline={isOnline}
-            canRegister={Boolean(
-              principal?.roles.some((r) =>
-                ['CLINIC_OWNER_ADMIN', 'RECEPTIONIST', 'DENTIST_SPECIALIST'].includes(r),
-              ),
-            )}
-          />
-
-          {/* Phase 1 (R1) Parallel Multi-Channel Notification Desk & 1-Click WhatsApp/Viber (US-P1-008..009) */}
-          <NotificationOpsCard
-            key={principal?.tenantId ?? 'anonymous-notif'}
-            tenantId={principal?.tenantId ?? null}
-            accessToken={accessToken}
-            isOnline={isOnline}
-            emailEngineEnabled={canUseFeature('FEAT_PARALLEL_EMAIL_ENGINE', 'NEW_WORK')}
-            canDispatch={Boolean(
-              principal?.roles.some((r) =>
-                ['CLINIC_OWNER_ADMIN', 'RECEPTIONIST', 'DENTIST_SPECIALIST', 'HYGIENIST'].includes(r),
-              ),
-            )}
-          />
-
-          {/* Phase 1 Wall QR Self-Check-In Staging Queue & Live Waiting Board (US-P1-006..007) */}
-          <QrCheckinDeskCard
-            key={principal?.tenantId ?? 'anonymous-qr'}
-            tenantId={principal?.tenantId ?? null}
-            branchId={activeBranchId}
-            accessToken={accessToken}
-            isOnline={isOnline}
-            isOwnerMfa={isOwnerMfa}
-            wallQrEnabled={canUseFeature('FEAT_WALL_QR_SELF_CHECKIN', 'NEW_WORK')}
-            canApprove={Boolean(
-              principal?.roles.some((r) => ['CLINIC_OWNER_ADMIN', 'RECEPTIONIST'].includes(r)),
-            )}
-          />
-
-          {/* Phase 1 24/7 Patient & Family Guardian Portal (US-P1-010..011) */}
-          <PatientPortalCard
-            key={principal?.tenantId ?? 'anonymous-portal'}
-            tenantId={principal?.tenantId ?? null}
-            accessToken={accessToken}
-            isOnline={isOnline}
-            portalEnabled={canUseFeature('FEAT_CLIENT_PATIENT_PORTAL', 'NEW_WORK')}
-            canManageGrants={Boolean(
-              principal?.roles.some((r) =>
-                ['CLINIC_OWNER_ADMIN', 'RECEPTIONIST', 'DENTIST_SPECIALIST'].includes(r),
-              ),
-            )}
-          />
-
-          {/* Offline Drafts & Idempotent Sync Queue (US-P0-011 / #18) */}
-          <article className="dpms-card dpms-card-wide">
-            <div className="dpms-card-head">
-              <h2>Offline Drafts & Idempotent Sync Queue (FR-PLAT-05 / US-P0-011)</h2>
-              <div className="dpms-btn-row">
-                <button
-                  type="button"
-                  className="dpms-btn-secondary"
-                  disabled={!isOnline || !accessToken || !activeBranchId || (!activeBinding && !isOwnerMfa)}
-                  onClick={() => void handleBindWorkstationAndLease()}
-                >
-                  {activeBinding
-                    ? 'Request Server Offline Lease'
-                    : workstationBindingExpired
-                      ? 'Rebind Expired Workstation & Issue Lease'
-                      : 'Bind Workstation & Issue Lease'}
-                </button>
-                <button
-                  type="button"
-                  className="dpms-btn-primary"
-                  onClick={() => void handleReplaySyncQueue()}
-                  disabled={!isOnline || !accessToken || queuedCount === 0}
-                >
-                  Replay Queued ({queuedCount})
-                </button>
-              </div>
-            </div>
-            {workstationBindingExpired && (
-              <p className="dpms-alert dpms-alert-warn" role="status">
-                Workstation binding expired — existing local drafts remain accessible for recovery, but Clinic Owner rebinding is required before issuing new offline leases.
-              </p>
-            )}
-            {offlineFeedback && (
-              <p className="dpms-alert dpms-alert-ok" role="status" aria-live="polite">
-                {offlineFeedback}
-              </p>
-            )}
-            {offlineError && (
-              <p className="dpms-alert dpms-alert-error" role="alert">
-                {offlineError}
-              </p>
-            )}
-
-            <form className="dpms-field-row" onSubmit={handleSaveOfflineDraft}>
-              <div className="dpms-field">
-                <label htmlFor={draftEntityId}>Encounter Draft ID</label>
-                <input
-                  id={draftEntityId}
-                  type="text"
-                  value={draftPatientRef}
-                  onChange={(e) => setDraftPatientRef(e.target.value)}
-                />
-              </div>
-              <div className="dpms-field">
-                <label htmlFor={draftNotesId}>Unsigned Chairside Note</label>
-                <input
-                  id={draftNotesId}
-                  type="text"
-                  placeholder="BP 120/80, Tooth 46 occlusal caries observed…"
-                  value={draftNoteText}
-                  onChange={(e) => setDraftNoteText(e.target.value)}
-                />
-              </div>
-              <div className="dpms-field dpms-field-action">
-                <button type="submit" className="dpms-btn-primary">
-                  Save Local Draft
-                </button>
-              </div>
-            </form>
-
-            {drafts.length > 0 && (
-              <div className="dpms-draft-list">
-                {drafts.map((d) => (
-                  <div key={d.draftId} className="dpms-draft-row">
-                    <div>
-                      <strong>{d.entityId}</strong> · <small>Author: {d.originalAuthorId}</small>
+              {drafts.length > 0 && (
+                <div className="dpms-draft-list">
+                  {drafts.map((d) => (
+                    <div key={d.draftId} className="dpms-draft-row">
+                      <div>
+                        <strong>{d.entityId}</strong> · <small>Author: {d.originalAuthorId}</small>
+                      </div>
+                      <span
+                        className={
+                          d.syncState === 'SYNCHRONIZED'
+                            ? 'pill pill-ok'
+                            : d.syncState === 'CONFLICT' || d.syncState === 'QUARANTINED'
+                              ? 'pill pill-warn'
+                              : 'pill pill-muted'
+                        }
+                      >
+                        {d.syncState}
+                      </span>
                     </div>
-                    <span
-                      className={
-                        d.syncState === 'SYNCHRONIZED'
-                          ? 'pill pill-ok'
-                          : d.syncState === 'CONFLICT' || d.syncState === 'QUARANTINED'
-                            ? 'pill pill-warn'
-                            : 'pill pill-muted'
-                      }
+                  ))}
+                </div>
+              )}
+            </article>
+          </section>
+        )}
+
+        {/* ================================================================= */}
+        {/* PAGE 6: Clinic Branding, IRD Tax & Dual Calendar (/settings)      */}
+        {/* ================================================================= */}
+        {activePage === 'settings' && (
+          <section className="dpms-grid">
+            <article className="dpms-card dpms-card-wide">
+              <h2>Clinic Branding &amp; Logo (US-P0-013)</h2>
+              {brandingMessage && (
+                <p className="dpms-alert dpms-alert-ok" role="status" aria-live="polite">
+                  {brandingMessage}
+                </p>
+              )}
+              {brandingError && (
+                <p className="dpms-alert dpms-alert-error" role="alert">
+                  {brandingError}
+                </p>
+              )}
+              <div className="dpms-stack">
+                {logoSrc ? (
+                  <div className="dpms-logo-preview">
+                    <img src={logoSrc} alt="Active clinic brand logo" />
+                    <small>
+                      v{branding?.settingsVersion ?? 0} · {branding?.resolvedLogo?.mimeType} ·{' '}
+                      {branding?.resolvedLogo?.width ?? 0}×{branding?.resolvedLogo?.height ?? 0}px
+                    </small>
+                  </div>
+                ) : (
+                  <p className="dpms-help">No clinic logo uploaded yet (PNG, JPEG, WebP up to 2 MB; SVG deferred).</p>
+                )}
+
+                {branding?.storageWarning && (
+                  <p className="dpms-alert dpms-alert-warn" role="status">
+                    Storage Quota Alert: {branding.storageWarning} ({branding.storageUsedBytes} /{' '}
+                    {branding.storageQuotaBytes} bytes)
+                  </p>
+                )}
+
+                <div className="dpms-field-row">
+                  <div className="dpms-field">
+                    <label htmlFor={logoFileId}>Upload Clinic Logo (Owner + MFA required)</label>
+                    <input
+                      id={logoFileId}
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      disabled={!isOwnerMfa || busyBranding || !isOnline}
+                      onChange={(e) => void handleLogoFileChange(e.target.files?.[0] ?? null)}
+                    />
+                  </div>
+                  <div className="dpms-field dpms-field-action">
+                    <button
+                      type="button"
+                      className="dpms-btn-secondary"
+                      disabled={!isOwnerMfa || busyBranding || !logoSrc || !isOnline}
+                      onClick={handleRemoveLogo}
                     >
-                      {d.syncState}
+                      Reset Active Logo
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </article>
+
+            <TaxPrintAlignmentCard
+              key={`tax:${principal.tenantId ?? 'anon'}`}
+              tenantId={principal.tenantId}
+              accessToken={accessToken}
+              canEdit={isOwnerMfa}
+              isOnline={isOnline}
+              initialSettings={tenantSettings}
+              onSaved={setTenantSettings}
+            />
+
+            <article className="dpms-card dpms-card-wide">
+              <div className="dpms-card-head">
+                <h2>
+                  Deterministic BS/AD Calendar ({BS_DATASET_METADATA.minBsDate} to {BS_DATASET_METADATA.maxBsDate})
+                </h2>
+                <button
+                  type="button"
+                  className="dpms-btn-secondary"
+                  onClick={() =>
+                    setCalendarPrimaryMode(
+                      calendarPrimaryMode === 'BS_PRIMARY_DUAL' ? 'AD_PRIMARY_DUAL' : 'BS_PRIMARY_DUAL',
+                    )
+                  }
+                >
+                  Mode: {calendarPrimaryMode}
+                </button>
+              </div>
+              <BsAdDatePicker
+                valueAd={selectedAdDate}
+                onChangeAd={setSelectedAdDate}
+                primaryMode={calendarPrimaryMode}
+                label="Appointment / Recall Date"
+              />
+              <dl className="dpms-meta-inline">
+                <dt>Dataset Version</dt>
+                <dd>
+                  {BS_DATASET_METADATA.datasetVersion} ({BS_DATASET_METADATA.totalSupportedDays} days)
+                </dd>
+                <dt>Checksum</dt>
+                <dd>
+                  <code>{BS_DATASET_METADATA.checksum}</code>
+                </dd>
+                <dt>Provenance</dt>
+                <dd>{BS_DATASET_METADATA.provenance}</dd>
+              </dl>
+            </article>
+          </section>
+        )}
+
+        {/* ================================================================= */}
+        {/* PAGE 7: Usage Meters & Feature-Flag Matrix (/licensing)           */}
+        {/* ================================================================= */}
+        {activePage === 'licensing' && (
+          <section className="dpms-grid">
+            <article className="dpms-card dpms-card-wide">
+              <div className="dpms-card-head">
+                <h2>Consumable Usage Meters (US-P0-004 · S3 Storage &amp; Monthly SMS Credits)</h2>
+                {accessToken && principal.tenantId && (
+                  <button
+                    type="button"
+                    className="dpms-btn-secondary"
+                    disabled={!isOnline}
+                    onClick={() => void loadLiveBranding(accessToken, principal.tenantId!)}
+                  >
+                    Sync Live Entitlements &amp; Meters
+                  </button>
+                )}
+              </div>
+              <div className="dpms-field-row">
+                <div className="dpms-meter-box">
+                  <div className="dpms-meter-head">
+                    <strong>S3 Storage Quota</strong>
+                    <span>
+                      {usageSummary
+                        ? `${usageSummary.storage.usedBytes.toLocaleString()} / ${usageSummary.storage.quotaGb} GB (${usageSummary.storage.utilizationPct}%)`
+                        : `0 / ${entitlements?.storageQuotaGb ?? 25} GB`}
                     </span>
                   </div>
-                ))}
-              </div>
-            )}
-          </article>
-
-          {/* Nepal IRD Tax Profile & Rx Letterhead Print Alignment (US-P0-009 / #14) */}
-          <TaxPrintAlignmentCard
-            key={principal?.tenantId ?? 'anonymous'}
-            tenantId={principal?.tenantId ?? null}
-            accessToken={accessToken}
-            canEdit={isOwnerMfa}
-            isOnline={isOnline}
-            initialSettings={tenantSettings}
-            onSaved={setTenantSettings}
-          />
-
-          {/* Consumable Usage Meters: S3 Storage & Monthly SMS Credits (US-P0-004 / #6) */}
-          <article className="dpms-card dpms-card-wide">
-            <div className="dpms-card-head">
-              <h2>Consumable Usage Meters (US-P0-004 · S3 Storage & Monthly SMS Credits)</h2>
-              {accessToken && principal?.tenantId && (
-                <button
-                  type="button"
-                  className="dpms-btn-secondary"
-                  disabled={!isOnline}
-                  onClick={() => void loadLiveBranding(accessToken, principal.tenantId!)}
-                >
-                  Sync Live Entitlements & Meters
-                </button>
-              )}
-            </div>
-            <div className="dpms-field-row">
-              <div className="dpms-meter-box">
-                <div className="dpms-meter-head">
-                  <strong>S3 Storage Quota</strong>
-                  <span>
-                    {usageSummary
-                      ? `${usageSummary.storage.usedBytes.toLocaleString()} / ${usageSummary.storage.quotaGb} GB (${usageSummary.storage.utilizationPct}%)`
-                      : `0 / ${entitlements?.storageQuotaGb ?? 25} GB`}
-                  </span>
+                  <progress max={100} value={Math.min(100, usageSummary?.storage.utilizationPct ?? 0)} />
+                  {usageSummary?.storage.warning && (
+                    <small className="pill pill-warn">{usageSummary.storage.warning}</small>
+                  )}
                 </div>
-                <progress
-                  max={100}
-                  value={Math.min(100, usageSummary?.storage.utilizationPct ?? 0)}
-                />
-                {usageSummary?.storage.warning && (
-                  <small className="pill pill-warn">{usageSummary.storage.warning}</small>
-                )}
-              </div>
-              <div className="dpms-meter-box">
-                <div className="dpms-meter-head">
-                  <strong>
-                    Monthly SMS Credits ({usageSummary?.billingPeriod ?? todayAd.slice(0, 7)} · Asia/Kathmandu)
-                  </strong>
-                  <span>
-                    {usageSummary
-                      ? `${usageSummary.sms.usedSegments} / ${usageSummary.sms.monthlyQuota} (${usageSummary.sms.utilizationPct}%)`
-                      : `0 / ${entitlements?.monthlySmsCredits ?? 1000}`}
-                  </span>
-                </div>
-                <progress
-                  max={100}
-                  value={Math.min(100, usageSummary?.sms.utilizationPct ?? 0)}
-                />
-                <small className="dpms-help">
-                  Critical OTP reserve: {usageSummary?.sms.criticalReserveSegments ?? 100} segments · Unmetered (0 SMS credits): Email, WhatsApp & Viber deep-links
-                </small>
-                {usageSummary?.sms.warning && (
-                  <small className="pill pill-warn">{usageSummary.sms.warning}</small>
-                )}
-              </div>
-            </div>
-          </article>
-
-          {/* Tenant Entitlements & Feature Flags (US-P0-002 / #4) */}
-          <article className="dpms-card dpms-card-wide">
-            <div className="dpms-card-head">
-              <h2>
-                Per-Tenant Feature-Flag Matrix ({FEATURE_FLAGS.length} Flags · License v
-                {entitlements?.licenseVersion ?? 1} · {entitlements?.licenseStatus ?? 'ACTIVE'})
-              </h2>
-            </div>
-            <div className="flag-list">
-              {FEATURE_FLAGS.map((flag) => {
-                const enabled = canUseFeature(flag, 'NEW_WORK');
-                return (
-                  <div key={flag} className={enabled ? 'flag-item flag-on' : 'flag-item flag-off'}>
-                    <code>{flag}</code>
-                    <span>{enabled ? 'ENABLED' : 'DISABLED'}</span>
+                <div className="dpms-meter-box">
+                  <div className="dpms-meter-head">
+                    <strong>
+                      Monthly SMS Credits ({usageSummary?.billingPeriod ?? todayAd.slice(0, 7)} · Asia/Kathmandu)
+                    </strong>
+                    <span>
+                      {usageSummary
+                        ? `${usageSummary.sms.usedSegments} / ${usageSummary.sms.monthlyQuota} (${usageSummary.sms.utilizationPct}%)`
+                        : `0 / ${entitlements?.monthlySmsCredits ?? 1000}`}
+                    </span>
                   </div>
-                );
-              })}
-            </div>
-          </article>
-        </section>
+                  <progress max={100} value={Math.min(100, usageSummary?.sms.utilizationPct ?? 0)} />
+                  <small className="dpms-help">
+                    Critical OTP reserve: {usageSummary?.sms.criticalReserveSegments ?? 100} segments · Unmetered (0 SMS
+                    credits): Email, WhatsApp &amp; Viber deep-links
+                  </small>
+                  {usageSummary?.sms.warning && <small className="pill pill-warn">{usageSummary.sms.warning}</small>}
+                </div>
+              </div>
+            </article>
+
+            <article className="dpms-card dpms-card-wide">
+              <div className="dpms-card-head">
+                <h2>
+                  Per-Tenant Feature-Flag Matrix ({FEATURE_FLAGS.length} Flags · License v
+                  {entitlements?.licenseVersion ?? 1} · {entitlements?.licenseStatus ?? 'ACTIVE'})
+                </h2>
+              </div>
+              <div className="flag-list">
+                {FEATURE_FLAGS.map((flag) => {
+                  const enabled = canUseFeature(flag, 'NEW_WORK');
+                  return (
+                    <div key={flag} className={enabled ? 'flag-item flag-on' : 'flag-item flag-off'}>
+                      <code>{flag}</code>
+                      <span>{enabled ? 'ENABLED' : 'DISABLED'}</span>
+                    </div>
+                  );
+                })}
+              </div>
+            </article>
+          </section>
+        )}
       </main>
     </div>
   );

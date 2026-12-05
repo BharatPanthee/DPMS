@@ -853,6 +853,18 @@ export const clinicApi = {
     });
   },
 
+  fetchPublicQrStandee(publicCode: string) {
+    return requestJson<{
+      publicCode: string;
+      clinicName: string;
+      branchName: string;
+      standeeTitle: string;
+      requiresLogin: boolean;
+    }>(`/public/qr/${encodeURIComponent(publicCode)}`, {
+      method: 'GET',
+    });
+  },
+
   submitPublicQrCheckin(
     publicCode: string,
     input: {
@@ -999,6 +1011,77 @@ export const clinicApi = {
       accessToken,
       body: input,
     });
+  },
+
+  uploadPatientAsset(
+    accessToken: string,
+    input: {
+      patientId: string;
+      mimeType: 'application/pdf' | 'image/png' | 'image/jpeg' | 'image/webp';
+      base64Content: string;
+    },
+  ) {
+    return requestJson<{
+      assetId: string;
+      patientId: string;
+      branchId: string;
+      mimeType: string;
+      sizeBytes: number;
+      sha256Hex: string;
+      storageUsedBytes: number;
+    }>('/portal/staff/assets', {
+      method: 'POST',
+      accessToken,
+      body: input,
+    });
+  },
+
+  publishSharedRecord(
+    accessToken: string,
+    input: {
+      patientId: string;
+      recordType: 'CONSENT_PDF' | 'RX_PDF' | 'IRD_RECEIPT_PDF' | 'SHARED_IMAGE';
+      title: string;
+      sharedWithPatient: boolean;
+      assetId?: string | null;
+    },
+  ) {
+    return requestJson<{
+      recordId: string;
+      patientId: string;
+      recordType: string;
+      title: string;
+      sharedWithPatient: boolean;
+    }>('/portal/staff/shared-records', {
+      method: 'POST',
+      accessToken,
+      body: input,
+    });
+  },
+
+  requestPortalEmailChange(
+    portalAccessToken: string,
+    input: { patientId: string; newEmail: string; locale?: 'en' | 'ne' },
+  ) {
+    return requestJson<{ challengeSent: boolean; expiresInSeconds: number }>('/portal/me/contact-change/request', {
+      method: 'POST',
+      accessToken: portalAccessToken,
+      body: input,
+    });
+  },
+
+  confirmPortalEmailChange(
+    portalAccessToken: string,
+    input: { patientId: string; newEmail: string; otpCode: string },
+  ) {
+    return requestJson<{ patientId: string; email: string; verified: boolean; grantsUnchanged: boolean }>(
+      '/portal/me/contact-change/confirm',
+      {
+        method: 'POST',
+        accessToken: portalAccessToken,
+        body: input,
+      },
+    );
   },
 
   requestPortalOtp(
