@@ -1,0 +1,17 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "module": "CommonJS",
+    "moduleResolution": "Node",
+    "noEmit": false,
+    "outDir": "./dist-test",
+    "rootDir": "./src"
+  },
+  "include": [
+    "src/offline/db.ts",
+    "src/offline/workstationStore.ts",
+    "src/offline/syncQueue.ts",
+    "src/offline/syncQueue.test.ts",
+    "src/components/taxFormState.ts"
+  ]
+}

@@ -1,13 +1,28 @@
+import 'reflect-metadata';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac, randomUUID } from 'node:crypto';
 import { UnauthorizedException } from '@nestjs/common';
+import { NestFactory } from '@nestjs/core';
+import { FastifyAdapter } from '@nestjs/platform-fastify';
+import { AppModule } from './app.module';
 import { validateClinicLogoBuffer, MAX_LOGO_BYTES } from './modules/tenant-settings/branding.validator';
 import { computeRequestFingerprint } from './common/idempotency/idempotency.service';
 import { validateLicenseQuotaDowngrade } from './modules/platform/license-downgrade.validator';
 import { loadAuthConfig } from './modules/auth/auth.config';
 import { AuthService } from './modules/auth/auth.service';
 import { AuditService } from './modules/audit/audit.service';
+import {
+  MAX_PRESIGNED_TTL_SECONDS,
+  ObjectStorageService,
+  loadObjectStorageConfig,
+  signAwsV4PresignedGet,
+} from './common/storage/object-storage.service';
+import {
+  calculateBillableSmsSegments,
+  computeCriticalSmsReserve,
+  computeQuotaWarning,
+} from './modules/usage/usage-meter.service';
 import {
   computeTotpForStep,
   decryptMfaSecret,
@@ -22,15 +37,82 @@ import {
   verifyTotpCode,
 } from './modules/auth/crypto.util';
 
-test('AT-PLAT-04: Branding logo validator accepts PNG/JPEG/WebP magic bytes and rejects SVG/oversized', () => {
-  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01]);
-  assert.deepEqual(validateClinicLogoBuffer(png), { valid: true, detectedMime: 'image/png' });
+function makePngWithDimensions(width: number, height: number): Buffer {
+  const buf = Buffer.alloc(24);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(buf, 0);
+  buf.writeUInt32BE(13, 8);
+  buf.write('IHDR', 12, 'ascii');
+  buf.writeUInt32BE(width, 16);
+  buf.writeUInt32BE(height, 20);
+  return buf;
+}
 
-  const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
-  assert.deepEqual(validateClinicLogoBuffer(jpeg), { valid: true, detectedMime: 'image/jpeg' });
+function makeJpegWithDimensions(width: number, height: number): Buffer {
+  // SOI (FF D8) + SOF0 (FF C0) length 11 + precision 8 + height(2) + width(2) + padding
+  const buf = Buffer.alloc(15);
+  buf[0] = 0xff;
+  buf[1] = 0xd8;
+  buf[2] = 0xff;
+  buf[3] = 0xc0;
+  buf.writeUInt16BE(11, 4);
+  buf[6] = 8;
+  buf.writeUInt16BE(height, 7);
+  buf.writeUInt16BE(width, 9);
+  return buf;
+}
 
-  const webp = Buffer.concat([Buffer.from('RIFF'), Buffer.alloc(4), Buffer.from('WEBP'), Buffer.alloc(4)]);
-  assert.deepEqual(validateClinicLogoBuffer(webp), { valid: true, detectedMime: 'image/webp' });
+function makeWebpVp8xWithDimensions(width: number, height: number): Buffer {
+  const buf = Buffer.alloc(30);
+  buf.write('RIFF', 0, 'ascii');
+  buf.write('WEBP', 8, 'ascii');
+  buf.write('VP8X', 12, 'ascii');
+  const wMinus1 = width - 1;
+  const hMinus1 = height - 1;
+  buf[24] = wMinus1 & 0xff;
+  buf[25] = (wMinus1 >> 8) & 0xff;
+  buf[26] = (wMinus1 >> 16) & 0xff;
+  buf[27] = hMinus1 & 0xff;
+  buf[28] = (hMinus1 >> 8) & 0xff;
+  buf[29] = (hMinus1 >> 16) & 0xff;
+  return buf;
+}
+
+test('AT-PLAT-04 / US-P0-013: Branding logo validator verifies raster magic bytes, decoded dimensions, 16 MP cap, and rejects SVG/oversized', () => {
+  const png = makePngWithDimensions(600, 200);
+  const pngRes = validateClinicLogoBuffer(png);
+  assert.equal(pngRes.valid, true);
+  assert.equal(pngRes.detectedMime, 'image/png');
+  assert.equal(pngRes.width, 600);
+  assert.equal(pngRes.height, 200);
+  assert.equal(pngRes.qualityWarning, null);
+  assert.equal(pngRes.sha256Hex?.length, 64);
+
+  // Low-resolution logo accepted with explicit print quality warning (never faked as 300 DPI)
+  const lowResPng = validateClinicLogoBuffer(makePngWithDimensions(80, 40));
+  assert.equal(lowResPng.valid, true);
+  assert.equal(lowResPng.qualityWarning, 'LOW_RESOLUTION_FOR_PRINT');
+
+  // Decompression-bomb dimensions (> 16 MP) rejected
+  const bombPng = validateClinicLogoBuffer(makePngWithDimensions(5000, 5000));
+  assert.equal(bombPng.valid, false);
+  assert.equal(bombPng.errorCode, 'LOGO_DIMENSIONS_EXCEEDED');
+
+  // Corrupt PNG missing IHDR rejected
+  const corruptPng = validateClinicLogoBuffer(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01]));
+  assert.equal(corruptPng.valid, false);
+  assert.equal(corruptPng.errorCode, 'CORRUPT_IMAGE_HEADER');
+
+  const jpegRes = validateClinicLogoBuffer(makeJpegWithDimensions(320, 120));
+  assert.equal(jpegRes.valid, true);
+  assert.equal(jpegRes.detectedMime, 'image/jpeg');
+  assert.equal(jpegRes.width, 320);
+  assert.equal(jpegRes.height, 120);
+
+  const webpRes = validateClinicLogoBuffer(makeWebpVp8xWithDimensions(480, 160));
+  assert.equal(webpRes.valid, true);
+  assert.equal(webpRes.detectedMime, 'image/webp');
+  assert.equal(webpRes.width, 480);
+  assert.equal(webpRes.height, 160);
 
   const svg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>');
   const svgRes = validateClinicLogoBuffer(svg);
@@ -41,6 +123,117 @@ test('AT-PLAT-04: Branding logo validator accepts PNG/JPEG/WebP magic bytes and 
   const sizeRes = validateClinicLogoBuffer(oversized);
   assert.equal(sizeRes.valid, false);
   assert.equal(sizeRes.errorCode, 'LOGO_TOO_LARGE');
+});
+
+test('SECURITY-AND-OFFLINE §8 / US-P0-013: ObjectStorageService clamps presigned URLs <= 300s, signs AWS SigV4, and fails closed in production', async () => {
+  // Production fails closed without S3 credentials
+  assert.throws(() => loadObjectStorageConfig({ NODE_ENV: 'production' }), /S3_BUCKET/);
+
+  // AWS SigV4 presigned GET clamps TTL strictly to <= 300 seconds
+  const signedUrl = signAwsV4PresignedGet({
+    config: {
+      endpoint: 'http://localhost:9000',
+      region: 'ap-south-1',
+      bucket: 'dpms-private-dev',
+      accessKeyId: `minio-test-${randomUUID().slice(0, 8)}`,
+      secretAccessKey: randomUUID(),
+      forcePathStyle: true,
+    },
+    key: 'tenants/t1/branding/logo.png',
+    expiresInSeconds: 3600, // caller asks for 1h -> must clamp to 300s
+    now: new Date('2026-12-03T12:00:00Z'),
+  });
+  const parsed = new URL(signedUrl);
+  assert.equal(parsed.pathname, '/dpms-private-dev/tenants/t1/branding/logo.png');
+  assert.equal(parsed.searchParams.get('X-Amz-Algorithm'), 'AWS4-HMAC-SHA256');
+  assert.equal(parsed.searchParams.get('X-Amz-Expires'), String(MAX_PRESIGNED_TTL_SECONDS));
+  assert.equal(parsed.searchParams.get('X-Amz-SignedHeaders'), 'host');
+  assert.match(parsed.searchParams.get('X-Amz-Signature') || '', /^[0-9a-f]{64}$/);
+
+  // Local memory dev/test store roundtrip + tenant-bound HMAC signature validation
+  const storage = new ObjectStorageService(loadObjectStorageConfig({ NODE_ENV: 'test' }));
+  const payload = makePngWithDimensions(400, 120);
+  const tid = '11111111-1111-1111-1111-111111111111';
+  const objKey = `tenants/${tid}/branding/test.png`;
+  await storage.putObject({
+    key: objKey,
+    body: payload,
+    contentType: 'image/png',
+  });
+  const dl = storage.getPresignedDownloadUrl({ key: objKey, expiresInSeconds: 999 });
+  assert.equal(dl.expiresInSeconds, MAX_PRESIGNED_TTL_SECONDS);
+  const dlUrl = new URL(`http://localhost${dl.url}`);
+  const qTid = dlUrl.searchParams.get('tid')!;
+  const key = dlUrl.searchParams.get('key')!;
+  const exp = Number(dlUrl.searchParams.get('exp'));
+  const sig = dlUrl.searchParams.get('sig')!;
+  assert.equal(qTid, tid);
+  assert.equal(storage.verifyLocalDownloadSignature(qTid, key, exp, sig), true);
+  assert.equal(storage.verifyLocalDownloadSignature('22222222-2222-2222-2222-222222222222', key, exp, sig), false);
+  assert.equal(storage.verifyLocalDownloadSignature(qTid, key, exp, `${sig.slice(0, -1)}X`), false);
+  assert.equal(storage.verifyLocalDownloadSignature(qTid, key, exp, sig, (exp + 10) * 1000), false);
+});
+
+test('P1 fix (Bootstrap): NestJS AppModule resolves all DI providers & controllers and initializes cleanly without startup errors', async () => {
+  const app = await NestFactory.create(AppModule, new FastifyAdapter(), { logger: false });
+  app.setGlobalPrefix('api/v1');
+  try {
+    await app.init();
+    const storage = app.get(ObjectStorageService);
+    assert.ok(storage, 'ObjectStorageService must resolve via Nest DI');
+
+    // P2 fix check: local signed logo route streams validly signed object WITHOUT requiring a Bearer token
+    const tid = '11111111-1111-1111-1111-111111111111';
+    const key = `tenants/${tid}/branding/boot.png`;
+    const png = makePngWithDimensions(400, 120);
+    await storage.putObject({ key, body: png, contentType: 'image/png' });
+    const signed = storage.getPresignedDownloadUrl({ key });
+
+    const fastify = app.getHttpAdapter().getInstance();
+    const okRes = await fastify.inject({ method: 'GET', url: signed.url });
+    assert.equal(okRes.statusCode, 200, 'Signed local logo URL must render via <img> without Bearer header');
+    assert.equal(okRes.headers['content-type'], 'image/png');
+    assert.equal(okRes.headers['x-content-type-options'], 'nosniff');
+
+    const badRes = await fastify.inject({ method: 'GET', url: `${signed.url}tampered` });
+    assert.equal(badRes.statusCode, 403, 'Tampered local logo signature must be rejected with 403');
+  } finally {
+    await app.close();
+  }
+});
+
+test('US-P0-004 / FR-COM-03: SMS segment calculator counts GSM-7 & Nepali Unicode multipart accurately and leaves email/WhatsApp unmetered', () => {
+  // GSM-7 single & multipart
+  assert.deepEqual(calculateBillableSmsSegments('Your dental visit is confirmed for tomorrow at 10 AM.', 'SMS'), {
+    encoding: 'GSM_7',
+    billableSegments: 1,
+    charUnits: 53,
+  });
+  assert.equal(calculateBillableSmsSegments('A'.repeat(160), 'SMS').billableSegments, 1);
+  assert.equal(calculateBillableSmsSegments('A'.repeat(161), 'SMS').billableSegments, 2);
+
+  // Nepali Devanagari Unicode (UCS-2): 70 single / 67 multipart
+  const nepaliShort = 'नमस्ते! तपाईंको दाँतको अपोइन्टमेन्ट भोलि बिहान १० बजे छ।';
+  const shortCalc = calculateBillableSmsSegments(nepaliShort, 'SMS');
+  assert.equal(shortCalc.encoding, 'UCS_2_UNICODE');
+  assert.equal(shortCalc.billableSegments, 1);
+
+  const nepaliLong = `${nepaliShort} कृपया १५ मिनेट अगाडि क्लिनिकमा उपस्थित हुनुहोला। धन्यवाद!`;
+  const longCalc = calculateBillableSmsSegments(nepaliLong, 'SMS');
+  assert.equal(longCalc.encoding, 'UCS_2_UNICODE');
+  assert.equal(longCalc.billableSegments, 2);
+
+  // Email and WhatsApp / Viber deep-links are strictly unmetered (0 SMS credits)
+  assert.equal(calculateBillableSmsSegments(nepaliLong, 'EMAIL').billableSegments, 0);
+  assert.equal(calculateBillableSmsSegments(nepaliLong, 'WHATSAPP_DEEPLINK').billableSegments, 0);
+  assert.equal(calculateBillableSmsSegments(nepaliLong, 'VIBER_DEEPLINK').billableSegments, 0);
+
+  // Soft-threshold warnings (80% / 95%) & critical OTP reserve
+  assert.equal(computeQuotaWarning(790, 1000).warning, null);
+  assert.equal(computeQuotaWarning(800, 1000).warning, 'QUOTA_80_PERCENT');
+  assert.equal(computeQuotaWarning(950, 1000).warning, 'QUOTA_95_PERCENT');
+  assert.equal(computeCriticalSmsReserve(1000), 100);
+  assert.equal(computeCriticalSmsReserve(200), 50);
 });
 
 test('Idempotency request fingerprint is canonical regardless of JSON key ordering', () => {

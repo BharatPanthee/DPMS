@@ -18,6 +18,12 @@ const { DatabaseService } = require('../../apps/api/dist/common/db/database.serv
 const { AuditService } = require('../../apps/api/dist/modules/audit/audit.service.js');
 const { AuthService } = require('../../apps/api/dist/modules/auth/auth.service.js');
 const { hashPassword, computeTotpForStep } = require('../../apps/api/dist/modules/auth/crypto.util.js');
+const { ObjectStorageService, loadObjectStorageConfig } = require('../../apps/api/dist/common/storage/object-storage.service.js');
+const { TenantBrandingService } = require('../../apps/api/dist/modules/tenant-settings/branding.service.js');
+const { UsageMeterService } = require('../../apps/api/dist/modules/usage/usage-meter.service.js');
+const { TenantTaxPrintService } = require('../../apps/api/dist/modules/tenant-settings/tax-print.service.js');
+const { EntitlementCacheService } = require('../../apps/api/dist/common/cache/entitlement-cache.service.js');
+const { OfflineSyncService, loadLeaseKeypair, verifyOfflineLeaseSignature } = require('../../apps/api/dist/modules/offline-sync/offline-sync.service.js');
 
 const adminUrl = process.env.DATABASE_ADMIN_URL;
 const runtimeUrl = process.env.DATABASE_URL;
@@ -738,8 +744,8 @@ if (!adminUrl || !runtimeUrl) {
 
       // --- Part B: Platform path (MFA session replacement + 5 concurrent rotation/reuse races) ---
       await adminPool.query(
-        `INSERT INTO platform_accounts (email, password_hash, mfa_enabled, is_active)
-         VALUES ($1, $2, FALSE, TRUE)`,
+        `INSERT INTO platform_accounts (email, full_name, password_hash, mfa_enabled, is_active)
+         VALUES ($1, 'Platform Race Admin', $2, FALSE, TRUE)`,
         [raceCreds.platform.email, platHash],
       );
 
@@ -873,7 +879,8 @@ if (!adminUrl || !runtimeUrl) {
       });
 
       await adminPool.query(
-        'INSERT INTO platform_accounts (email, password_hash, mfa_enabled, is_active) VALUES ($1, $2, FALSE, TRUE)',
+        `INSERT INTO platform_accounts (email, full_name, password_hash, mfa_enabled, is_active)
+         VALUES ($1, 'Platform RateLimit Admin', $2, FALSE, TRUE)`,
         [limitCreds.platform.email, platHash],
       );
 
@@ -1013,6 +1020,628 @@ if (!adminUrl || !runtimeUrl) {
           err?.getStatus?.() === 429 &&
           err?.getResponse?.()?.code === 'TOO_MANY_ATTEMPTS' &&
           Number(err?.getResponse?.()?.retryAfterSeconds) > 0,
+      );
+    } finally {
+      await dbService.onModuleDestroy();
+    }
+  });
+
+  test('US-P0-013 / FR-PLAT-01 & FR-PLAT-04: Branding logo upload reserves & debits storage meter, supports branch override fallback, releases failed uploads, and enforces quota', async () => {
+    const dbService = new DatabaseService();
+    const storage = new ObjectStorageService(loadObjectStorageConfig({ NODE_ENV: 'test' }));
+    const brandingService = new TenantBrandingService(dbService, new AuditService(), storage);
+
+    const makePngBase64 = (w, h) => {
+      const buf = Buffer.alloc(24);
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(buf, 0);
+      buf.writeUInt32BE(13, 8);
+      buf.write('IHDR', 12, 'ascii');
+      buf.writeUInt32BE(w, 16);
+      buf.writeUInt32BE(h, 20);
+      return buf.toString('base64');
+    };
+
+    try {
+      const t = await provisionTenant('brandtest', 5);
+      const branch2Id = crypto.randomUUID();
+      await withTenant(runtimePool, t.tenantId, (c) =>
+        c.query(
+          'INSERT INTO branches (id, tenant_id, legal_entity_id, name, code) VALUES ($1,$2,$3,$4,$5)',
+          [branch2Id, t.tenantId, t.legalEntityId, 'Lalitpur Branch', 'LAL'],
+        ),
+      );
+
+      // 1. Upload tenant default logo -> commits settings v1, usage_reservations COMMITTED, usage_events debited, signed URL <= 300s
+      const idem1 = `logo-idem-${crypto.randomUUID()}`;
+      const up1 = await brandingService.uploadLogo({
+        tenantId: t.tenantId,
+        actorId: null,
+        base64Content: makePngBase64(600, 200),
+        primaryColorHex: '#123456',
+        idempotencyKey: idem1,
+        requestId: 'req-brand-up1',
+      });
+      assert.equal(up1.settingsVersion, 1);
+      assert.equal(up1.qualityWarning, null);
+      assert.equal(up1.storageUsedBytes, 24);
+      assert.ok(up1.signedLogoUrl && up1.signedLogoUrl.includes('sig='));
+
+      // Duplicate committed idempotency key rejected with 409 without double-charging usage_events
+      await assert.rejects(
+        brandingService.uploadLogo({
+          tenantId: t.tenantId,
+          actorId: null,
+          base64Content: makePngBase64(600, 200),
+          idempotencyKey: idem1,
+          requestId: 'req-brand-dup',
+        }),
+        (err) => err?.getStatus?.() === 409 && err?.getResponse?.()?.code === 'IDEMPOTENCY_KEY_REUSED',
+      );
+
+      // 2. Branch 2 falls back to tenant default logo before branch override
+      const beforeOverride = await brandingService.getActiveBranding(t.tenantId, branch2Id);
+      assert.equal(beforeOverride.resolvedScope, 'TENANT_DEFAULT');
+      assert.equal(beforeOverride.resolvedLogo?.objectKey, up1.resolvedLogo.objectKey);
+
+      // 3. Upload Branch 2 override logo -> Branch 2 gets BRANCH_OVERRIDE while Main keeps TENANT_DEFAULT
+      const upBranch = await brandingService.uploadLogo({
+        tenantId: t.tenantId,
+        actorId: null,
+        branchId: branch2Id,
+        base64Content: makePngBase64(120, 40),
+        requestId: 'req-brand-branch2',
+      });
+      assert.equal(upBranch.settingsVersion, 2);
+      assert.equal(upBranch.qualityWarning, 'LOW_RESOLUTION_FOR_PRINT');
+      assert.equal(upBranch.storageUsedBytes, 48);
+
+      const branch2State = await brandingService.getActiveBranding(t.tenantId, branch2Id);
+      const mainState = await brandingService.getActiveBranding(t.tenantId, t.branchId);
+      assert.equal(branch2State.resolvedScope, 'BRANCH_OVERRIDE');
+      assert.equal(branch2State.resolvedLogo?.objectKey, upBranch.resolvedLogo.objectKey);
+      assert.equal(mainState.resolvedScope, 'TENANT_DEFAULT');
+      assert.equal(mainState.resolvedLogo?.objectKey, up1.resolvedLogo.objectKey);
+
+      // 4. Failed S3 putObject releases reservation cleanly so quota is never leaked
+      const failingStorage = {
+        putObject: async () => {
+          throw new Error('Simulated MinIO outage');
+        },
+        getPresignedDownloadUrl: storage.getPresignedDownloadUrl.bind(storage),
+      };
+      const failingBranding = new TenantBrandingService(dbService, new AuditService(), failingStorage);
+      const failIdem = `logo-fail-${crypto.randomUUID()}`;
+      await assert.rejects(
+        failingBranding.uploadLogo({
+          tenantId: t.tenantId,
+          actorId: null,
+          base64Content: makePngBase64(400, 120),
+          idempotencyKey: failIdem,
+          requestId: 'req-brand-s3fail',
+        }),
+        /Simulated MinIO outage/,
+      );
+      const relRes = await withTenant(runtimePool, t.tenantId, (c) =>
+        c.query(
+          "SELECT status FROM usage_reservations WHERE tenant_id = $1 AND meter_type = 'STORAGE_BYTES' AND idempotency_key = $2",
+          [t.tenantId, failIdem],
+        ),
+      );
+      assert.equal(relRes.rows[0].status, 'RELEASED');
+
+      // 5. Removing active logo creates immutable v3 while preserving v1/v2 and stored S3 objects
+      const removed = await brandingService.removeLogo({
+        tenantId: t.tenantId,
+        actorId: null,
+        requestId: 'req-brand-remove',
+      });
+      assert.equal(removed.settingsVersion, 3);
+      assert.equal(removed.branding.logo, null);
+      assert.ok(storage.getLocalObject(up1.resolvedLogo.objectKey), 'Historical S3 logo object must be retained');
+
+      // 6. Enforcing storage quota: zero remaining quota blocks new uploads with 403 STORAGE_QUOTA_EXCEEDED
+      await adminPool.query('UPDATE tenant_licenses SET storage_quota_gb = 0 WHERE tenant_id = $1', [t.tenantId]);
+      await assert.rejects(
+        brandingService.uploadLogo({
+          tenantId: t.tenantId,
+          actorId: null,
+          base64Content: makePngBase64(400, 120),
+          requestId: 'req-brand-quota-exceeded',
+        }),
+        (err) => err?.getStatus?.() === 403 && err?.getResponse?.()?.code === 'STORAGE_QUOTA_EXCEEDED',
+      );
+    } finally {
+      await dbService.onModuleDestroy();
+    }
+  });
+
+  test('US-P0-004 / FR-PLAT-01 & FR-COM-03: UsageMeterService enforces Unicode SMS billing, critical OTP reserve, 80%/95% alerts, unmetered channels, and retention-safe storage reclaim', async () => {
+    const dbService = new DatabaseService();
+    const usageService = new UsageMeterService(dbService, new AuditService());
+
+    try {
+      const t = await provisionTenant('usage-meters', 5);
+      // Configure small monthly SMS quota (100 credits -> 50 critical OTP reserve, 50 promotional ceiling)
+      await adminPool.query('UPDATE tenant_licenses SET monthly_sms_credits = 100 WHERE tenant_id = $1', [t.tenantId]);
+
+      // 1. Email & WhatsApp deep-links consume 0 SMS credits
+      const emailRes = await usageService.reserveSmsCredits({
+        tenantId: t.tenantId,
+        channel: 'EMAIL',
+        messageBody: 'Appointment confirmation email',
+        priorityClass: 'OPERATIONAL_CONFIRM',
+        requestId: 'req-email-unmetered',
+      });
+      assert.equal(emailRes.unmetered, true);
+      assert.equal(emailRes.billableSegments, 0);
+
+      // 2. Nepali Unicode multipart SMS (>70 chars) reserves & commits 2 billable segments
+      const nepaliMsg =
+        'नमस्ते! तपाईंको दाँतको अपोइन्टमेन्ट भोलि बिहान १० बजे छ। कृपया १५ मिनेट अगाडि क्लिनिकमा उपस्थित हुनुहोला। धन्यवाद!';
+      const smsRes = await usageService.reserveSmsCredits({
+        tenantId: t.tenantId,
+        channel: 'SMS',
+        messageBody: nepaliMsg,
+        priorityClass: 'OPERATIONAL_CONFIRM',
+        idempotencyKey: `sms-np-${crypto.randomUUID()}`,
+        requestId: 'req-sms-np',
+      });
+      assert.equal(smsRes.encoding, 'UCS_2_UNICODE');
+      assert.equal(smsRes.billableSegments, 2);
+      await usageService.commitSmsReservation({
+        tenantId: t.tenantId,
+        reservationId: smsRes.reservationId,
+        providerMessageRef: 'sparrow-msg-001',
+        billingPeriod: smsRes.billingPeriod,
+      });
+
+      // 3. Seed 48 more committed segments -> 50/100 used -> promotional recall SMS now blocked to protect 50-credit OTP reserve!
+      await withTenant(runtimePool, t.tenantId, (c) =>
+        c.query(
+          `INSERT INTO usage_events (tenant_id, meter_type, delta_quantity, source_ref, billing_period)
+           VALUES ($1, 'SMS_SEGMENTS', 48, 'seed-sms', $2)`,
+          [t.tenantId, smsRes.billingPeriod],
+        ),
+      );
+
+      await assert.rejects(
+        usageService.reserveSmsCredits({
+          tenantId: t.tenantId,
+          channel: 'SMS',
+          messageBody: '6-month dental recall promotion',
+          priorityClass: 'PROMOTIONAL_RECALL',
+          requestId: 'req-sms-promo-blocked',
+        }),
+        (err) => err?.getStatus?.() === 403 && err?.getResponse?.()?.code === 'SMS_PROMOTIONAL_RESERVE_PROTECTED',
+      );
+
+      // Critical OTP still succeeds within the protected reserve
+      const otpRes = await usageService.reserveSmsCredits({
+        tenantId: t.tenantId,
+        channel: 'SMS',
+        messageBody: 'Your DPMS OTP is 482910',
+        priorityClass: 'CRITICAL_OTP',
+        requestId: 'req-sms-otp-ok',
+      });
+      assert.equal(otpRes.billableSegments, 1);
+      await usageService.commitSmsReservation({
+        tenantId: t.tenantId,
+        reservationId: otpRes.reservationId,
+        providerMessageRef: 'sparrow-otp-001',
+        billingPeriod: otpRes.billingPeriod,
+      });
+
+      // 4. Push usage to 96/100 -> QUOTA_95_PERCENT warning on Owner Dashboard summary
+      await withTenant(runtimePool, t.tenantId, (c) =>
+        c.query(
+          `INSERT INTO usage_events (tenant_id, meter_type, delta_quantity, source_ref, billing_period)
+           VALUES ($1, 'SMS_SEGMENTS', 45, 'seed-sms-96', $2)`,
+          [t.tenantId, smsRes.billingPeriod],
+        ),
+      );
+      const summary = await usageService.getTenantUsageSummary(t.tenantId);
+      assert.equal(summary.sms.usedSegments, 96);
+      assert.equal(summary.sms.warning, 'QUOTA_95_PERCENT');
+      assert.deepEqual(summary.unmeteredChannels, ['EMAIL', 'WHATSAPP_DEEPLINK', 'VIBER_DEEPLINK']);
+
+      // 5. Storage reclaim respects active retention hold before allowing decrement
+      await withTenant(runtimePool, t.tenantId, (c) =>
+        c.query(
+          `INSERT INTO usage_events (tenant_id, meter_type, delta_quantity, source_ref, billing_period)
+           VALUES ($1, 'STORAGE_BYTES', 5000, 'rvg-001.png', $2)`,
+          [t.tenantId, smsRes.billingPeriod],
+        ),
+      );
+      await assert.rejects(
+        usageService.recordStorageReclaim({
+          tenantId: t.tenantId,
+          actorId: null,
+          bytesReclaimed: 2000,
+          sourceRef: 'rvg-001.png',
+          retentionHoldActive: true,
+          requestId: 'req-reclaim-blocked',
+        }),
+        (err) => err?.getStatus?.() === 403 && err?.getResponse?.()?.code === 'RETENTION_HOLD_ACTIVE',
+      );
+      await usageService.recordStorageReclaim({
+        tenantId: t.tenantId,
+        actorId: null,
+        bytesReclaimed: 2000,
+        sourceRef: 'rvg-001.png',
+        retentionHoldActive: false,
+        requestId: 'req-reclaim-ok',
+      });
+      const afterReclaim = await usageService.getTenantUsageSummary(t.tenantId);
+      assert.equal(afterReclaim.storage.usedBytes, 3000);
+    } finally {
+      await dbService.onModuleDestroy();
+    }
+  });
+
+  test('US-P0-009 / FR-PLAT-04: Effective-dated Nepal IRD tax profile enforces 9-digit PAN/VAT & D01/D02 gate, and per-branch Rx letterhead margins resolve with tenant fallback', async () => {
+    const dbService = new DatabaseService();
+    const taxPrint = new TenantTaxPrintService(dbService, new AuditService());
+
+    try {
+      const t = await provisionTenant('irdtax', 5);
+      const branch2Id = crypto.randomUUID();
+      await withTenant(runtimePool, t.tenantId, (c) =>
+        c.query(
+          'INSERT INTO branches (id, tenant_id, legal_entity_id, name, code) VALUES ($1,$2,$3,$4,$5)',
+          [branch2Id, t.tenantId, t.legalEntityId, 'Pokhara Branch', 'PKR'],
+        ),
+      );
+
+      // 1. VAT_13_PCT without a valid 9-digit PAN/VAT number is rejected
+      await assert.rejects(
+        taxPrint.updateTaxProfile({
+          tenantId: t.tenantId,
+          actorId: null,
+          legalName: 'Himalayan Smiles Pvt. Ltd.',
+          taxIdentifier: '12345',
+          taxMode: 'VAT_13_PCT',
+          requestId: 'req-bad-pan',
+        }),
+        (err) => err?.getStatus?.() === 400 && err?.getResponse?.()?.code === 'INVALID_PAN_VAT_NUMBER',
+      );
+
+      // 2. Valid 9-digit VAT profile persists to legal_entities + immutable settings v1 with PENDING_D01_D02_APPROVAL
+      const savedTax = await taxPrint.updateTaxProfile({
+        tenantId: t.tenantId,
+        actorId: null,
+        legalName: 'Himalayan Smiles Dental Pvt. Ltd.',
+        taxIdentifier: '301234567',
+        taxMode: 'VAT_13_PCT',
+        effectiveFromBsDate: '2083-04-01',
+        requestId: 'req-good-pan',
+      });
+      assert.equal(savedTax.settingsVersion, 1);
+      assert.equal(savedTax.taxProfile.taxProfileStatus, 'PENDING_D01_D02_APPROVAL');
+      assert.equal(savedTax.taxProfile.effectiveFromAdDate, '2026-07-17');
+
+      // 3. Per-branch letterhead margin override applies to Branch 2 while Main falls back to tenant defaults
+      const brPrint = await taxPrint.updateBranchPrintConfig({
+        tenantId: t.tenantId,
+        branchId: branch2Id,
+        actorId: null,
+        receiptPaperSize: 'A5_HALF_SHEET',
+        rxPrintMode: 'PREPRINTED_LETTERHEAD_OVERLAY',
+        rxPaperSize: 'A4',
+        letterheadTopMarginMm: 42,
+        letterheadBottomMarginMm: 25,
+        requestId: 'req-br-print',
+      });
+      assert.equal(brPrint.settingsVersion, 2);
+      assert.equal(brPrint.printLayout.cssVariables['--rx-top-margin-mm'], '42mm');
+      assert.equal(brPrint.printLayout.cssVariables['--rx-bottom-margin-mm'], '25mm');
+
+      const resolvedBranch2 = await taxPrint.getResolvedSettings(t.tenantId, branch2Id);
+      const resolvedMain = await taxPrint.getResolvedSettings(t.tenantId, t.branchId);
+      assert.equal(resolvedBranch2.printLayout.source, 'BRANCH_OVERRIDE');
+      assert.equal(resolvedBranch2.printLayout.letterheadTopMarginMm, 42);
+      assert.equal(resolvedMain.printLayout.source, 'TENANT_DEFAULT');
+      assert.equal(resolvedMain.printLayout.letterheadTopMarginMm, 38);
+      assert.equal(resolvedMain.taxProfile.taxIdentifier, '301234567');
+    } finally {
+      await dbService.onModuleDestroy();
+    }
+  });
+
+  test('US-P0-002 / FR-PLAT-03: Live seat & feature-flag upgrade refreshes Redis entitlement cache immediately without relogin', async () => {
+    const dbService = new DatabaseService();
+    const entitlementCache = new EntitlementCacheService(dbService);
+
+    try {
+      const t = await provisionTenant('liveupg', 5);
+      const v1 = await entitlementCache.getEntitlements(t.tenantId);
+      assert.ok(v1);
+      assert.equal(v1.licenseVersion, 1);
+      assert.equal(v1.maxActiveUsers, 5);
+      assert.equal(Boolean(v1.featureFlags.FEAT_EXTERNAL_LAB_PORTAL), false);
+
+      // Simulate live platform upgrade to 7 seats + FEAT_EXTERNAL_LAB_PORTAL enabled
+      await adminPool.query(
+        `UPDATE tenant_licenses
+            SET license_version = 2,
+                max_active_users = 7,
+                feature_flags = feature_flags || '{"FEAT_EXTERNAL_LAB_PORTAL": true}'::jsonb
+          WHERE tenant_id = $1`,
+        [t.tenantId],
+      );
+      await entitlementCache.invalidate(t.tenantId, 2);
+
+      const v2 = await entitlementCache.getEntitlements(t.tenantId);
+      assert.ok(v2);
+      assert.equal(v2.licenseVersion, 2);
+      assert.equal(v2.maxActiveUsers, 7);
+      assert.equal(v2.featureFlags.FEAT_EXTERNAL_LAB_PORTAL, true);
+    } finally {
+      await entitlementCache.onModuleDestroy();
+      await dbService.onModuleDestroy();
+    }
+  });
+
+  test('P1 fixes (Quota Concurrency + Server Offline Leases & Sync Replay): Concurrent SMS/storage commits cannot exceed quota, and server-signed leases & idempotent replay enforce attribution', async () => {
+    const dbService = new DatabaseService();
+    const auditService = new AuditService();
+    const usageService = new UsageMeterService(dbService, auditService);
+    const offlineSync = new OfflineSyncService(dbService, new IdempotencyService(), auditService);
+
+    try {
+      const t = await provisionTenant('quota-sync', 5);
+      // Set exact SMS quota = 3 segments so concurrent reserve+commit bursts of 8 callers can allow AT MOST 3 winners
+      await adminPool.query('UPDATE tenant_licenses SET monthly_sms_credits = 3 WHERE tenant_id = $1', [t.tenantId]);
+
+      const smsBurst = await Promise.allSettled(
+        Array.from({ length: 8 }, async (_, i) => {
+          const r = await usageService.reserveSmsCredits({
+            tenantId: t.tenantId,
+            channel: 'SMS',
+            messageBody: `OTP code ${100000 + i}`,
+            priorityClass: 'CRITICAL_OTP',
+            idempotencyKey: `race-sms-${i}-${crypto.randomUUID()}`,
+            requestId: `req-sms-race-${i}`,
+          });
+          await usageService.commitSmsReservation({
+            tenantId: t.tenantId,
+            reservationId: r.reservationId,
+            providerMessageRef: `provider-${i}`,
+            billingPeriod: r.billingPeriod,
+          });
+          return r;
+        }),
+      );
+      const winners = smsBurst.filter((r) => r.status === 'fulfilled');
+      const denied = smsBurst.filter((r) => r.status === 'rejected');
+      assert.equal(winners.length, 3, 'Concurrent SMS reserve+commit must allow at most 3 winners for quota=3');
+      assert.equal(denied.length, 5);
+      const summary = await usageService.getTenantUsageSummary(t.tenantId);
+      assert.equal(summary.sms.usedSegments, 3, 'Committed SMS usage must never exceed quota under concurrency');
+
+      // Server-issued workstation binding, signed offline lease & real idempotent command replay
+      const { staffAccId, staffMemId } = await withTenant(runtimePool, t.tenantId, async (c) => {
+        const acc = crypto.randomUUID();
+        const mem = crypto.randomUUID();
+        await c.query(
+          'INSERT INTO staff_accounts (id, tenant_id, email, full_name, password_hash) VALUES ($1,$2,$3,$4,$5)',
+          [acc, t.tenantId, 'doc@offline.np', 'Dr Offline', 'argon2id$stub'],
+        );
+        await c.query(
+          'INSERT INTO staff_memberships (id, tenant_id, staff_account_id, is_active) VALUES ($1,$2,$3,TRUE)',
+          [mem, t.tenantId, acc],
+        );
+        await c.query(
+          "INSERT INTO membership_roles (tenant_id, membership_id, role) VALUES ($1,$2,'CLINIC_OWNER_ADMIN')",
+          [t.tenantId, mem],
+        );
+        return { staffAccId: acc, staffMemId: mem };
+      });
+
+      const bound = await offlineSync.bindWorkstationDevice({
+        tenantId: t.tenantId,
+        branchId: t.branchId,
+        deviceName: 'Chair 1 iPad',
+        boundById: staffAccId,
+        requestId: 'req-bind-dev',
+      });
+      assert.ok(bound.deviceCredential.length >= 32, 'bindWorkstationDevice must issue one-time workstation credential');
+      assert.equal(bound.leasePublicKeyJwk.kty, 'EC');
+      assert.equal(bound.leasePublicKeyJwk.crv, 'P-256');
+
+      // Proof-of-possession check: knowing deviceId alone without workstation credential MUST fail with 403
+      await assert.rejects(
+        offlineSync.issueOfflineLease({
+          tenantId: t.tenantId,
+          actorId: staffAccId,
+          membershipId: staffMemId,
+          actorRole: 'CLINIC_OWNER_ADMIN',
+          branchId: t.branchId,
+          deviceId: bound.deviceId,
+          deviceCredential: '',
+          ttlHours: 8,
+          requestId: 'req-lease-no-cred',
+        }),
+        (err) => err?.getStatus?.() === 403 && err?.getResponse?.()?.code === 'WORKSTATION_CREDENTIAL_REQUIRED',
+      );
+      await assert.rejects(
+        offlineSync.issueOfflineLease({
+          tenantId: t.tenantId,
+          actorId: staffAccId,
+          membershipId: staffMemId,
+          actorRole: 'CLINIC_OWNER_ADMIN',
+          branchId: t.branchId,
+          deviceId: bound.deviceId,
+          deviceCredential: 'wrong-workstation-credential-0123456789abcdef',
+          ttlHours: 8,
+          requestId: 'req-lease-wrong-cred',
+        }),
+        (err) => err?.getStatus?.() === 403 && err?.getResponse?.()?.code === 'WORKSTATION_CREDENTIAL_INVALID',
+      );
+
+      // Valid workstation credential issues ES256-signed lease verified against server public key
+      const lease = await offlineSync.issueOfflineLease({
+        tenantId: t.tenantId,
+        actorId: staffAccId,
+        membershipId: staffMemId,
+        actorRole: 'CLINIC_OWNER_ADMIN',
+        branchId: t.branchId,
+        deviceId: bound.deviceId,
+        deviceCredential: bound.deviceCredential,
+        ttlHours: 8,
+        requestId: 'req-issue-lease',
+      });
+      const serverKeys = loadLeaseKeypair();
+      assert.equal(verifyOfflineLeaseSignature(lease, serverKeys.publicKey), true);
+
+      const mutUuid1 = crypto.randomUUID();
+      const cmdPayload1 = {
+        mutationUuid: mutUuid1,
+        branchId: t.branchId,
+        deviceId: bound.deviceId,
+        originalAuthorId: staffAccId,
+        entityType: 'ENCOUNTER_DRAFT',
+        entityId: 'enc-101',
+        baseVersion: 0,
+        operation: 'SAVE_UNSIGNED_ENCOUNTER_DRAFT',
+        schemaVersion: 1,
+        payloadJson: JSON.stringify({ note: 'BP 120/80 — molar #46 sensitivity' }),
+        observedAtLocalIso: new Date().toISOString(),
+      };
+
+      // Forged lease signature on replay MUST fail with 403 OFFLINE_LEASE_SIGNATURE_INVALID
+      await assert.rejects(
+        offlineSync.replayOfflineCommand({
+          tenantId: t.tenantId,
+          currentActorId: staffAccId,
+          actorRole: 'CLINIC_OWNER_ADMIN',
+          idempotencyKey: mutUuid1,
+          lease: {
+            leaseId: lease.leaseId,
+            serverSignature: Buffer.alloc(64, 0xcd).toString('base64url'),
+          },
+          command: cmdPayload1,
+          requestId: 'req-replay-forged-lease',
+        }),
+        (err) => err?.getStatus?.() === 403 && err?.getResponse?.()?.code === 'OFFLINE_LEASE_SIGNATURE_INVALID',
+      );
+
+      // Real replay -> persists payload_json into `offline_drafts` with authoritative serverVersion=1
+      const firstAck = await offlineSync.replayOfflineCommand({
+        tenantId: t.tenantId,
+        currentActorId: staffAccId,
+        actorRole: 'CLINIC_OWNER_ADMIN',
+        idempotencyKey: mutUuid1,
+        lease: { leaseId: lease.leaseId, serverSignature: lease.serverSignature },
+        command: cmdPayload1,
+        requestId: 'req-replay-1',
+      });
+      assert.equal(firstAck.status, 'APPLIED');
+      assert.equal(firstAck.serverVersion, 1);
+
+      const persistedV1 = await offlineSync.getPersistedDraft(t.tenantId, 'ENCOUNTER_DRAFT', 'enc-101');
+      assert.ok(persistedV1, 'Clinical draft must be persisted in PostgreSQL offline_drafts');
+      assert.equal(persistedV1.serverVersion, 1);
+      assert.equal(persistedV1.payload.note, 'BP 120/80 — molar #46 sensitivity');
+
+      // Duplicate replay with same mutationUuid -> ALREADY_APPLIED without mutating serverVersion
+      const repeatAck = await offlineSync.replayOfflineCommand({
+        tenantId: t.tenantId,
+        currentActorId: staffAccId,
+        actorRole: 'CLINIC_OWNER_ADMIN',
+        idempotencyKey: mutUuid1,
+        lease: { leaseId: lease.leaseId, serverSignature: lease.serverSignature },
+        command: cmdPayload1,
+        requestId: 'req-replay-2',
+      });
+      assert.equal(repeatAck.status, 'ALREADY_APPLIED');
+      assert.equal(repeatAck.serverVersion, 1);
+
+      // Second edit targeting baseVersion=1 -> updates payload_json and advances serverVersion=2
+      const mutUuid2 = crypto.randomUUID();
+      const updateAck = await offlineSync.replayOfflineCommand({
+        tenantId: t.tenantId,
+        currentActorId: staffAccId,
+        actorRole: 'CLINIC_OWNER_ADMIN',
+        idempotencyKey: mutUuid2,
+        lease: { leaseId: lease.leaseId, serverSignature: lease.serverSignature },
+        command: {
+          ...cmdPayload1,
+          mutationUuid: mutUuid2,
+          baseVersion: 1,
+          payloadJson: JSON.stringify({ note: 'BP 120/80 — composite restoration planned' }),
+        },
+        requestId: 'req-replay-3',
+      });
+      assert.equal(updateAck.status, 'APPLIED');
+      assert.equal(updateAck.serverVersion, 2);
+
+      // Stale edit targeting baseVersion=0 -> CONFLICT (serverVersion=2) and v2 payload stays intact
+      const mutUuidStale = crypto.randomUUID();
+      const conflictAck = await offlineSync.replayOfflineCommand({
+        tenantId: t.tenantId,
+        currentActorId: staffAccId,
+        actorRole: 'CLINIC_OWNER_ADMIN',
+        idempotencyKey: mutUuidStale,
+        lease: { leaseId: lease.leaseId, serverSignature: lease.serverSignature },
+        command: {
+          ...cmdPayload1,
+          mutationUuid: mutUuidStale,
+          baseVersion: 0,
+          payloadJson: JSON.stringify({ note: 'Stale overwrite attempt' }),
+        },
+        requestId: 'req-replay-stale',
+      });
+      assert.equal(conflictAck.status, 'CONFLICT');
+      assert.equal(conflictAck.serverVersion, 2);
+      const persistedV2 = await offlineSync.getPersistedDraft(t.tenantId, 'ENCOUNTER_DRAFT', 'enc-101');
+      assert.equal(persistedV2.serverVersion, 2);
+      assert.equal(persistedV2.payload.note, 'BP 120/80 — composite restoration planned');
+
+      // Different clinician -> REVIEW_REQUIRED
+      const wrongActorAck = await offlineSync.replayOfflineCommand({
+        tenantId: t.tenantId,
+        currentActorId: crypto.randomUUID(),
+        actorRole: 'DENTIST_SPECIALIST',
+        idempotencyKey: mutUuid1,
+        lease: { leaseId: lease.leaseId, serverSignature: lease.serverSignature },
+        command: cmdPayload1,
+        requestId: 'req-replay-wrong-actor',
+      });
+      assert.equal(wrongActorAck.status, 'REVIEW_REQUIRED');
+
+      // Online-only op -> 403 ONLINE_ONLY_OPERATION
+      await assert.rejects(
+        offlineSync.replayOfflineCommand({
+          tenantId: t.tenantId,
+          currentActorId: staffAccId,
+          actorRole: 'CLINIC_OWNER_ADMIN',
+          idempotencyKey: mutUuid1,
+          lease: { leaseId: lease.leaseId, serverSignature: lease.serverSignature },
+          command: { ...cmdPayload1, operation: 'FINALIZE_INVOICE' },
+          requestId: 'req-replay-online-only',
+        }),
+        (err) => err?.getStatus?.() === 403 && err?.getResponse?.()?.code === 'ONLINE_ONLY_OPERATION',
+      );
+
+      // Revoking lease immediately blocks subsequent replay with 403 OFFLINE_LEASE_REVOKED
+      await withTenant(runtimePool, t.tenantId, (c) =>
+        c.query('UPDATE offline_leases SET revoked_at_utc = now() WHERE tenant_id = $1 AND id = $2', [
+          t.tenantId,
+          lease.leaseId,
+        ]),
+      );
+      const mutUuidRevoked = crypto.randomUUID();
+      await assert.rejects(
+        offlineSync.replayOfflineCommand({
+          tenantId: t.tenantId,
+          currentActorId: staffAccId,
+          actorRole: 'CLINIC_OWNER_ADMIN',
+          idempotencyKey: mutUuidRevoked,
+          lease: { leaseId: lease.leaseId, serverSignature: lease.serverSignature },
+          command: { ...cmdPayload1, mutationUuid: mutUuidRevoked, baseVersion: 2 },
+          requestId: 'req-replay-revoked-lease',
+        }),
+        (err) => err?.getStatus?.() === 403 && err?.getResponse?.()?.code === 'OFFLINE_LEASE_REVOKED',
       );
     } finally {
       await dbService.onModuleDestroy();

@@ -2,63 +2,69 @@
  * DPMS V4.1 Deterministic Bikram Sambat (BS) <-> Gregorian (AD) Calendar Engine.
  * Isomorphic (zero Node-only imports): runs identically in NestJS API, BullMQ workers, and React PWA.
  *
- * Implements FR-PLAT-04 & INTEGRATIONS.md §4:
+ * Implements FR-PLAT-04, US-P0-010 & INTEGRATIONS.md §4:
  * - Date-only LocalDate ("YYYY-MM-DD") values (never midnight UTC for DOB/holidays/business dates).
- * - Explicit dataset version, provenance, checksum, and supported bounds.
+ * - Explicit dataset version, license, provenance, checksum, provisional threshold, and supported bounds.
  * - Fails explicitly with UnsupportedBsDateError outside supported range rather than inventing dates.
  * - Clinic business date derived in Asia/Kathmandu (UTC+05:45).
- *
- * GATE NOTICE (D11): This initial R0 table covers BS 2070–2090 (AD 2013-04-14 to 2034-04-13)
- * and is tagged PROVISIONAL_DEV_PENDING_D11 until an authoritative licensed dataset covering
- * the full D11-approved range (e.g., BS 1970–2100) is certified.
  */
+
+import {
+  ANCHOR_AD_DAY,
+  ANCHOR_AD_MONTH,
+  ANCHOR_AD_YEAR,
+  ANCHOR_BS_YEAR,
+  BS_MONTH_DAYS,
+  BsMonthLengths,
+  PROVISIONAL_FROM_BS_YEAR,
+} from './bs-table';
+
+export type { BsMonthLengths };
+export { BS_MONTH_DAYS, PROVISIONAL_FROM_BS_YEAR };
 
 export const CLINIC_TIMEZONE = 'Asia/Kathmandu' as const;
 const NEPAL_OFFSET_MINUTES = 5 * 60 + 45; // UTC+05:45 (Nepal does not observe DST)
 
-export type BsMonthLengths = readonly [
-  number, number, number, number, number, number,
-  number, number, number, number, number, number,
-];
+export const BS_MONTH_NAMES_EN = Object.freeze([
+  'Baisakh',
+  'Jestha',
+  'Ashadh',
+  'Shrawan',
+  'Bhadra',
+  'Ashwin',
+  'Kartik',
+  'Mangsir',
+  'Poush',
+  'Magh',
+  'Falgun',
+  'Chaitra',
+] as const);
 
-/**
- * Anchor: BS 2070-01-01 === AD 2013-04-14.
- */
-const ANCHOR_BS_YEAR = 2070;
-const ANCHOR_AD_EPOCH_DAY = adToEpochDay(2013, 4, 14);
+export const BS_MONTH_NAMES_NE = Object.freeze([
+  'बैशाख',
+  'जेठ',
+  'असार',
+  'श्रावण',
+  'भदौ',
+  'असोज',
+  'कार्तिक',
+  'मंसिर',
+  'पुष',
+  'माघ',
+  'फाल्गुन',
+  'चैत्र',
+] as const);
 
-const BS_MONTH_DAYS: Readonly<Record<number, BsMonthLengths>> = Object.freeze({
-  2070: [31, 31, 31, 32, 31, 31, 29, 30, 30, 29, 30, 30],
-  2071: [31, 31, 32, 31, 31, 31, 30, 29, 30, 29, 30, 30],
-  2072: [31, 32, 31, 32, 31, 30, 30, 29, 30, 29, 30, 30],
-  2073: [31, 32, 31, 32, 31, 30, 30, 30, 29, 29, 30, 31],
-  2074: [31, 31, 31, 32, 31, 31, 30, 29, 30, 29, 30, 30],
-  2075: [31, 31, 32, 31, 31, 31, 30, 29, 30, 29, 30, 30],
-  2076: [31, 32, 31, 32, 31, 30, 30, 30, 29, 29, 30, 30],
-  2077: [31, 32, 31, 32, 31, 30, 30, 30, 29, 30, 29, 31],
-  2078: [31, 31, 31, 32, 31, 31, 30, 29, 30, 29, 30, 30],
-  2079: [31, 31, 32, 31, 31, 31, 30, 29, 30, 29, 30, 30],
-  2080: [31, 32, 31, 32, 31, 30, 30, 30, 29, 29, 30, 30],
-  2081: [31, 32, 31, 32, 31, 30, 30, 30, 29, 30, 29, 31],
-  2082: [31, 31, 32, 31, 31, 31, 30, 29, 30, 29, 30, 30],
-  2083: [31, 31, 32, 31, 31, 31, 30, 29, 30, 29, 30, 30],
-  2084: [31, 32, 31, 32, 31, 30, 30, 30, 29, 29, 30, 30],
-  2085: [31, 32, 31, 32, 31, 30, 30, 30, 29, 30, 29, 31],
-  2086: [31, 31, 32, 31, 31, 31, 30, 29, 30, 29, 30, 30],
-  2087: [31, 31, 32, 31, 31, 31, 30, 29, 30, 29, 30, 30],
-  2088: [31, 32, 31, 32, 31, 30, 30, 30, 29, 29, 30, 30],
-  2089: [31, 32, 31, 32, 31, 30, 30, 30, 29, 30, 29, 31],
-  2090: [31, 31, 32, 31, 31, 31, 30, 29, 30, 29, 30, 30],
-});
+const ANCHOR_AD_EPOCH_DAY = adToEpochDay(ANCHOR_AD_YEAR, ANCHOR_AD_MONTH, ANCHOR_AD_DAY);
 
 const SUPPORTED_BS_YEARS = Object.keys(BS_MONTH_DAYS)
   .map(Number)
   .sort((a, b) => a - b);
 
-const MIN_BS_YEAR = SUPPORTED_BS_YEARS[0];
-const MAX_BS_YEAR = SUPPORTED_BS_YEARS[SUPPORTED_BS_YEARS.length - 1];
+export const MIN_BS_YEAR = SUPPORTED_BS_YEARS[0];
+export const MAX_BS_YEAR = SUPPORTED_BS_YEARS[SUPPORTED_BS_YEARS.length - 1];
 
-// Precompute epoch-day start for each supported BS year for O(1) lookup.
+// Precompute epoch-day start for each supported BS year for O(log N) binary-search lookup.
 const BS_YEAR_START_EPOCH: Record<number, number> = {};
 let runningEpoch = ANCHOR_AD_EPOCH_DAY;
 for (const yr of SUPPORTED_BS_YEARS) {
@@ -66,6 +72,7 @@ for (const yr of SUPPORTED_BS_YEARS) {
   runningEpoch += BS_MONTH_DAYS[yr].reduce((acc, d) => acc + d, 0);
 }
 const MAX_AD_EPOCH_DAY = runningEpoch - 1;
+const TOTAL_SUPPORTED_DAYS = runningEpoch - ANCHOR_AD_EPOCH_DAY;
 
 export const BS_DATASET_CANONICAL_PAYLOAD = JSON.stringify({
   anchorBs: ANCHOR_BS_YEAR,
@@ -88,21 +95,28 @@ function fnv1aHex64(input: string): string {
 
 export interface BsDatasetMetadata {
   datasetVersion: string;
+  license: string;
   provenance: string;
+  provisionalFromBsYear: number;
   minBsDate: string;
   maxBsDate: string;
   minAdDate: string;
   maxAdDate: string;
+  totalSupportedDays: number;
   checksum: string;
 }
 
 export const BS_DATASET_METADATA: BsDatasetMetadata = Object.freeze({
-  datasetVersion: '0.1.0-r0-provisional',
-  provenance: 'PROVISIONAL_DEV_PENDING_D11_AUTHORITATIVE_SOURCE',
+  datasetVersion: '1.0.0-bs1975-2100',
+  license: 'ISC / MIT cross-verified (ad-bs-converter@0.6.0 & nepali-date-converter@3.4.2)',
+  provenance:
+    'BS 1975-2090 cross-verified against ad-bs-converter@0.6.0 (ISC) & nepali-date-converter@3.4.2 (MIT); BS 2091-2100 provisional pending Nepal Panchanga Nirnayak Samiti publication (D11)',
+  provisionalFromBsYear: PROVISIONAL_FROM_BS_YEAR,
   minBsDate: `${MIN_BS_YEAR}-01-01`,
   maxBsDate: `${MAX_BS_YEAR}-12-${String(BS_MONTH_DAYS[MAX_BS_YEAR][11]).padStart(2, '0')}`,
   minAdDate: epochDayToAdString(ANCHOR_AD_EPOCH_DAY),
   maxAdDate: epochDayToAdString(MAX_AD_EPOCH_DAY),
+  totalSupportedDays: TOTAL_SUPPORTED_DAYS,
   checksum: fnv1aHex64(BS_DATASET_CANONICAL_PAYLOAD),
 });
 
@@ -117,7 +131,7 @@ export class UnsupportedBsDateError extends RangeError {
 export interface DateParts {
   year: number;
   month: number; // 1..12
-  day: number;   // 1..32
+  day: number; // 1..32
 }
 
 export function formatLocalDate(parts: DateParts): string {
@@ -206,15 +220,18 @@ export function adToBs(adDate: string): string {
       `Gregorian date ${adDate} is outside supported range ${BS_DATASET_METADATA.minAdDate}..${BS_DATASET_METADATA.maxAdDate}.`,
     );
   }
-  // Binary search or linear scan over supported years
-  let bsYear = MIN_BS_YEAR;
-  for (const yr of SUPPORTED_BS_YEARS) {
-    if (BS_YEAR_START_EPOCH[yr] <= epochDay) {
-      bsYear = yr;
+  // Binary search for the largest supported BS year whose start epoch <= epochDay
+  let lo = 0;
+  let hi = SUPPORTED_BS_YEARS.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (BS_YEAR_START_EPOCH[SUPPORTED_BS_YEARS[mid]] <= epochDay) {
+      lo = mid;
     } else {
-      break;
+      hi = mid - 1;
     }
   }
+  const bsYear = SUPPORTED_BS_YEARS[lo];
   let remaining = epochDay - BS_YEAR_START_EPOCH[bsYear];
   const row = BS_MONTH_DAYS[bsYear];
   for (let m = 0; m < 12; m += 1) {
@@ -245,11 +262,73 @@ export function getClinicBusinessDateAd(utcInstant: Date): string {
  * Example: BS 2083-03-31 -> "2082-83"; BS 2083-04-01 -> "2083-84".
  */
 export function getNepalFiscalYearBs(bsDate: string): string {
-  const { year, month } = parseLocalDate(bsDate);
-  getBsMonthLength(year, month); // validate year/month
+  const { year, month, day } = parseLocalDate(bsDate);
+  const maxDay = getBsMonthLength(year, month);
+  if (day < 1 || day > maxDay) {
+    throw new UnsupportedBsDateError(`Invalid BS date ${bsDate}: month ${month} of BS ${year} has ${maxDay} days.`);
+  }
   const startYear = month >= 4 ? year : year - 1;
   const endShort = String((startYear + 1) % 100).padStart(2, '0');
   return `${startYear}-${endShort}`;
+}
+
+/**
+ * Returns true if the BS date is Baisakh 1 (Nepali New Year rollover).
+ */
+export function isBaisakhFirst(bsDate: string): boolean {
+  const { year, month, day } = parseLocalDate(bsDate);
+  getBsMonthLength(year, month);
+  return month === 1 && day === 1;
+}
+
+/**
+ * Computes exact date-only age from DOB (YYYY-MM-DD AD) as of a reference business date (YYYY-MM-DD AD).
+ */
+export function computeAgeFromDobAd(
+  dobAd: string,
+  asOfAd: string,
+): { years: number; months: number; days: number } {
+  const dob = parseLocalDate(dobAd);
+  const ref = parseLocalDate(asOfAd);
+  const dobEpoch = adToEpochDay(dob.year, dob.month, dob.day);
+  const refEpoch = adToEpochDay(ref.year, ref.month, ref.day);
+  if (refEpoch < dobEpoch) {
+    throw new UnsupportedBsDateError(`Reference date ${asOfAd} precedes DOB ${dobAd}.`);
+  }
+
+  let years = ref.year - dob.year;
+  let months = ref.month - dob.month;
+  let days = ref.day - dob.day;
+
+  if (days < 0) {
+    months -= 1;
+    const prevMonthYear = ref.month === 1 ? ref.year - 1 : ref.year;
+    const prevMonth = ref.month === 1 ? 12 : ref.month - 1;
+    days += gregorianDaysInMonth(prevMonthYear, prevMonth);
+  }
+  if (months < 0) {
+    years -= 1;
+    months += 12;
+  }
+  return { years, months, days };
+}
+
+/**
+ * Formats a dual BS/AD display label honoring the tenant's primary calendar mode.
+ */
+export function formatDualDate(
+  adDate: string,
+  primaryMode: 'BS_PRIMARY_DUAL' | 'AD_PRIMARY_DUAL' = 'BS_PRIMARY_DUAL',
+): { primary: string; secondary: string; bsDate: string; adDate: string; bsMonthNameEn: string; bsMonthNameNe: string } {
+  const bsDate = adToBs(adDate);
+  const { month, day, year } = parseLocalDate(bsDate);
+  const bsMonthNameEn = BS_MONTH_NAMES_EN[month - 1];
+  const bsMonthNameNe = BS_MONTH_NAMES_NE[month - 1];
+  const bsLabel = `${year} ${bsMonthNameEn} ${day} BS (${bsDate})`;
+  const adLabel = `${adDate} AD`;
+  return primaryMode === 'BS_PRIMARY_DUAL'
+    ? { primary: bsLabel, secondary: adLabel, bsDate, adDate, bsMonthNameEn, bsMonthNameNe }
+    : { primary: adLabel, secondary: bsLabel, bsDate, adDate, bsMonthNameEn, bsMonthNameNe };
 }
 
 /**
@@ -262,6 +341,11 @@ export function addMonthsWithClamp(
   calendar: 'BS' | 'AD',
 ): { resultDate: string; clamped: boolean; calendar: 'BS' | 'AD' } {
   const { year, month, day } = parseLocalDate(dateStr);
+  const sourceMax =
+    calendar === 'BS' ? getBsMonthLength(year, month) : gregorianDaysInMonth(year, month);
+  if (day < 1 || day > sourceMax) {
+    throw new UnsupportedBsDateError(`Invalid ${calendar} date ${dateStr}.`);
+  }
   const totalMonths = year * 12 + (month - 1) + monthsToAdd;
   const targetYear = Math.floor(totalMonths / 12);
   const targetMonth = (totalMonths % 12) + 1;
