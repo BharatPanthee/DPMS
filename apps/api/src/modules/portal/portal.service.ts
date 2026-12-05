@@ -7,6 +7,7 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import { createHmac, randomInt, randomUUID, timingSafeEqual } from 'node:crypto';
+import { getClinicBusinessDateAd } from '@dpms/bs-calendar';
 import { evaluateEntitlement } from '@dpms/shared';
 import { EntitlementCacheService } from '../../common/cache/entitlement-cache.service';
 import { DatabaseService } from '../../common/db/database.service';
@@ -29,7 +30,7 @@ import {
   computePatientAgeSummary,
   normalizeNepalPhone,
 } from '../patients/patient-search.util';
-import { UsageMeterService } from '../usage/usage-meter.service';
+import { UsageMeterService, computeQuotaWarning } from '../usage/usage-meter.service';
 
 export type PortalChannel = 'SMS' | 'EMAIL';
 export type PortalGrantBasis = 'SELF' | 'GUARDIAN' | 'DELEGATE';
@@ -59,6 +60,7 @@ const ALLOWED_ASSET_MIME_EXT: Record<string, string> = {
   'image/webp': 'webp',
 };
 const MAX_PATIENT_ASSET_BYTES = 10 * 1024 * 1024; // 10 MB
+const BYTES_PER_GB = 1024 * 1024 * 1024;
 
 export function buildAuthorizedPatientAssetPrefix(
   tenantId: string,
@@ -307,9 +309,42 @@ export class PatientPortalService {
     });
   }
 
+  private async getStorageQuotaBytes(tenantId: string): Promise<number> {
+    return this.db.withPlatformTransaction(async (client) => {
+      const res = await client.query(
+        'SELECT storage_quota_gb FROM tenant_licenses WHERE tenant_id = $1',
+        [tenantId],
+      );
+      if (res.rowCount === 0) {
+        throw new ForbiddenException({
+          code: 'LICENSE_MISSING',
+          message: 'Tenant license record is missing; uploads are denied.',
+        });
+      }
+      return Number(res.rows[0].storage_quota_gb) * BYTES_PER_GB;
+    });
+  }
+
+  private async releaseStorageReservation(tenantId: string, reservationId: string): Promise<void> {
+    await this.db
+      .withTenantTransaction(tenantId, async (client) => {
+        await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
+          `dpms:storage_quota:${tenantId}`,
+        ]);
+        await client.query(
+          `UPDATE usage_reservations
+              SET status = 'RELEASED'
+            WHERE tenant_id = $1 AND id = $2 AND meter_type = 'STORAGE_BYTES' AND status = 'RESERVED'`,
+          [tenantId, reservationId],
+        );
+      })
+      .catch(() => {});
+  }
+
   /**
    * Registers a server-owned patient asset under an opaque tenant/branch/patient-scoped storage key
-   * (FR-CLI-05 / SECURITY-AND-OFFLINE.md §8). Callers can NEVER supply arbitrary storage keys.
+   * with atomic `STORAGE_BYTES` quota reservation, usage accounting, and failure cleanup
+   * (FR-PLAT-01 / FR-CLI-05 / SECURITY-AND-OFFLINE.md §8). Callers can NEVER supply arbitrary storage keys.
    */
   async uploadPatientAsset(params: {
     tenantId: string;
@@ -336,7 +371,16 @@ export class PatientPortalService {
       });
     }
 
-    const patientBranchId = await this.db.withTenantTransaction(params.tenantId, async (client) => {
+    const quotaBytes = await this.getStorageQuotaBytes(params.tenantId);
+    const assetId = randomUUID();
+    const reservationKey = `patient-asset:${assetId}`;
+
+    // Step 1: Atomically validate patient/branch AND reserve STORAGE_BYTES quota under shared tenant storage lock
+    const reserved = await this.db.withTenantTransaction(params.tenantId, async (client) => {
+      await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
+        `dpms:storage_quota:${params.tenantId}`,
+      ]);
+
       const pRes = await client.query(
         'SELECT id, branch_id FROM patients WHERE tenant_id = $1 AND id = $2',
         [params.tenantId, params.patientId],
@@ -346,64 +390,169 @@ export class PatientPortalService {
       }
       const branchId = pRes.rows[0].branch_id as string;
       assertBranchAllowed(params.actorBranchIds, branchId);
-      return branchId;
-    });
 
-    const assetId = randomUUID();
-    const objectKey = `${buildAuthorizedPatientAssetPrefix(params.tenantId, patientBranchId, params.patientId)}${assetId}.${ext}`;
-    const stored = await this.storage.putObject({
-      key: objectKey,
-      body: buf,
-      contentType: params.mimeType,
-    });
-
-    return this.db.withTenantTransaction(params.tenantId, async (client) => {
-      const ins = await client.query(
-        `INSERT INTO patient_assets (
-           id, tenant_id, branch_id, patient_id, object_key,
-           mime_type, size_bytes, sha256_hex, uploaded_by_staff_id
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-         RETURNING id, created_at_utc`,
-        [
-          assetId,
-          params.tenantId,
-          patientBranchId,
-          params.patientId,
-          stored.key,
-          params.mimeType,
-          stored.bytes,
-          stored.sha256Hex,
-          params.actorId,
-        ],
+      const usageSnapshot = await client.query(
+        `SELECT
+           (SELECT COALESCE(SUM(delta_quantity), 0)::bigint
+              FROM usage_events
+             WHERE tenant_id = $1 AND meter_type = 'STORAGE_BYTES') AS used_bytes,
+           (SELECT COALESCE(SUM(quantity), 0)::bigint
+              FROM usage_reservations
+             WHERE tenant_id = $1
+               AND meter_type = 'STORAGE_BYTES'
+               AND status = 'RESERVED'
+               AND expires_at_utc > now()) AS reserved_bytes`,
+        [params.tenantId],
       );
 
-      await this.audit.record(client, {
-        tenantId: params.tenantId,
-        branchId: patientBranchId,
-        actorId: params.actorId,
-        actorRole: params.actorRole,
-        requestId: params.requestId,
-        entityType: 'patient_asset',
-        entityId: assetId,
-        operation: 'UPLOAD_PATIENT_ASSET',
-        change: {
+      const committedBytes = Number(usageSnapshot.rows[0]?.used_bytes ?? 0);
+      const pendingReserved = Number(usageSnapshot.rows[0]?.reserved_bytes ?? 0);
+      const projectedBytes = committedBytes + pendingReserved + buf.length;
+
+      if (projectedBytes > quotaBytes) {
+        await this.audit.record(client, {
+          tenantId: params.tenantId,
+          branchId,
+          actorId: params.actorId,
+          actorRole: params.actorRole,
+          requestId: params.requestId,
+          entityType: 'patient_asset',
+          operation: 'UPLOAD_PATIENT_ASSET',
+          outcome: 'DENIED',
+          change: {
+            patientId: params.patientId,
+            reason: 'STORAGE_QUOTA_EXCEEDED',
+            projectedBytes,
+            quotaBytes,
+          },
+        });
+        return { allowed: false as const, projectedBytes };
+      }
+
+      const resIns = await client.query(
+        `INSERT INTO usage_reservations
+           (tenant_id, meter_type, quantity, idempotency_key, status, expires_at_utc)
+         VALUES ($1, 'STORAGE_BYTES', $2, $3, 'RESERVED', now() + interval '5 minutes')
+         RETURNING id`,
+        [params.tenantId, buf.length, reservationKey],
+      );
+
+      return {
+        allowed: true as const,
+        branchId,
+        reservationId: resIns.rows[0].id as string,
+      };
+    });
+
+    if (!reserved.allowed) {
+      throw new ForbiddenException({
+        code: 'STORAGE_QUOTA_EXCEEDED',
+        message: 'Tenant storage quota exceeded; upgrade plan or reclaim unused uploads.',
+        details: { projectedBytes: reserved.projectedBytes, quotaBytes },
+      });
+    }
+
+    const patientBranchId = reserved.branchId;
+    const objectKey = `${buildAuthorizedPatientAssetPrefix(params.tenantId, patientBranchId, params.patientId)}${assetId}.${ext}`;
+
+    // Step 2: Upload bytes to private object storage; release reservation immediately on failure
+    let stored: { key: string; bytes: number; sha256Hex: string };
+    try {
+      stored = await this.storage.putObject({
+        key: objectKey,
+        body: buf,
+        contentType: params.mimeType,
+      });
+    } catch (uploadErr) {
+      await this.releaseStorageReservation(params.tenantId, reserved.reservationId);
+      throw uploadErr;
+    }
+
+    // Step 3: Commit asset metadata, finalize storage reservation & record billable usage_events atomically
+    const billingPeriod = getClinicBusinessDateAd(new Date()).slice(0, 7);
+    try {
+      return await this.db.withTenantTransaction(params.tenantId, async (client) => {
+        await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
+          `dpms:storage_quota:${params.tenantId}`,
+        ]);
+
+        const ins = await client.query(
+          `INSERT INTO patient_assets (
+             id, tenant_id, branch_id, patient_id, object_key,
+             mime_type, size_bytes, sha256_hex, uploaded_by_staff_id
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+           RETURNING id, created_at_utc`,
+          [
+            assetId,
+            params.tenantId,
+            patientBranchId,
+            params.patientId,
+            stored.key,
+            params.mimeType,
+            stored.bytes,
+            stored.sha256Hex,
+            params.actorId,
+          ],
+        );
+
+        await client.query(
+          `UPDATE usage_reservations
+              SET status = 'COMMITTED'
+            WHERE tenant_id = $1 AND id = $2 AND meter_type = 'STORAGE_BYTES' AND status = 'RESERVED'`,
+          [params.tenantId, reserved.reservationId],
+        );
+
+        await client.query(
+          `INSERT INTO usage_events
+             (tenant_id, meter_type, delta_quantity, source_ref, billing_period)
+           VALUES ($1, 'STORAGE_BYTES', $2, $3, $4)`,
+          [params.tenantId, stored.bytes, stored.key, billingPeriod],
+        );
+
+        const totalRes = await client.query(
+          `SELECT COALESCE(SUM(delta_quantity), 0)::bigint AS used_bytes
+             FROM usage_events
+            WHERE tenant_id = $1 AND meter_type = 'STORAGE_BYTES'`,
+          [params.tenantId],
+        );
+        const storageUsedBytes = Math.max(0, Number(totalRes.rows[0]?.used_bytes ?? 0));
+        const { warning: storageWarning } = computeQuotaWarning(storageUsedBytes, quotaBytes);
+
+        await this.audit.record(client, {
+          tenantId: params.tenantId,
+          branchId: patientBranchId,
+          actorId: params.actorId,
+          actorRole: params.actorRole,
+          requestId: params.requestId,
+          entityType: 'patient_asset',
+          entityId: assetId,
+          operation: 'UPLOAD_PATIENT_ASSET',
+          change: {
+            patientId: params.patientId,
+            mimeType: params.mimeType,
+            sizeBytes: stored.bytes,
+            sha256Hex: stored.sha256Hex,
+            storageUsedBytes,
+          },
+        });
+
+        return {
+          assetId,
           patientId: params.patientId,
+          branchId: patientBranchId,
           mimeType: params.mimeType,
           sizeBytes: stored.bytes,
           sha256Hex: stored.sha256Hex,
-        },
+          storageUsedBytes,
+          storageWarning,
+          createdAtUtc: new Date(ins.rows[0].created_at_utc).toISOString(),
+        };
       });
-
-      return {
-        assetId,
-        patientId: params.patientId,
-        branchId: patientBranchId,
-        mimeType: params.mimeType,
-        sizeBytes: stored.bytes,
-        sha256Hex: stored.sha256Hex,
-        createdAtUtc: new Date(ins.rows[0].created_at_utc).toISOString(),
-      };
-    });
+    } catch (commitErr) {
+      await this.storage.deleteObject(stored.key).catch(() => undefined);
+      await this.releaseStorageReservation(params.tenantId, reserved.reservationId);
+      throw commitErr;
+    }
   }
 
   /**

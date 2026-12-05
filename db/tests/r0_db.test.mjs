@@ -3658,6 +3658,78 @@ if (!adminUrl || !runtimeUrl) {
         requestId: 'req-asset-minor-private-xray',
       });
 
+      // P1 fix (Storage Quota & Usage Accounting): All 4 uploads MUST be reflected in tenant STORAGE_BYTES usage
+      // with 0 leaked RESERVED rows!
+      const expectedStorageBytes =
+        adultAAsset.sizeBytes +
+        minorReceiptAsset.sizeBytes +
+        minorSharedXrayAsset.sizeBytes +
+        minorPrivateXrayAsset.sizeBytes;
+      const usageAfterAssets = await usageMeter.getTenantUsageSummary(t.tenantId);
+      assert.equal(usageAfterAssets.storage.usedBytes, expectedStorageBytes);
+      assert.equal(usageAfterAssets.storage.reservedBytes, 0);
+
+      // Exceeding licensed storage_quota_gb MUST fail closed with 403 STORAGE_QUOTA_EXCEEDED without changing usage
+      await adminPool.query(
+        'UPDATE tenant_licenses SET storage_quota_gb = 0.00 WHERE tenant_id = $1',
+        [t.tenantId],
+      );
+      try {
+        await assert.rejects(
+          portalService.uploadPatientAsset({
+            tenantId: t.tenantId,
+            patientId: adultA.patientId,
+            mimeType: 'application/pdf',
+            base64Content: samplePdfB64,
+            actorId,
+            actorRole: 'RECEPTIONIST',
+            requestId: 'req-asset-over-quota',
+          }),
+          (err) => err?.getStatus?.() === 403 && err?.getResponse?.()?.code === 'STORAGE_QUOTA_EXCEEDED',
+        );
+      } finally {
+        await adminPool.query(
+          'UPDATE tenant_licenses SET storage_quota_gb = 25.00 WHERE tenant_id = $1',
+          [t.tenantId],
+        );
+      }
+      const usageAfterQuotaDenial = await usageMeter.getTenantUsageSummary(t.tenantId);
+      assert.equal(usageAfterQuotaDenial.storage.usedBytes, expectedStorageBytes);
+      assert.equal(usageAfterQuotaDenial.storage.reservedBytes, 0);
+
+      // Failed storage putObject MUST immediately release its STORAGE_BYTES reservation cleanly
+      const origPutObject = storage.putObject.bind(storage);
+      storage.putObject = async () => {
+        throw new Error('SIMULATED_S3_OUTAGE');
+      };
+      try {
+        await assert.rejects(
+          portalService.uploadPatientAsset({
+            tenantId: t.tenantId,
+            patientId: adultA.patientId,
+            mimeType: 'application/pdf',
+            base64Content: samplePdfB64,
+            actorId,
+            actorRole: 'RECEPTIONIST',
+            requestId: 'req-asset-put-fail',
+          }),
+          /SIMULATED_S3_OUTAGE/,
+        );
+      } finally {
+        storage.putObject = origPutObject;
+      }
+      const usageAfterPutFailure = await usageMeter.getTenantUsageSummary(t.tenantId);
+      assert.equal(usageAfterPutFailure.storage.usedBytes, expectedStorageBytes);
+      assert.equal(usageAfterPutFailure.storage.reservedBytes, 0);
+      const releasedResCount = await withTenant(runtimePool, t.tenantId, (c) =>
+        c.query(
+          `SELECT COUNT(*)::int AS cnt FROM usage_reservations
+            WHERE tenant_id = $1 AND meter_type = 'STORAGE_BYTES' AND status = 'RELEASED'`,
+          [t.tenantId],
+        ),
+      );
+      assert.equal(releasedResCount.rows[0].cnt, 1, 'Failed putObject must mark reservation RELEASED');
+
       // Attempting to attach Adult A's asset to Minor's portal share MUST fail with 403 ASSET_OWNERSHIP_MISMATCH!
       await assert.rejects(
         portalService.publishSharedRecord({
@@ -3780,6 +3852,32 @@ if (!adminUrl || !runtimeUrl) {
       assert.equal(dl1.printCount, 1);
       assert.equal(dl1.watermarkLabel, 'ORIGINAL');
       assert.ok(dl1.signedUrl && dl1.signedUrlExpiresInSeconds <= 300);
+      // P2 fix (Local-Memory Patient Asset Downloads): Fresh URL must use /api/v1/portal/assets/object,
+      // verify against verifyLocalPatientAssetSignature, fail branding verifier, and resolve the stored PDF bytes!
+      assert.ok(dl1.signedUrl.startsWith('/api/v1/portal/assets/object?'));
+      const dl1Params = new URL(`http://localhost${dl1.signedUrl}`).searchParams;
+      assert.equal(
+        storage.verifyLocalPatientAssetSignature(
+          dl1Params.get('tid'),
+          dl1Params.get('key'),
+          Number(dl1Params.get('exp')),
+          dl1Params.get('sig'),
+        ),
+        true,
+        'Fresh patient-asset local signed URL must verify cleanly',
+      );
+      assert.equal(
+        storage.verifyLocalDownloadSignature(
+          dl1Params.get('tid'),
+          dl1Params.get('key'),
+          Number(dl1Params.get('exp')),
+          dl1Params.get('sig'),
+        ),
+        false,
+        'Branding signature verifier must remain strictly scoped to tenants/<id>/branding/',
+      );
+      const localObj = storage.getLocalObject(dl1Params.get('key'));
+      assert.ok(localObj && localObj.contentType === 'application/pdf' && localObj.body.length === minorReceiptAsset.sizeBytes);
 
       const dl2 = await portalService.downloadPortalDocument({
         tenantId: t.tenantId,

@@ -1046,3 +1046,70 @@ test('US-P1-006 & US-P1-010: Printable Wall QR Standee escapes HTML safely and p
   assert.equal(claims.sub, 'portal-acct-1');
   assert.equal(claims.mid, null);
 });
+
+test('P2 fix (Local-Memory Patient Asset Signed URLs): scoped /api/v1/portal/assets/object signature verifies cleanly without weakening branding checks', async () => {
+  const storage = new ObjectStorageService(loadObjectStorageConfig({ NODE_ENV: 'test' }));
+  assert.equal(storage.config.mode, 'local_memory');
+
+  const tenantA = randomUUID();
+  const tenantB = randomUUID();
+  const branchId = randomUUID();
+  const patientId = randomUUID();
+  const assetId = randomUUID();
+  const assetKey = `tenants/${tenantA}/branches/${branchId}/patients/${patientId}/assets/${assetId}.pdf`;
+  const brandingKey = `tenants/${tenantA}/branding/logo-1.png`;
+
+  await storage.putObject({
+    key: assetKey,
+    body: Buffer.from('%PDF-1.4\n%DPMS-UNIT-TEST\n'),
+    contentType: 'application/pdf',
+  });
+
+  // Patient asset signs with /api/v1/portal/assets/object and verifies ONLY on verifyLocalPatientAssetSignature
+  const assetSigned = storage.getPresignedDownloadUrl({ key: assetKey, expiresInSeconds: 180 });
+  assert.ok(assetSigned.url.startsWith('/api/v1/portal/assets/object?'));
+  const assetParams = new URL(`http://localhost${assetSigned.url}`).searchParams;
+  const tid = assetParams.get('tid')!;
+  const key = assetParams.get('key')!;
+  const exp = Number(assetParams.get('exp'));
+  const sig = assetParams.get('sig')!;
+
+  assert.equal(tid, tenantA);
+  assert.equal(key, assetKey);
+  assert.equal(storage.verifyLocalPatientAssetSignature(tid, key, exp, sig), true);
+  // Branding verifier MUST reject patient-asset signatures & keys
+  assert.equal(storage.verifyLocalDownloadSignature(tid, key, exp, sig), false);
+  // Cross-tenant, expired, tampered, and branding-key checks MUST fail closed
+  assert.equal(storage.verifyLocalPatientAssetSignature(tenantB, key, exp, sig), false);
+  assert.equal(storage.verifyLocalPatientAssetSignature(tid, key, exp, `${sig}x`), false);
+  assert.equal(storage.verifyLocalPatientAssetSignature(tid, key, exp, sig, exp * 1000 + 1000), false);
+  assert.equal(storage.verifyLocalPatientAssetSignature(tid, brandingKey, exp, sig), false);
+
+  // Branding logo still signs with /api/v1/tenant/branding/logo/object and is rejected by patient-asset verifier
+  const brandingSigned = storage.getPresignedDownloadUrl({ key: brandingKey, expiresInSeconds: 180 });
+  assert.ok(brandingSigned.url.startsWith('/api/v1/tenant/branding/logo/object?'));
+  const bParams = new URL(`http://localhost${brandingSigned.url}`).searchParams;
+  assert.equal(
+    storage.verifyLocalDownloadSignature(
+      bParams.get('tid')!,
+      bParams.get('key')!,
+      Number(bParams.get('exp')),
+      bParams.get('sig')!,
+    ),
+    true,
+  );
+  assert.equal(
+    storage.verifyLocalPatientAssetSignature(
+      bParams.get('tid')!,
+      bParams.get('key')!,
+      Number(bParams.get('exp')),
+      bParams.get('sig')!,
+    ),
+    false,
+  );
+
+  // deleteObject cleans up local object cleanly
+  assert.ok(storage.getLocalObject(assetKey));
+  await storage.deleteObject(assetKey);
+  assert.equal(storage.getLocalObject(assetKey), null);
+});

@@ -5,10 +5,14 @@ import {
   ForbiddenException,
   Get,
   HttpCode,
+  NotFoundException,
   Param,
   Post,
+  Query,
   Req,
+  Res,
 } from '@nestjs/common';
+import type { FastifyReply } from 'fastify';
 import { z } from 'zod';
 import {
   AuthenticatedRequest,
@@ -16,6 +20,7 @@ import {
   RequireFeature,
   RequireRoles,
 } from '../../common/guards/access-control.guard';
+import { ObjectStorageService } from '../../common/storage/object-storage.service';
 import {
   PatientPortalService,
   PortalChannel,
@@ -119,7 +124,43 @@ function extractClientIp(req: AuthenticatedRequest & { ip?: string }): string {
 
 @Controller()
 export class PatientPortalController {
-  constructor(private readonly portalService: PatientPortalService) {}
+  constructor(
+    private readonly portalService: PatientPortalService,
+    private readonly storage: ObjectStorageService,
+  ) {}
+
+  /**
+   * Scoped local-memory signed download endpoint for authorized patient assets
+   * (disabled in `s3` mode; strictly verifies tenantId, patient-asset key shape, HMAC scope, and expiry).
+   */
+  @Get('portal/assets/object')
+  async streamLocalPatientAsset(
+    @Query('tid') tid: string | undefined,
+    @Query('key') key: string | undefined,
+    @Query('exp') expRaw: string | undefined,
+    @Query('sig') sig: string | undefined,
+    @Res() reply: FastifyReply,
+  ) {
+    if (this.storage.config.mode !== 'local_memory') {
+      throw new NotFoundException({ code: 'LOCAL_OBJECT_ROUTE_DISABLED', message: 'Use S3 presigned URL.' });
+    }
+    if (!tid || !uuidSchema.safeParse(tid).success || !key || !expRaw || !sig) {
+      throw new ForbiddenException({ code: 'FORBIDDEN_OBJECT_ACCESS', message: 'Signed asset access denied.' });
+    }
+    if (!this.storage.verifyLocalPatientAssetSignature(tid, key, Number(expRaw), sig)) {
+      throw new ForbiddenException({ code: 'INVALID_OR_EXPIRED_SIGNATURE', message: 'Signed URL is invalid or expired.' });
+    }
+    const obj = this.storage.getLocalObject(key);
+    if (!obj) {
+      throw new NotFoundException({ code: 'OBJECT_NOT_FOUND', message: 'Patient asset object not found.' });
+    }
+    reply
+      .header('Content-Type', obj.contentType)
+      .header('Cache-Control', 'no-store')
+      .header('X-Content-Type-Options', 'nosniff')
+      .header('Content-Security-Policy', 'sandbox')
+      .send(obj.body);
+  }
 
   // =========================================================================
   // Public Passwordless OTP Endpoints (No Enumeration; Strict Rate Limits)
