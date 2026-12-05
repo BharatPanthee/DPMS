@@ -94,6 +94,7 @@ export function PlatformTenantSetupPage({ onNavigate }: PlatformTenantSetupPageP
   const [editReason, setEditReason] = useState('');
 
   const [busy, setBusy] = useState(false);
+  const [logoutFailed, setLogoutFailed] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -222,28 +223,48 @@ export function PlatformTenantSetupPage({ onNavigate }: PlatformTenantSetupPageP
     }
   };
 
+  const clearLocalPlatformSession = () => {
+    setPlatformToken(null);
+    setAdminIdentity(null);
+    setMfaVerified(false);
+    setMfaEnrollmentRequired(false);
+    setMfaPrompted(false);
+    setLogoutFailed(false);
+    setEnrollData(null);
+    setEnrollTotp('');
+    setRecoveryCodes(null);
+    setTenants([]);
+    setSelectedTenant(null);
+    setSelectedLicense(null);
+    setSelectedUsage(null);
+  };
+
   const handlePlatformSignOut = async () => {
+    if (!platformToken) {
+      clearLocalPlatformSession();
+      return;
+    }
     setBusy(true);
     setError(null);
+    setFeedback(null);
     try {
-      if (platformToken) {
-        await clinicApi.logoutSession(platformToken).catch(() => undefined);
-      }
-    } finally {
-      setPlatformToken(null);
-      setAdminIdentity(null);
-      setMfaVerified(false);
-      setMfaEnrollmentRequired(false);
-      setMfaPrompted(false);
-      setEnrollData(null);
-      setEnrollTotp('');
-      setRecoveryCodes(null);
-      setTenants([]);
-      setSelectedTenant(null);
-      setSelectedLicense(null);
-      setSelectedUsage(null);
-      setBusy(false);
+      await clinicApi.logoutSession(platformToken);
+      clearLocalPlatformSession();
       setFeedback('Signed out of Platform Control Plane and revoked server session.');
+    } catch (err) {
+      if (err instanceof ApiClientError && err.status === 401) {
+        clearLocalPlatformSession();
+        setFeedback('Server session was already expired or revoked; cleared local state.');
+        return;
+      }
+      setLogoutFailed(true);
+      setError(
+        err instanceof ApiClientError
+          ? `Sign-out failed (${err.code}: ${err.message}). Your server session and refresh cookie may still be active — retry sign-out.`
+          : 'Sign-out request failed. Your server session and refresh cookie may still be active — retry sign-out.',
+      );
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -362,9 +383,21 @@ export function PlatformTenantSetupPage({ onNavigate }: PlatformTenantSetupPageP
           </p>
         )}
         {error && (
-          <p className="dpms-alert dpms-alert-error" role="alert">
-            {error}
-          </p>
+          <div className="dpms-alert dpms-alert-error" role="alert">
+            <span>{error}</span>
+            {logoutFailed && platformToken && (
+              <div style={{ marginTop: 8 }}>
+                <button
+                  type="button"
+                  className="dpms-btn-secondary"
+                  disabled={busy}
+                  onClick={() => void handlePlatformSignOut()}
+                >
+                  {busy ? 'Retrying Sign Out…' : 'Retry Sign Out'}
+                </button>
+              </div>
+            )}
+          </div>
         )}
 
         {!platformToken ? (
