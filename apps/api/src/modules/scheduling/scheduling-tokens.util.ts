@@ -196,20 +196,19 @@ export function generateRecurringSlots(params: {
       const totalMonths = (baseBsMonth - 1) + i;
       const targetYear = baseBsYear + Math.floor(totalMonths / 12);
       const targetMonth = (totalMonths % 12) + 1;
-      // Clamp day to valid BS month length (try day down to 28)
+      // Preserve baseBsDay unless it exceeds the target BS month's length (clamp downward only if invalid)
       let adDateStr: string | null = null;
-      for (let d = baseBsDay; d >= 28; d -= 1) {
+      for (let d = baseBsDay; d >= 1; d -= 1) {
         const candidateBs = `${String(targetYear).padStart(4, '0')}-${String(targetMonth).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
         try {
           adDateStr = bsToAd(candidateBs);
           break;
         } catch {
-          // Try previous day for shorter BS months
+          // Try previous day for shorter BS months (e.g. 32 -> 31 -> 30 -> 29)
         }
       }
       if (!adDateStr) {
-        const fallbackBs = `${String(targetYear).padStart(4, '0')}-${String(targetMonth).padStart(2, '0')}-28`;
-        adDateStr = bsToAd(fallbackBs);
+        throw new Error(`Unable to resolve BS recurring date for ${targetYear}-${targetMonth}-${baseBsDay}`);
       }
       const [y, m, d] = adDateStr.split('-').map(Number);
       const nepalMidnightUtc = Date.UTC(y, m - 1, d) - NEPAL_OFFSET_MS;

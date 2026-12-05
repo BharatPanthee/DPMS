@@ -167,6 +167,7 @@ CREATE TABLE IF NOT EXISTS appointments (
   cleanup_buffer_minutes   INTEGER NOT NULL DEFAULT 10 CHECK (cleanup_buffer_minutes >= 0 AND cleanup_buffer_minutes <= 60),
   start_at_utc             TIMESTAMPTZ NOT NULL,
   end_at_utc               TIMESTAMPTZ NOT NULL,
+  chair_reserved_until_utc TIMESTAMPTZ NOT NULL,
   bs_date_formatted        VARCHAR(10) NOT NULL,
   -- Confirmation state machine (FR-SCH-02 / FR-SCH-03)
   confirm_status           VARCHAR(32) NOT NULL DEFAULT 'ACKNOWLEDGED_PENDING' CHECK (
@@ -204,6 +205,7 @@ CREATE TABLE IF NOT EXISTS appointments (
   created_at_utc           TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at_utc           TIMESTAMPTZ NOT NULL DEFAULT now(),
   CHECK (end_at_utc > start_at_utc),
+  CHECK (chair_reserved_until_utc >= end_at_utc),
   UNIQUE (tenant_id, id),
   CONSTRAINT fk_appt_branch
     FOREIGN KEY (tenant_id, branch_id) REFERENCES branches (tenant_id, id),
@@ -223,12 +225,12 @@ CREATE TABLE IF NOT EXISTS appointments (
       confirm_status IN ('ACKNOWLEDGED_PENDING', 'CONFIRMED_BY_PATIENT', 'UNCONFIRMED_AT_RISK')
       AND attendance_status NOT IN ('CANCELLED', 'NO_SHOW')
     ),
-  -- Atomic DB-level Physical Dental Chair overlap exclusion (only active held/confirmed reservations)
+  -- Atomic DB-level Physical Dental Chair overlap exclusion (includes cleanup buffer interval!)
   CONSTRAINT ex_appt_chair_overlap
     EXCLUDE USING gist (
       tenant_id WITH =,
       dental_chair_id WITH =,
-      tstzrange(start_at_utc, end_at_utc, '[)') WITH &&
+      tstzrange(start_at_utc, chair_reserved_until_utc, '[)') WITH &&
     ) WHERE (
       confirm_status IN ('ACKNOWLEDGED_PENDING', 'CONFIRMED_BY_PATIENT', 'UNCONFIRMED_AT_RISK')
       AND attendance_status NOT IN ('CANCELLED', 'NO_SHOW')

@@ -201,7 +201,7 @@ export function SchedulingCalendarPage({
     try {
       const res = await clinicApi.evaluateConfirmationLeadTimes(accessToken);
       setStatusMsg(
-        `Lead-time sweep complete: ${res.t24RemindedAppointmentIds.length} T-24h reminder(s), ${res.t4AtRiskAppointmentIds.length} flagged UNCONFIRMED_AT_RISK (never auto-cancelled).`,
+        `Lead-time sweep complete: queued ${res.t24RemindersQueuedAppointmentIds.length} T-24h reminder(s) for delivery, flagged ${res.t4AtRiskAppointmentIds.length} UNCONFIRMED_AT_RISK (never auto-cancelled).`,
       );
       await loadData();
     } catch (err) {
@@ -265,7 +265,7 @@ export function SchedulingCalendarPage({
       const ids = waitlist.slice(0, 5).map((w) => w.waitlistEntryId);
       const res = await clinicApi.blastWaitlistOffers(accessToken, appointmentId, ids);
       setLastBlastOffers(res.offers.map((o) => ({ offerId: o.offerId, patientId: o.patientId, claimPath: o.claimPath })));
-      setStatusMsg(`Sent ${res.offersSent} atomic single-winner slot recovery offer(s).`);
+      setStatusMsg(`Queued ${res.offersQueued} atomic single-winner slot recovery offer(s) for delivery.`);
       await loadData();
     } catch (err) {
       setErrorMsg(err instanceof ApiClientError ? `${err.code}: ${err.message}` : 'Waitlist blast failed.');

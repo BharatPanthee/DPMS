@@ -1184,7 +1184,19 @@ test('Phase 2 (FR-SCH-02..04): HMAC scheduling tokens, immediate chair gap finde
   assert.equal(gaps.length, 1);
   assert.equal(gaps[0].freeMinutes, 50);
 
-  // 3. Deterministic BS monthly & AD weekly recurring slots
+  // 3. Deterministic BS monthly & AD weekly recurring slots (preserves days 1-27 AND clamps 29-32)
+  const bsEarlyDaySeries = generateRecurringSlots({
+    startAtUtc: new Date('2026-04-23T04:15:00.000Z'), // 2083-01-10 BS
+    durationMinutes: 30,
+    occurrenceCount: 3,
+    seriesCalendar: 'BS',
+    intervalType: 'MONTHLY',
+  });
+  assert.deepEqual(
+    bsEarlyDaySeries.map((s) => s.bsDateFormatted),
+    ['2083-01-10', '2083-02-10', '2083-03-10'],
+  );
+
   const bsSeries = generateRecurringSlots({
     startAtUtc: new Date('2026-05-14T04:15:00.000Z'), // 2083-01-31 BS
     durationMinutes: 30,

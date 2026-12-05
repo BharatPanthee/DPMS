@@ -734,6 +734,65 @@ export class SchedulingService {
     return null;
   }
 
+  private async checkDoctorShiftInTx(
+    client: PoolClient,
+    tenantId: string,
+    branchId: string,
+    doctorId: string,
+    start: Date,
+    end: Date,
+  ): Promise<string | null> {
+    // Only enforce shift templates once the doctor has at least one active shift configured at this branch.
+    const anyShiftRes = await client.query(
+      `SELECT 1 FROM doctor_shift_templates
+        WHERE tenant_id = $1 AND branch_id = $2 AND staff_account_id = $3 AND is_active = TRUE
+        LIMIT 1`,
+      [tenantId, branchId, doctorId],
+    );
+    if (anyShiftRes.rowCount === 0) {
+      return null;
+    }
+
+    const nepalStartDateAd = new Date(start.getTime() + NEPAL_OFFSET_MS).toISOString().slice(0, 10);
+    const nepalEndDateAd = new Date(end.getTime() + NEPAL_OFFSET_MS).toISOString().slice(0, 10);
+    if (nepalStartDateAd !== nepalEndDateAd) {
+      return 'Appointment spans across midnight outside configured doctor shift hours.';
+    }
+
+    const dow = nepalDayOfWeek(start);
+    const shiftRes = await client.query(
+      `SELECT start_time_local, end_time_local, break_start_local, break_end_local
+         FROM doctor_shift_templates
+        WHERE tenant_id = $1 AND branch_id = $2 AND staff_account_id = $3
+          AND day_of_week = $4 AND is_active = TRUE
+        LIMIT 1`,
+      [tenantId, branchId, doctorId, dow],
+    );
+    if (shiftRes.rowCount === 0) {
+      return 'Doctor has no active shift scheduled on this weekday at this branch.';
+    }
+
+    const s = shiftRes.rows[0];
+    const shiftStartMs = nepalLocalTimeToUtcMs(nepalStartDateAd, String(s.start_time_local));
+    const shiftEndMs = nepalLocalTimeToUtcMs(nepalStartDateAd, String(s.end_time_local));
+    const startMs = start.getTime();
+    const endMs = end.getTime();
+
+    if (startMs < shiftStartMs || endMs > shiftEndMs) {
+      return `Outside doctor shift hours (${String(s.start_time_local).slice(0, 5)}–${String(s.end_time_local).slice(0, 5)} NPT).`;
+    }
+
+    if (s.break_start_local && s.break_end_local) {
+      const breakStartMs = nepalLocalTimeToUtcMs(nepalStartDateAd, String(s.break_start_local));
+      const breakEndMs = nepalLocalTimeToUtcMs(nepalStartDateAd, String(s.break_end_local));
+      if (startMs < breakEndMs && endMs > breakStartMs) {
+        return `Overlaps doctor scheduled break (${String(s.break_start_local).slice(0, 5)}–${String(s.break_end_local).slice(0, 5)} NPT).`;
+      }
+    }
+
+    return null;
+  }
+
   async bookAppointment(params: {
     tenantId: string;
     branchId: string;
@@ -826,6 +885,21 @@ export class SchedulingService {
 
           try {
             if (confirmStatus !== 'SLOT_REQUESTED') {
+              const shiftViolation = await this.checkDoctorShiftInTx(
+                client,
+                params.tenantId,
+                params.branchId,
+                params.doctorId,
+                slot.startAtUtc,
+                slot.endAtUtc,
+              );
+              if (shiftViolation) {
+                throw new ConflictException({
+                  code: 'OUTSIDE_DOCTOR_SHIFT',
+                  message: shiftViolation,
+                });
+              }
+
               const blockReason = await this.checkAvailabilityBlocksInTx(
                 client,
                 params.tenantId,
@@ -868,11 +942,12 @@ export class SchedulingService {
               confirmTokenHash = sha256Hex(confirmToken);
             }
 
+            const chairReservedUntilUtc = new Date(slot.endAtUtc.getTime() + cleanupBufferMinutes * 60_000);
             await client.query(
               `INSERT INTO appointments (
                  id, tenant_id, branch_id, patient_id, doctor_id, dental_chair_id,
                  procedure_code, procedure_label, duration_minutes, cleanup_buffer_minutes,
-                 start_at_utc, end_at_utc, bs_date_formatted,
+                 start_at_utc, end_at_utc, chair_reserved_until_utc, bs_date_formatted,
                  confirm_status, attendance_status,
                  confirmed_channel, confirmed_at_utc, confirmed_by_staff_id,
                  confirm_token_hash, confirm_token_version, confirm_token_nonce,
@@ -880,11 +955,11 @@ export class SchedulingService {
                ) VALUES (
                  $1, $2, $3, $4, $5, $6,
                  $7, $8, $9, $10,
-                 $11, $12, $13,
-                 $14, 'SCHEDULED',
-                 $15, $16, $17,
-                 $18, 1, $19,
-                 $20, $21, $22, $23
+                 $11, $12, $13, $14,
+                 $15, 'SCHEDULED',
+                 $16, $17, $18,
+                 $19, 1, $20,
+                 $21, $22, $23, $24
                )`,
               [
                 appointmentId,
@@ -899,6 +974,7 @@ export class SchedulingService {
                 cleanupBufferMinutes,
                 slot.startAtUtc.toISOString(),
                 slot.endAtUtc.toISOString(),
+                chairReservedUntilUtc.toISOString(),
                 slot.bsDateFormatted,
                 confirmStatus,
                 confirmStatus === 'CONFIRMED_BY_PATIENT' ? 'VERBAL_PHONE' : null,
@@ -959,6 +1035,9 @@ export class SchedulingService {
                     : 'Resource overlap conflict.';
 
             if (conflictPolicy === 'ALL_OR_NONE') {
+              if (occErr instanceof ConflictException) {
+                throw occErr;
+              }
               throw new ConflictException({
                 code: 'RESOURCE_OVERLAP',
                 message: reason,
@@ -1275,6 +1354,18 @@ export class SchedulingService {
         const start = new Date(appt.start_at_utc);
         const end = new Date(appt.end_at_utc);
 
+        const shiftViolation = await this.checkDoctorShiftInTx(
+          client,
+          params.tenantId,
+          appt.branch_id as string,
+          doctorId,
+          start,
+          end,
+        );
+        if (shiftViolation) {
+          throw new ConflictException({ code: 'OUTSIDE_DOCTOR_SHIFT', message: shiftViolation });
+        }
+
         const blockReason = await this.checkAvailabilityBlocksInTx(
           client,
           params.tenantId,
@@ -1287,6 +1378,19 @@ export class SchedulingService {
         if (blockReason) {
           throw new ConflictException({ code: 'AVAILABILITY_BLOCKED', message: `Slot blocked by ${blockReason}` });
         }
+
+        const chairMetaRes = await client.query(
+          'SELECT cleanup_buffer_minutes, is_active FROM dental_chairs WHERE tenant_id = $1 AND id = $2 AND branch_id = $3',
+          [params.tenantId, chairId, appt.branch_id],
+        );
+        if (chairMetaRes.rowCount === 0 || !chairMetaRes.rows[0].is_active) {
+          throw new BadRequestException({
+            code: 'CHAIR_UNAVAILABLE',
+            message: 'Selected dental chair is inactive or does not belong to this branch.',
+          });
+        }
+        const cleanupBufferMinutes = Number(chairMetaRes.rows[0].cleanup_buffer_minutes ?? 10);
+        const chairReservedUntilUtc = new Date(end.getTime() + cleanupBufferMinutes * 60_000);
 
         const nextVer = Number(appt.confirm_token_version) + 1;
         const nonce = randomBytes(12).toString('hex');
@@ -1308,13 +1412,25 @@ export class SchedulingService {
           `UPDATE appointments
               SET doctor_id = $3,
                   dental_chair_id = $4,
+                  cleanup_buffer_minutes = $8,
+                  chair_reserved_until_utc = $9,
                   confirm_status = 'ACKNOWLEDGED_PENDING',
                   confirm_token_hash = $5,
                   confirm_token_version = $6,
                   confirm_token_nonce = $7,
                   updated_at_utc = now()
             WHERE tenant_id = $1 AND id = $2`,
-          [params.tenantId, params.appointmentId, doctorId, chairId, tokenHash, nextVer, nonce],
+          [
+            params.tenantId,
+            params.appointmentId,
+            doctorId,
+            chairId,
+            tokenHash,
+            nextVer,
+            nonce,
+            cleanupBufferMinutes,
+            chairReservedUntilUtc.toISOString(),
+          ],
         );
 
         await this.audit.record(client, {
@@ -1668,7 +1784,7 @@ export class SchedulingService {
     const t4End = new Date(now.getTime() + (params.t4Hours ?? 4) * 3600_000);
 
     return this.db.withTenantTransaction(params.tenantId, async (client) => {
-      // T-24h reminder flagging
+      // T-24h reminder queuing: atomically mark queued & append transactional outbox event for delivery
       const remRes = await client.query(
         `UPDATE appointments
             SET t24_reminder_sent_at_utc = $2, updated_at_utc = now()
@@ -1678,9 +1794,31 @@ export class SchedulingService {
             AND t24_reminder_sent_at_utc IS NULL
             AND start_at_utc > $2
             AND start_at_utc <= $3
-          RETURNING id`,
+          RETURNING id, branch_id, patient_id, doctor_id, start_at_utc, bs_date_formatted, procedure_label, confirm_token_version`,
         [params.tenantId, now.toISOString(), t24End.toISOString()],
       );
+
+      const t24OutboxEventIds: string[] = [];
+      for (const row of remRes.rows) {
+        const eventId = await this.outbox.append(client, {
+          tenantId: params.tenantId,
+          aggregateType: 'appointment',
+          aggregateId: row.id as string,
+          aggregateVersion: Number(row.confirm_token_version ?? 1),
+          eventType: 'APPOINTMENT_T24_REMINDER_QUEUED',
+          payload: {
+            appointmentId: row.id,
+            branchId: row.branch_id,
+            patientId: row.patient_id,
+            doctorId: row.doctor_id,
+            startAtUtc: new Date(row.start_at_utc).toISOString(),
+            bsDateFormatted: row.bs_date_formatted,
+            procedureLabel: row.procedure_label,
+            deliveryStatus: 'QUEUED',
+          },
+        });
+        t24OutboxEventIds.push(eventId);
+      }
 
       // T-4h At-Risk transition (FR-SCH-04: NEVER auto-cancels; flags UNCONFIRMED_AT_RISK for reception review!)
       const riskRes = await client.query(
@@ -1699,7 +1837,9 @@ export class SchedulingService {
 
       return {
         evaluatedAtUtc: now.toISOString(),
-        t24RemindedAppointmentIds: remRes.rows.map((r) => r.id as string),
+        deliveryStatus: 'QUEUED' as const,
+        t24RemindersQueuedAppointmentIds: remRes.rows.map((r) => r.id as string),
+        t24OutboxEventIds,
         t4AtRiskAppointmentIds: riskRes.rows.map((r) => r.id as string),
       };
     });
@@ -1909,7 +2049,14 @@ export class SchedulingService {
       const expiresAt = new Date(Math.min(Date.now() + ttlMs, new Date(appt.start_at_utc).getTime()));
       const expEpoch = Math.max(Math.floor(Date.now() / 1000) + 60, Math.floor(expiresAt.getTime() / 1000));
 
-      const offers: Array<{ offerId: string; patientId: string; claimToken: string; claimPath: string }> = [];
+      const offers: Array<{
+        offerId: string;
+        patientId: string;
+        claimToken: string;
+        claimPath: string;
+        outboxEventId: string;
+        deliveryStatus: 'QUEUED';
+      }> = [];
       for (const entry of entriesRes.rows) {
         const offerId = randomUUID();
         const nonce = randomBytes(12).toString('hex');
@@ -1948,15 +2095,42 @@ export class SchedulingService {
             new Date(expEpoch * 1000).toISOString(),
           ],
         );
+        const claimPath = `/waitlist-claim/${claimToken}`;
+        const outboxEventId = await this.outbox.append(client, {
+          tenantId: params.tenantId,
+          aggregateType: 'waitlist_slot_offer',
+          aggregateId: offerId,
+          aggregateVersion: 1,
+          eventType: 'WAITLIST_SLOT_OFFER_QUEUED',
+          payload: {
+            offerId,
+            releasedAppointmentId: appt.id,
+            branchId: appt.branch_id,
+            patientId: entry.patient_id,
+            startAtUtc: new Date(appt.start_at_utc).toISOString(),
+            bsDateFormatted: appt.bs_date_formatted,
+            procedureLabel: appt.procedure_label,
+            claimPath,
+            expiresAtUtc: new Date(expEpoch * 1000).toISOString(),
+            deliveryStatus: 'QUEUED',
+          },
+        });
         offers.push({
           offerId,
           patientId: entry.patient_id as string,
           claimToken,
-          claimPath: `/waitlist-claim/${claimToken}`,
+          claimPath,
+          outboxEventId,
+          deliveryStatus: 'QUEUED',
         });
       }
 
-      return { releasedAppointmentId: params.releasedAppointmentId, offersSent: offers.length, offers };
+      return {
+        releasedAppointmentId: params.releasedAppointmentId,
+        deliveryStatus: 'QUEUED' as const,
+        offersQueued: offers.length,
+        offers,
+      };
     });
   }
 
@@ -1979,6 +2153,25 @@ export class SchedulingService {
 
     try {
       return await this.db.withTenantTransaction(check.payload.tid, async (client) => {
+        // 1. Read-only lookup (NO FOR UPDATE) to discover the shared released_appointment_id
+        //    so every concurrent claimant acquires the shared advisory lock BEFORE any row lock (zero deadlock).
+        const lookupRes = await client.query(
+          `SELECT id, released_appointment_id
+             FROM waitlist_slot_offers
+            WHERE tenant_id = $1 AND id = $2 AND claim_token_hash = $3`,
+          [check.payload.tid, check.payload.targetId, tokenHash],
+        );
+        if (lookupRes.rowCount === 0) {
+          throw new NotFoundException({ code: 'OFFER_NOT_FOUND', message: 'Waitlist offer not found.' });
+        }
+        const releasedAppointmentId = lookupRes.rows[0].released_appointment_id as string;
+
+        // 2. Acquire shared transaction-scoped advisory lock FIRST!
+        await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
+          `dpms:waitlist_claim:${check.payload.tid}:${releasedAppointmentId}`,
+        ]);
+
+        // 3. Now safely lock and revalidate the offer row under the serialized slot lock.
         const offerRes = await client.query(
           `SELECT * FROM waitlist_slot_offers
             WHERE tenant_id = $1 AND id = $2 AND claim_token_hash = $3
@@ -1989,34 +2182,33 @@ export class SchedulingService {
           throw new NotFoundException({ code: 'OFFER_NOT_FOUND', message: 'Waitlist offer not found.' });
         }
         const offer = offerRes.rows[0];
-
-        // Serialize all concurrent claimants for the exact same released slot!
-        await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
-          `dpms:waitlist_claim:${check.payload.tid}:${offer.released_appointment_id}`,
-        ]);
-
-        const freshOffer = await client.query(
-          'SELECT status, expires_at_utc FROM waitlist_slot_offers WHERE tenant_id = $1 AND id = $2 FOR UPDATE',
-          [check.payload.tid, offer.id],
-        );
-        if (freshOffer.rows[0].status !== 'OPEN') {
+        if (offer.status !== 'OPEN') {
           throw new ConflictException({
             code: 'SLOT_ALREADY_CLAIMED',
             message: 'This slot has just been claimed by another patient.',
           });
         }
-        if (new Date(freshOffer.rows[0].expires_at_utc).getTime() <= nowMs) {
+        if (new Date(offer.expires_at_utc).getTime() <= nowMs) {
           throw new GoneException({ code: 'OFFER_EXPIRED', message: 'This waitlist offer has expired.' });
         }
+
+        const chairRes = await client.query(
+          'SELECT cleanup_buffer_minutes FROM dental_chairs WHERE tenant_id = $1 AND id = $2',
+          [check.payload.tid, offer.dental_chair_id],
+        );
+        const cleanupBufferMinutes = Number(chairRes.rows[0]?.cleanup_buffer_minutes ?? 10);
+        const chairReservedUntilUtc = new Date(
+          new Date(offer.end_at_utc).getTime() + cleanupBufferMinutes * 60_000,
+        );
 
         const newAppointmentId = randomUUID();
         await client.query(
           `INSERT INTO appointments (
              id, tenant_id, branch_id, patient_id, doctor_id, dental_chair_id,
-             procedure_code, procedure_label, duration_minutes,
-             start_at_utc, end_at_utc, bs_date_formatted,
+             procedure_code, procedure_label, duration_minutes, cleanup_buffer_minutes,
+             start_at_utc, end_at_utc, chair_reserved_until_utc, bs_date_formatted,
              confirm_status, attendance_status, confirmed_channel, confirmed_at_utc
-           ) VALUES ($1,$2,$3,$4,$5,$6,'WAITLIST_CLAIM',$7,$8,$9,$10,$11,'CONFIRMED_BY_PATIENT','SCHEDULED','SMS_LINK',now())`,
+           ) VALUES ($1,$2,$3,$4,$5,$6,'WAITLIST_CLAIM',$7,$8,$9,$10,$11,$12,$13,'CONFIRMED_BY_PATIENT','SCHEDULED','SMS_LINK',now())`,
           [
             newAppointmentId,
             check.payload.tid,
@@ -2026,8 +2218,10 @@ export class SchedulingService {
             offer.dental_chair_id,
             offer.procedure_label,
             offer.duration_minutes,
+            cleanupBufferMinutes,
             offer.start_at_utc,
             offer.end_at_utc,
+            chairReservedUntilUtc.toISOString(),
             offer.bs_date_formatted,
           ],
         );
@@ -2114,6 +2308,35 @@ export class SchedulingService {
     const initialStage: WorkflowStage = params.bypassTriage ? 'WAITING' : 'ARRIVED';
 
     return this.db.withTenantTransaction(params.tenantId, async (client) => {
+      if (params.appointmentId) {
+        const apptRes = await client.query(
+          `SELECT id, branch_id, patient_id, attendance_status
+             FROM appointments
+            WHERE tenant_id = $1 AND id = $2
+              FOR UPDATE`,
+          [params.tenantId, params.appointmentId],
+        );
+        if (apptRes.rowCount === 0) {
+          throw new NotFoundException({
+            code: 'APPOINTMENT_NOT_FOUND',
+            message: 'Linked appointment not found.',
+          });
+        }
+        const linkedAppt = apptRes.rows[0];
+        if (linkedAppt.branch_id !== params.branchId) {
+          throw new ForbiddenException({
+            code: 'APPOINTMENT_BRANCH_MISMATCH',
+            message: 'Appointment belongs to a different branch and cannot be checked in here.',
+          });
+        }
+        if (linkedAppt.patient_id !== params.patientId) {
+          throw new BadRequestException({
+            code: 'APPOINTMENT_PATIENT_MISMATCH',
+            message: 'Appointment belongs to a different patient.',
+          });
+        }
+      }
+
       const counterRes = await client.query(
         `INSERT INTO daily_token_counters (tenant_id, branch_id, business_date_ad, last_token_no)
          VALUES ($1, $2, $3, 1)

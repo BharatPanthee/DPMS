@@ -4129,17 +4129,21 @@ if (!adminUrl || !runtimeUrl) {
       );
 
       // 2. Doctor Shift Template + Attendance + Specialist Contract
-      const shift = await schedulingService.upsertShiftTemplate({
-        ...actorBase,
-        branchId: t.branchId,
-        staffAccountId: doctorId,
-        dayOfWeek: new Date().getDay(),
-        startTimeLocal: '08:00',
-        endTimeLocal: '20:00',
-        breakStartLocal: '13:00',
-        breakEndLocal: '13:30',
-        requestId: 'req-p2-shift',
-      });
+      // Configure shift for every weekday (0..6) 09:00-17:00 NPT with lunch 13:00-13:30 NPT
+      let shift;
+      for (let dow = 0; dow <= 6; dow += 1) {
+        shift = await schedulingService.upsertShiftTemplate({
+          ...actorBase,
+          branchId: t.branchId,
+          staffAccountId: doctorId,
+          dayOfWeek: dow,
+          startTimeLocal: '09:00',
+          endTimeLocal: '17:00',
+          breakStartLocal: '13:00',
+          breakEndLocal: '13:30',
+          requestId: `req-p2-shift-${dow}`,
+        });
+      }
       assert.ok(shift.shiftId);
       const att = await schedulingService.logStaffAttendance({
         ...actorBase,
@@ -4191,7 +4195,39 @@ if (!adminUrl || !runtimeUrl) {
         noEmailConfirmed: true,
       });
 
-      // 3. Dual-Resource GiST Overlap Exclusion (Chair & Cross-Branch Doctor)
+      // 3. Dual-Resource GiST Overlap Exclusion (Chair + Cleanup Buffer & Cross-Branch Doctor) + Shift/Break Validation
+      // Outside shift (08:00 NPT) and overlapping lunch break (13:15 NPT) MUST be rejected with OUTSIDE_DOCTOR_SHIFT
+      await assert.rejects(
+        schedulingService.bookAppointment({
+          ...actorBase,
+          branchId: t.branchId,
+          patientId: p1.patientId,
+          doctorId,
+          dentalChairId: ch1.chairId,
+          procedureCode: 'CONSULT',
+          durationMinutes: 30,
+          startAtUtc: '2026-07-15T02:15:00.000Z', // 08:00 NPT (< 09:00 shift start)
+          initialStatus: 'ACKNOWLEDGED_PENDING',
+          requestId: 'req-p2-outside-shift',
+        }),
+        (err) => err?.getStatus?.() === 409 && err?.getResponse?.()?.code === 'OUTSIDE_DOCTOR_SHIFT',
+      );
+      await assert.rejects(
+        schedulingService.bookAppointment({
+          ...actorBase,
+          branchId: t.branchId,
+          patientId: p1.patientId,
+          doctorId,
+          dentalChairId: ch1.chairId,
+          procedureCode: 'CONSULT',
+          durationMinutes: 30,
+          startAtUtc: '2026-07-15T07:30:00.000Z', // 13:15 NPT (during 13:00-13:30 lunch break)
+          initialStatus: 'ACKNOWLEDGED_PENDING',
+          requestId: 'req-p2-lunch-break',
+        }),
+        (err) => err?.getStatus?.() === 409 && err?.getResponse?.()?.code === 'OUTSIDE_DOCTOR_SHIFT',
+      );
+
       const slotStart = '2026-07-15T04:15:00.000Z'; // 10:00 NPT
       const booked1 = await schedulingService.bookAppointment({
         ...actorBase,
@@ -4201,11 +4237,43 @@ if (!adminUrl || !runtimeUrl) {
         dentalChairId: ch1.chairId,
         procedureCode: 'RCT_SITTING',
         durationMinutes: 60,
-        startAtUtc: slotStart,
+        startAtUtc: slotStart, // 10:00-11:00 NPT (+10m cleanup => chair reserved until 11:10 NPT)
         initialStatus: 'ACKNOWLEDGED_PENDING',
         requestId: 'req-p2-book1',
       });
       assert.equal(booked1.bookedCount, 1);
+
+      // Chair cleanup buffer enforcement (P2 fix): booking at 11:00 NPT (inside 10m cleanup) MUST fail with 409 RESOURCE_OVERLAP!
+      await assert.rejects(
+        schedulingService.bookAppointment({
+          ...actorBase,
+          branchId: t.branchId,
+          patientId: p2.patientId,
+          doctorId,
+          dentalChairId: ch1.chairId,
+          procedureCode: 'CONSULT',
+          durationMinutes: 15,
+          startAtUtc: '2026-07-15T05:15:00.000Z', // 11:00 NPT (within 11:00-11:10 cleanup buffer)
+          initialStatus: 'ACKNOWLEDGED_PENDING',
+          requestId: 'req-p2-cleanup-clash',
+        }),
+        (err) => err?.getStatus?.() === 409 && err?.getResponse?.()?.code === 'RESOURCE_OVERLAP',
+      );
+
+      // Booking at 11:10 NPT (after 10m cleanup buffer) succeeds!
+      const afterCleanup = await schedulingService.bookAppointment({
+        ...actorBase,
+        branchId: t.branchId,
+        patientId: p2.patientId,
+        doctorId,
+        dentalChairId: ch1.chairId,
+        procedureCode: 'CONSULT',
+        durationMinutes: 15,
+        startAtUtc: '2026-07-15T05:25:00.000Z', // 11:10 NPT
+        initialStatus: 'ACKNOWLEDGED_PENDING',
+        requestId: 'req-p2-after-cleanup',
+      });
+      assert.equal(afterCleanup.bookedCount, 1);
 
       // Cross-branch same-doctor overlap on Chair 2 MUST fail with 409 RESOURCE_OVERLAP
       await assert.rejects(
@@ -4239,7 +4307,7 @@ if (!adminUrl || !runtimeUrl) {
       });
       assert.equal(reqOnly.appointments[0].confirmStatus, 'SLOT_REQUESTED');
 
-      // 4. Doctor Leave Block reports impacted appointments
+      // 4. Doctor Leave Block reports impacted appointments (both booked1 and afterCleanup on 2026-07-15)
       const leaveRes = await schedulingService.createAvailabilityBlock({
         ...actorBase,
         branchId: t.branchId,
@@ -4250,8 +4318,8 @@ if (!adminUrl || !runtimeUrl) {
         reason: 'Dental conference',
         requestId: 'req-p2-leave',
       });
-      assert.equal(leaveRes.impactedAppointments.length, 1);
-      assert.equal(leaveRes.impactedAppointments[0].appointmentId, booked1.appointments[0].appointmentId);
+      assert.equal(leaveRes.impactedAppointments.length, 2);
+      assert.ok(leaveRes.impactedAppointments.some((a) => a.appointmentId === booked1.appointments[0].appointmentId));
 
       // 5. BS Monthly Recurring Series: ALL_OR_NONE rolls back on conflict; ACCEPT_PARTIAL skips conflict
       await assert.rejects(
@@ -4270,7 +4338,7 @@ if (!adminUrl || !runtimeUrl) {
           conflictPolicy: 'ALL_OR_NONE',
           requestId: 'req-p2-rec-all',
         }),
-        (err) => err?.getStatus?.() === 409 && err?.getResponse?.()?.code === 'RESOURCE_OVERLAP',
+        (err) => err?.getStatus?.() === 409 && err?.getResponse?.()?.code === 'AVAILABILITY_BLOCKED',
       );
 
       const partialRes = await schedulingService.bookAppointment({
@@ -4480,7 +4548,19 @@ if (!adminUrl || !runtimeUrl) {
         ...actorBase,
         requestId: 'req-p2c-eval',
       });
+      assert.equal(evalRes.deliveryStatus, 'QUEUED');
+      assert.ok(evalRes.t24RemindersQueuedAppointmentIds.includes(soonId));
+      assert.equal(evalRes.t24OutboxEventIds.length, 1);
       assert.ok(evalRes.t4AtRiskAppointmentIds.includes(soonId));
+
+      // Verify T-24h reminder outbox event was persisted transactionally
+      const remOutbox = await withTenant(runtimePool, t.tenantId, (c) =>
+        c.query(
+          "SELECT event_type FROM outbox_events WHERE tenant_id = $1 AND aggregate_id = $2 AND event_type = 'APPOINTMENT_T24_REMINDER_QUEUED'",
+          [t.tenantId, soonId],
+        ),
+      );
+      assert.equal(remOutbox.rowCount, 1);
 
       // Release to waitlist -> invalidates stale confirm token & creates RESCHEDULE_FOLLOWUP
       const released = await schedulingService.releaseAppointmentToWaitlist({
@@ -4521,9 +4601,20 @@ if (!adminUrl || !runtimeUrl) {
         waitlistEntryIds: [w2.waitlistEntryId, w3.waitlistEntryId],
         requestId: 'req-p2c-blast',
       });
-      assert.equal(blast.offersSent, 2);
+      assert.equal(blast.deliveryStatus, 'QUEUED');
+      assert.equal(blast.offersQueued, 2);
 
-      // Concurrent first-click-wins claim: EXACTLY ONE succeeds, the other gets 409 SLOT_ALREADY_CLAIMED
+      // Verify transactional outbox events were queued for every waitlist offer
+      const offerOutbox = await withTenant(runtimePool, t.tenantId, (c) =>
+        c.query(
+          "SELECT COUNT(*)::int AS cnt FROM outbox_events WHERE tenant_id = $1 AND event_type = 'WAITLIST_SLOT_OFFER_QUEUED'",
+          [t.tenantId],
+        ),
+      );
+      assert.equal(offerOutbox.rows[0].cnt, 2);
+
+      // Concurrent first-click-wins claim (deadlock-free advisory lock before row locks):
+      // EXACTLY ONE succeeds, the other gets 409 SLOT_ALREADY_CLAIMED (never 40P01 deadlock!)
       const [claimA, claimB] = await Promise.allSettled([
         schedulingService.claimWaitlistOffer(blast.offers[0].claimToken),
         schedulingService.claimWaitlistOffer(blast.offers[1].claimToken),
@@ -4655,7 +4746,62 @@ if (!adminUrl || !runtimeUrl) {
       assert.equal(board.arrivals[0].priorityFlag, true);
       assert.equal(board.arrivals[0].painScore, 9);
 
-      // 3. Stage transitions: WAITING -> IN_CHAIR -> READY_FOR_CHECKOUT -> CHECKED_OUT
+      // 3. Cross-branch / wrong-patient check-in security guard (P1 fix)
+      const branch2Id = crypto.randomUUID();
+      await withTenant(runtimePool, t.tenantId, (c) =>
+        c.query('INSERT INTO branches (id, tenant_id, legal_entity_id, name, code) VALUES ($1,$2,$3,$4,$5)', [
+          branch2Id,
+          t.tenantId,
+          t.legalEntityId,
+          'Other Branch',
+          'OTH',
+        ]),
+      );
+      const chB2 = await schedulingService.createChair({
+        ...actorBase,
+        actorBranchIds: [t.branchId, branch2Id],
+        branchId: branch2Id,
+        chairLabel: 'Chair B2',
+        requestId: 'req-p2w-chb2',
+      });
+      const apptB2 = await schedulingService.bookAppointment({
+        ...actorBase,
+        actorBranchIds: [t.branchId, branch2Id],
+        branchId: branch2Id,
+        patientId: pNormal.patientId,
+        doctorId,
+        dentalChairId: chB2.chairId,
+        procedureCode: 'CONSULT',
+        durationMinutes: 15,
+        startAtUtc: '2026-07-16T04:15:00.000Z',
+        initialStatus: 'ACKNOWLEDGED_PENDING',
+        requestId: 'req-p2w-apptb2',
+      });
+      // Attempting to check in Branch 2's appointment from Branch 1 MUST fail with 403 APPOINTMENT_BRANCH_MISMATCH
+      await assert.rejects(
+        schedulingService.checkInArrival({
+          ...actorBase,
+          branchId: t.branchId,
+          patientId: pNormal.patientId,
+          appointmentId: apptB2.appointments[0].appointmentId,
+          requestId: 'req-p2w-xbranch',
+        }),
+        (err) => err?.getStatus?.() === 403 && err?.getResponse?.()?.code === 'APPOINTMENT_BRANCH_MISMATCH',
+      );
+      // Attempting to check in with wrong patient MUST fail with 400 APPOINTMENT_PATIENT_MISMATCH
+      await assert.rejects(
+        schedulingService.checkInArrival({
+          ...actorBase,
+          actorBranchIds: [t.branchId, branch2Id],
+          branchId: branch2Id,
+          patientId: pEmergency.patientId,
+          appointmentId: apptB2.appointments[0].appointmentId,
+          requestId: 'req-p2w-xpatient',
+        }),
+        (err) => err?.getStatus?.() === 400 && err?.getResponse?.()?.code === 'APPOINTMENT_PATIENT_MISMATCH',
+      );
+
+      // 4. Stage transitions: WAITING -> IN_CHAIR -> READY_FOR_CHECKOUT -> CHECKED_OUT
       const inChair = await schedulingService.transitionWorkflowStage({
         ...actorBase,
         arrivalId: a2.arrivalId,

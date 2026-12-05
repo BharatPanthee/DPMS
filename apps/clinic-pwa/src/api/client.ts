@@ -1534,7 +1534,12 @@ export const clinicApi = {
   },
 
   evaluateConfirmationLeadTimes(accessToken: string) {
-    return requestJson<{ t24RemindedAppointmentIds: string[]; t4AtRiskAppointmentIds: string[] }>(
+    return requestJson<{
+      deliveryStatus: 'QUEUED';
+      t24RemindersQueuedAppointmentIds: string[];
+      t24OutboxEventIds: string[];
+      t4AtRiskAppointmentIds: string[];
+    }>(
       '/scheduling/evaluate-lead-times',
       { method: 'POST', accessToken, body: {} },
     );
@@ -1575,8 +1580,16 @@ export const clinicApi = {
 
   blastWaitlistOffers(accessToken: string, appointmentId: string, waitlistEntryIds: string[]) {
     return requestJson<{
-      offersSent: number;
-      offers: Array<{ offerId: string; patientId: string; claimToken: string; claimPath: string }>;
+      deliveryStatus: 'QUEUED';
+      offersQueued: number;
+      offers: Array<{
+        offerId: string;
+        patientId: string;
+        claimToken: string;
+        claimPath: string;
+        outboxEventId: string;
+        deliveryStatus: 'QUEUED';
+      }>;
     }>(`/appointments/${encodeURIComponent(appointmentId)}/blast-waitlist`, {
       method: 'POST',
       accessToken,
