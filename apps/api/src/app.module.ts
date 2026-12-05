@@ -30,6 +30,8 @@ import { PatientPortalController } from './modules/portal/portal.controller';
 import { PatientPortalService } from './modules/portal/portal.service';
 import { QrCheckinController } from './modules/qr-checkin/qr-checkin.controller';
 import { QrCheckinService } from './modules/qr-checkin/qr-checkin.service';
+import { SchedulingController } from './modules/scheduling/scheduling.controller';
+import { SchedulingService } from './modules/scheduling/scheduling.service';
 import { PlatformController } from './modules/platform/platform.controller';
 import { StaffController } from './modules/staff/staff.controller';
 import { TenantBrandingService } from './modules/tenant-settings/branding.service';
@@ -49,6 +51,7 @@ import { UsageMeterService } from './modules/usage/usage-meter.service';
     NotificationsController,
     QrCheckinController,
     PatientPortalController,
+    SchedulingController,
   ],
   providers: [
     DatabaseService,
@@ -78,6 +81,7 @@ import { UsageMeterService } from './modules/usage/usage-meter.service';
     NotificationsService,
     QrCheckinService,
     PatientPortalService,
+    SchedulingService,
     {
       provide: APP_GUARD,
       useClass: AccessControlGuard,
