@@ -506,7 +506,7 @@ export class PatientPortalService {
           `INSERT INTO usage_events
              (tenant_id, meter_type, delta_quantity, source_ref, billing_period)
            VALUES ($1, 'STORAGE_BYTES', $2, $3, $4)`,
-          [params.tenantId, stored.bytes, stored.key, billingPeriod],
+          [params.tenantId, stored.bytes, reservationKey, billingPeriod],
         );
 
         const totalRes = await client.query(
