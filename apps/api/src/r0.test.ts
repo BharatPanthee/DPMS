@@ -43,6 +43,12 @@ import {
 import { computeWebhookSignature } from './modules/notifications/notifications.service';
 import { buildPrintableStandeeHtml } from './modules/qr-checkin/qr-checkin.service';
 import {
+  computeImmediateChairGaps,
+  generateRecurringSlots,
+  signSchedulingToken,
+  verifySchedulingToken,
+} from './modules/scheduling/scheduling-tokens.util';
+import {
   computeTotpForStep,
   decryptMfaSecret,
   encryptMfaSecret,
@@ -1120,4 +1126,163 @@ test('P2 fix (Local-Memory Patient Asset Signed URLs): scoped /api/v1/portal/ass
   assert.equal(clampedHighCfg.requestTimeoutMs, 120_000);
   const clampedLowCfg = loadObjectStorageConfig({ NODE_ENV: 'test', S3_REQUEST_TIMEOUT_MS: '100' });
   assert.equal(clampedLowCfg.requestTimeoutMs, 1_000);
+});
+
+test('Phase 2 (FR-SCH-02..04): HMAC scheduling tokens, immediate chair gap finder, and BS/AD recurring slots', () => {
+  const secret = Buffer.from('test-scheduling-secret-key', 'utf8');
+  const nowMs = 1_780_000_000_000;
+  const expSec = Math.floor(nowMs / 1000) + 60;
+
+  // 1. HMAC-SHA256 scheduling token sign/verify + tamper & expiry rejection
+  const token = signSchedulingToken(
+    {
+      purpose: 'CONFIRM',
+      tid: '11111111-1111-1111-1111-111111111111',
+      targetId: '22222222-2222-2222-2222-222222222222',
+      ver: 1,
+      nonce: 'n-123',
+      exp: expSec,
+    },
+    secret,
+  );
+  const verified = verifySchedulingToken(token, secret, nowMs + 1000);
+  assert.equal(verified.valid, true);
+  if (verified.valid) {
+    assert.equal(verified.payload.targetId, '22222222-2222-2222-2222-222222222222');
+    assert.equal(verified.payload.purpose, 'CONFIRM');
+  }
+  const tampered = verifySchedulingToken(`${token}x`, secret, nowMs + 1000);
+  assert.equal(tampered.valid, false);
+  const expired = verifySchedulingToken(token, secret, nowMs + 61_000);
+  assert.equal(expired.valid, false);
+  if (!expired.valid) assert.equal(expired.reason, 'EXPIRED');
+
+  // 2. Immediate chair gap finder factors doctor shifts, breaks & chair cleanup buffers
+  const base = Date.parse('2026-06-15T04:15:00.000Z'); // 10:00 NPT
+  const gaps = computeImmediateChairGaps({
+    nowMs: base,
+    horizonEndMs: base + 180 * 60_000, // 13:00 NPT
+    minGapMinutes: 20,
+    doctors: [
+      {
+        doctorId: 'doc-1',
+        doctorName: 'Dr. Suman',
+        shiftWindow: { startMs: base - 60 * 60_000, endMs: base + 180 * 60_000 },
+        busyIntervals: [{ startMs: base + 60 * 60_000, endMs: base + 90 * 60_000 }], // 11:00-11:30 lunch
+      },
+    ],
+    chairs: [
+      {
+        chairId: 'ch-1',
+        chairLabel: 'Chair 1',
+        cleanupBufferMinutes: 10,
+        busyIntervals: [{ startMs: base + 90 * 60_000, endMs: base + 120 * 60_000 }],
+      },
+    ],
+  });
+  // Doctor free until 11:00 (60m), minus 10m chair cleanup => 50m immediate gap
+  assert.equal(gaps.length, 1);
+  assert.equal(gaps[0].freeMinutes, 50);
+
+  // 3. Deterministic BS monthly & AD weekly recurring slots (preserves days 1-27 AND clamps 29-32)
+  const bsEarlyDaySeries = generateRecurringSlots({
+    startAtUtc: new Date('2026-04-23T04:15:00.000Z'), // 2083-01-10 BS
+    durationMinutes: 30,
+    occurrenceCount: 3,
+    seriesCalendar: 'BS',
+    intervalType: 'MONTHLY',
+  });
+  assert.deepEqual(
+    bsEarlyDaySeries.map((s) => s.bsDateFormatted),
+    ['2083-01-10', '2083-02-10', '2083-03-10'],
+  );
+
+  const bsSeries = generateRecurringSlots({
+    startAtUtc: new Date('2026-05-14T04:15:00.000Z'), // 2083-01-31 BS
+    durationMinutes: 30,
+    occurrenceCount: 3,
+    seriesCalendar: 'BS',
+    intervalType: 'MONTHLY',
+  });
+  assert.equal(bsSeries.length, 3);
+  assert.ok(bsSeries[0].bsDateFormatted.startsWith('2083-01-'));
+  assert.ok(bsSeries[1].bsDateFormatted.startsWith('2083-02-'));
+  assert.ok(bsSeries[2].bsDateFormatted.startsWith('2083-03-'));
+
+  const adSeries = generateRecurringSlots({
+    startAtUtc: new Date('2026-06-01T05:00:00.000Z'),
+    durationMinutes: 30,
+    occurrenceCount: 3,
+    seriesCalendar: 'AD',
+    intervalType: 'WEEKLY',
+  });
+  assert.equal(adSeries.length, 3);
+  assert.equal(adSeries[1].startAtUtc.getTime() - adSeries[0].startAtUtc.getTime(), 7 * 86_400_000);
+});
+
+test('Scheduling consumer renders actionable Nepal-local messages and resumes replayed intents', async () => {
+  const { handleSchedulingOutboxEvent } = await import('./worker');
+  let acknowledged = false;
+  const pool = {
+    query: async () => ({ rowCount: acknowledged ? 1 : 0, rows: [] }),
+    connect: async () => ({
+      query: async (sql: string) => {
+        if (sql.includes('INSERT INTO consumer_inbox')) acknowledged = true;
+        return { rowCount: 1, rows: [] };
+      },
+      release: () => {},
+    }),
+  } as unknown as Parameters<typeof handleSchedulingOutboxEvent>[0];
+  let attempts = 0;
+  let pending = true;
+  let crashBeforeDispatch = true;
+  let template: string | undefined;
+  let variables: Record<string, unknown> | undefined;
+  const notifications = {
+    enqueueNotificationIntent: async (input: { templateKey: string; payloadJson: Record<string, unknown>; dispatchImmediately: boolean }) => {
+      assert.equal(input.dispatchImmediately, false);
+      template = input.templateKey;
+      variables = input.payloadJson;
+      return { intentId: 'existing-intent', replayed: true, deliveries: [{ status: 'QUEUED' }] };
+    },
+    dispatchIntentChannels: async (input: { intentId: string; ignoreBackoff: boolean }) => {
+      assert.equal(input.intentId, 'existing-intent');
+      assert.equal(input.ignoreBackoff, false);
+      attempts += 1;
+      if (crashBeforeDispatch) {
+        crashBeforeDispatch = false;
+        throw new Error('simulated crash after intent commit');
+      }
+      return { results: [{ status: pending ? 'QUEUED' : 'PROVIDER_ACCEPTED' }] };
+    },
+  } as unknown as Parameters<typeof handleSchedulingOutboxEvent>[1];
+  const job = {
+    event_id: 'event', tenant_id: 'tenant', aggregate_type: 'waitlist_slot_offer', aggregate_id: 'offer',
+    payload: { patientId: 'patient', bsDateFormatted: '2083-08-20', startAtUtc: '2026-12-06T04:15:00Z', claimPath: '/waitlist-claim/signed-token' },
+  };
+  await assert.rejects(handleSchedulingOutboxEvent(pool, notifications, 'WAITLIST_SLOT_OFFER_QUEUED', job), /simulated crash/);
+  assert.equal(acknowledged, false);
+  await assert.rejects(handleSchedulingOutboxEvent(pool, notifications, 'WAITLIST_SLOT_OFFER_QUEUED', job), /pending deliveries/);
+  assert.equal(acknowledged, false, 'Backoff/pending delivery must retain durable outbox retry');
+  assert.equal(template, 'WAITLIST_SLOT_OFFER');
+  const rendered = renderLocalizedNotification({ templateKey: 'WAITLIST_SLOT_OFFER', clinicName: 'Clinic', patientName: 'Patient', variables });
+  assert.match(rendered.smsTextBody, /2083-08-20 10:00 NPT/);
+  assert.match(rendered.smsTextBody, /https?:\/\/[^\s]+\/waitlist-claim\/signed-token/);
+  assert.doesNotMatch(rendered.smsTextBody, /is booked/);
+  pending = false;
+  await handleSchedulingOutboxEvent(pool, notifications, 'WAITLIST_SLOT_OFFER_QUEUED', job);
+  assert.equal(acknowledged, true);
+  assert.equal(attempts, 3, 'Idempotent intent replay must still resume dispatch');
+  const duplicate = await handleSchedulingOutboxEvent(pool, notifications, 'WAITLIST_SLOT_OFFER_QUEUED', job);
+  assert.equal(duplicate.duplicate, true);
+  assert.equal(attempts, 3, 'Acknowledged event must not dispatch again');
+
+  acknowledged = false;
+  await handleSchedulingOutboxEvent(pool, notifications, 'APPOINTMENT_T24_REMINDER_QUEUED', {
+    ...job, payload: { ...job.payload, confirmPath: '/confirm/confirmation-token' },
+  });
+  assert.equal(template, 'REMINDER_T24H');
+  const reminder = renderLocalizedNotification({ templateKey: 'REMINDER_T24H', clinicName: 'Clinic', patientName: 'Patient', variables });
+  assert.match(reminder.smsTextBody, /2083-08-20 10:00 NPT/);
+  assert.match(reminder.smsTextBody, /https?:\/\/[^\s]+\/confirm\/confirmation-token/);
 });

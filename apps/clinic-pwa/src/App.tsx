@@ -20,8 +20,12 @@ import { PatientReceptionCard } from './components/PatientReceptionCard';
 import { QrCheckinDeskCard } from './components/QrCheckinDeskCard';
 import { TaxPrintAlignmentCard } from './components/TaxPrintAlignmentCard';
 import { PlatformTenantSetupPage } from './pages/PlatformTenantSetupPage';
+import { PublicConfirmPage } from './pages/PublicConfirmPage';
 import { PublicPatientPortalPage } from './pages/PublicPatientPortalPage';
 import { PublicQrCheckinPage } from './pages/PublicQrCheckinPage';
+import { RosterManagementPage } from './pages/RosterManagementPage';
+import { SchedulingCalendarPage } from './pages/SchedulingCalendarPage';
+import { WorkflowBoardPage } from './pages/WorkflowBoardPage';
 import {
   DpmsOfflineDatabase,
   LocalDraftRecord,
@@ -47,6 +51,9 @@ import { useClinicSessionStore } from './store/sessionStore';
 
 type StaffPageId =
   | 'reception'
+  | 'calendar'
+  | 'workflow-board'
+  | 'roster'
   | 'qr-desk'
   | 'notifications'
   | 'portal-admin'
@@ -69,6 +76,27 @@ const STAFF_PAGES: ReadonlyArray<{
     subtitle: 'Permanent OPD IDs, 5-way Nepali phonetic lookup, 60s walk-in registration & household links',
     badge: 'R1',
     requiredFlag: 'FEAT_CORE_PMS_5WAY_LOOKUP',
+  },
+  {
+    id: 'calendar',
+    path: '/calendar',
+    label: 'BS/AD Calendar & Confirm',
+    subtitle: 'Dual-resource Doctor + Chair calendar, immediate gap finder, 2-way confirmation & waitlist recovery',
+    badge: 'P2',
+  },
+  {
+    id: 'workflow-board',
+    path: '/workflow-board',
+    label: '5-Stage Workflow Board',
+    subtitle: 'Real-time ARRIVED → TRIAGE → WAITING → IN_CHAIR → CHECKOUT queue & Red Emergency priority pinning',
+    badge: 'P2',
+  },
+  {
+    id: 'roster',
+    path: '/roster',
+    label: 'Chairs, Roster & Leaves',
+    subtitle: 'Quota-capped dental chairs, weekly doctor shifts, breaks, holidays, attendance & specialist contracts',
+    badge: 'P2',
   },
   {
     id: 'qr-desk',
@@ -117,7 +145,6 @@ const STAFF_PAGES: ReadonlyArray<{
 ];
 
 const UPCOMING_MODULES: ReadonlyArray<{ label: string; flag: FeatureFlagKey; release: string }> = [
-  { label: '2-Way Visit Confirmation', flag: 'FEAT_2WAY_VISIT_CONFIRM', release: 'R1 · P2' },
   { label: 'RVG Sensor Bridge', flag: 'FEAT_RVG_FOLDER_BRIDGE', release: 'R2 · P3' },
   { label: 'External Lab Portal', flag: 'FEAT_EXTERNAL_LAB_PORTAL', release: 'R3 · P5' },
   { label: 'FIFO Inventory & PO/GRN', flag: 'FEAT_FIFO_INVENTORY_PO_GRN', release: 'R3 · P5' },
@@ -762,6 +789,18 @@ export function App() {
   }
 
   // =========================================================================
+  // 2b. Standalone 1-Tap Appointment Confirmation & Waitlist Claim (/confirm/:token, /waitlist-claim/:token)
+  // =========================================================================
+  if (pathname.startsWith('/confirm/')) {
+    const token = decodeURIComponent(pathname.replace(/^\/confirm\//, ''));
+    return <PublicConfirmPage mode="confirm" token={token} onNavigate={navigate} />;
+  }
+  if (pathname.startsWith('/waitlist-claim/')) {
+    const token = decodeURIComponent(pathname.replace(/^\/waitlist-claim\//, ''));
+    return <PublicConfirmPage mode="waitlist-claim" token={token} onNavigate={navigate} />;
+  }
+
+  // =========================================================================
   // 3. Dedicated Staff Sign-In & Mandatory MFA Screen (when signed out)
   // =========================================================================
   if (!principal || pathname === '/login') {
@@ -1083,6 +1122,45 @@ export function App() {
               )}
             />
           </section>
+        )}
+
+        {/* ================================================================= */}
+        {/* PAGE 1b: Dual-Resource BS/AD Calendar & 2-Way Confirmation (/calendar) */}
+        {/* ================================================================= */}
+        {activePage === 'calendar' && (
+          <SchedulingCalendarPage
+            key={`calendar:${principal.tenantId ?? 'anon'}`}
+            accessToken={accessToken}
+            branchId={activeBranchId}
+            isOnline={isOnline}
+            calendarPrimaryMode={calendarPrimaryMode}
+            twoWayConfirmEnabled={canUseFeature('FEAT_2WAY_VISIT_CONFIRM', 'NEW_WORK')}
+            onNavigate={navigate}
+          />
+        )}
+
+        {/* ================================================================= */}
+        {/* PAGE 1c: Real-Time 5-Stage Workflow Board (/workflow-board)       */}
+        {/* ================================================================= */}
+        {activePage === 'workflow-board' && (
+          <WorkflowBoardPage
+            key={`workflow:${principal.tenantId ?? 'anon'}`}
+            accessToken={accessToken}
+            branchId={activeBranchId}
+            isOnline={isOnline}
+          />
+        )}
+
+        {/* ================================================================= */}
+        {/* PAGE 1d: Physical Dental Chairs, Roster & Leaves (/roster)        */}
+        {/* ================================================================= */}
+        {activePage === 'roster' && (
+          <RosterManagementPage
+            key={`roster:${principal.tenantId ?? 'anon'}`}
+            accessToken={accessToken}
+            branchId={activeBranchId}
+            isOnline={isOnline}
+          />
         )}
 
         {/* ================================================================= */}

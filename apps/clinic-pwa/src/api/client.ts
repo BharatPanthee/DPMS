@@ -1283,4 +1283,408 @@ export const clinicApi = {
       body: input,
     });
   },
+
+  // =========================================================================
+  // Phase 2: Dual-Resource BS/AD Scheduling, Rosters, 2-Way Confirm & Queue
+  // =========================================================================
+  listChairs(accessToken: string, branchId?: string) {
+    const qs = branchId ? `?branchId=${encodeURIComponent(branchId)}` : '';
+    return requestJson<{
+      maxDentalChairs: number;
+      activeDentalChairs: number;
+      chairs: Array<{
+        chairId: string;
+        branchId: string;
+        branchName: string;
+        chairLabel: string;
+        isActive: boolean;
+        cleanupBufferMinutes: number;
+        notes: string | null;
+      }>;
+    }>(`/scheduling/chairs${qs}`, { method: 'GET', accessToken });
+  },
+
+  createChair(
+    accessToken: string,
+    input: { branchId: string; chairLabel: string; cleanupBufferMinutes?: number; notes?: string },
+  ) {
+    return requestJson<{ chairId: string; chairLabel: string; isActive: boolean }>('/scheduling/chairs', {
+      method: 'POST',
+      accessToken,
+      body: input,
+    });
+  },
+
+  updateChair(
+    accessToken: string,
+    chairId: string,
+    input: { chairLabel?: string; isActive?: boolean; cleanupBufferMinutes?: number; notes?: string | null },
+  ) {
+    return requestJson<{ chairId: string; chairLabel: string; isActive: boolean }>(
+      `/scheduling/chairs/${encodeURIComponent(chairId)}`,
+      { method: 'PATCH', accessToken, body: input },
+    );
+  },
+
+  listDoctors(accessToken: string, branchId?: string) {
+    const qs = branchId ? `?branchId=${encodeURIComponent(branchId)}` : '';
+    return requestJson<{
+      doctors: Array<{ doctorId: string; fullName: string; email: string; roles: string[] }>;
+    }>(`/scheduling/doctors${qs}`, { method: 'GET', accessToken });
+  },
+
+  listShifts(accessToken: string, branchId?: string) {
+    const qs = branchId ? `?branchId=${encodeURIComponent(branchId)}` : '';
+    return requestJson<{
+      shifts: Array<{
+        shiftId: string;
+        branchId: string;
+        staffAccountId: string;
+        doctorName: string;
+        dayOfWeek: number;
+        startTimeLocal: string;
+        endTimeLocal: string;
+        breakStartLocal: string | null;
+        breakEndLocal: string | null;
+        travelBufferMinutes: number;
+      }>;
+    }>(`/scheduling/shifts${qs}`, { method: 'GET', accessToken });
+  },
+
+  upsertShift(
+    accessToken: string,
+    input: {
+      branchId: string;
+      staffAccountId: string;
+      dayOfWeek: number;
+      startTimeLocal: string;
+      endTimeLocal: string;
+      breakStartLocal?: string | null;
+      breakEndLocal?: string | null;
+      travelBufferMinutes?: number;
+    },
+  ) {
+    return requestJson<{ shiftId: string }>('/scheduling/shifts', {
+      method: 'POST',
+      accessToken,
+      body: input,
+    });
+  },
+
+  createAvailabilityBlock(
+    accessToken: string,
+    input: {
+      branchId?: string | null;
+      staffAccountId?: string | null;
+      dentalChairId?: string | null;
+      blockType: 'DOCTOR_LEAVE' | 'CLINIC_HOLIDAY' | 'CHAIR_MAINTENANCE';
+      startAtUtc: string;
+      endAtUtc: string;
+      reason: string;
+    },
+  ) {
+    return requestJson<{
+      blockId: string;
+      bsDateFormatted: string;
+      impactedAppointments: Array<{ appointmentId: string; opdId: string; patientName: string; startAtUtc: string }>;
+    }>('/scheduling/blocks', { method: 'POST', accessToken, body: input });
+  },
+
+  logStaffAttendance(
+    accessToken: string,
+    input: { branchId: string; staffAccountId?: string; action: 'CHECK_IN' | 'CHECK_OUT'; notes?: string },
+  ) {
+    return requestJson<{ attendanceId: string; action: string; bsDateFormatted: string }>('/scheduling/attendance', {
+      method: 'POST',
+      accessToken,
+      body: input,
+    });
+  },
+
+  listSpecialistContracts(accessToken: string, branchId?: string) {
+    const qs = branchId ? `?branchId=${encodeURIComponent(branchId)}` : '';
+    return requestJson<{
+      contracts: Array<{
+        contractId: string;
+        doctorName: string;
+        specialty: string;
+        effectiveFromAd: string;
+        effectiveToAd: string | null;
+        scheduleSummary: string | null;
+        commissionReference: string | null;
+      }>;
+    }>(`/scheduling/contracts${qs}`, { method: 'GET', accessToken });
+  },
+
+  createSpecialistContract(
+    accessToken: string,
+    input: {
+      branchId: string;
+      staffAccountId: string;
+      specialty: string;
+      effectiveFromAd: string;
+      effectiveToAd?: string | null;
+      scheduleSummary?: string;
+      commissionReference?: string;
+    },
+  ) {
+    return requestJson<{ contractId: string }>('/scheduling/contracts', {
+      method: 'POST',
+      accessToken,
+      body: input,
+    });
+  },
+
+  fetchCalendar(accessToken: string, branchId: string, dateAd?: string) {
+    const qs = new URLSearchParams({ branchId, ...(dateAd ? { dateAd } : {}) }).toString();
+    return requestJson<{
+      dateAd: string;
+      dateBs: string;
+      chairs: Array<{ chairId: string; chairLabel: string; cleanupBufferMinutes: number }>;
+      appointments: Array<{
+        appointmentId: string;
+        patientId: string;
+        opdId: string;
+        patientName: string;
+        doctorId: string;
+        doctorName: string;
+        dentalChairId: string;
+        chairLabel: string;
+        procedureCode: string;
+        procedureLabel: string;
+        durationMinutes: number;
+        startAtUtc: string;
+        endAtUtc: string;
+        bsDateFormatted: string;
+        confirmStatus: string;
+        attendanceStatus: string;
+        confirmedChannel: string | null;
+      }>;
+      blocks: Array<{
+        blockId: string;
+        blockType: string;
+        startAtUtc: string;
+        endAtUtc: string;
+        reason: string;
+      }>;
+    }>(`/scheduling/calendar?${qs}`, { method: 'GET', accessToken });
+  },
+
+  findImmediateGaps(accessToken: string, branchId: string, minGapMinutes = 15) {
+    return requestJson<{
+      evaluatedAtUtc: string;
+      gaps: Array<{
+        doctorId: string;
+        doctorName: string;
+        chairId: string;
+        chairLabel: string;
+        freeFromUtc: string;
+        freeUntilUtc: string;
+        freeMinutes: number;
+      }>;
+    }>(`/scheduling/gaps?branchId=${encodeURIComponent(branchId)}&minGapMinutes=${minGapMinutes}`, {
+      method: 'GET',
+      accessToken,
+    });
+  },
+
+  bookAppointment(
+    accessToken: string,
+    input: {
+      branchId: string;
+      patientId: string;
+      doctorId: string;
+      dentalChairId: string;
+      procedureCode?: string;
+      procedureLabel?: string;
+      durationMinutes?: number;
+      startAtUtc: string;
+      initialStatus?: 'SLOT_REQUESTED' | 'ACKNOWLEDGED_PENDING' | 'CONFIRMED_BY_PATIENT';
+      occurrenceCount?: number;
+      seriesCalendar?: 'BS' | 'AD';
+      intervalType?: 'WEEKLY' | 'MONTHLY';
+      conflictPolicy?: 'ALL_OR_NONE' | 'ACCEPT_PARTIAL';
+    },
+  ) {
+    return requestJson<{
+      bookedCount: number;
+      appointments: Array<{
+        appointmentId: string;
+        startAtUtc: string;
+        bsDateFormatted: string;
+        confirmStatus: string;
+        confirmToken: string | null;
+      }>;
+      skippedConflicts: Array<{ startAtUtc: string; reason: string }>;
+    }>('/appointments', { method: 'POST', accessToken, body: input });
+  },
+
+  acknowledgeAppointment(accessToken: string, appointmentId: string) {
+    return requestJson<{ appointmentId: string; confirmStatus: string; confirmToken: string; confirmPath: string }>(
+      `/appointments/${encodeURIComponent(appointmentId)}/acknowledge`,
+      { method: 'POST', accessToken, body: {} },
+    );
+  },
+
+  logVerbalConfirm(accessToken: string, appointmentId: string) {
+    return requestJson<{ appointmentId: string; confirmStatus: string; confirmedChannel: string }>(
+      `/appointments/${encodeURIComponent(appointmentId)}/confirm-verbal`,
+      { method: 'POST', accessToken, body: {} },
+    );
+  },
+
+  evaluateConfirmationLeadTimes(accessToken: string) {
+    return requestJson<{
+      deliveryStatus: 'QUEUED';
+      t24RemindersQueuedAppointmentIds: string[];
+      t24OutboxEventIds: string[];
+      t4AtRiskAppointmentIds: string[];
+    }>(
+      '/scheduling/evaluate-lead-times',
+      { method: 'POST', accessToken, body: {} },
+    );
+  },
+
+  releaseAppointmentToWaitlist(accessToken: string, appointmentId: string, reason: string) {
+    return requestJson<{ appointmentId: string; confirmStatus: string; followUpEntryId: string }>(
+      `/appointments/${encodeURIComponent(appointmentId)}/release`,
+      { method: 'POST', accessToken, body: { reason } },
+    );
+  },
+
+  listWaitlist(accessToken: string, branchId?: string) {
+    const qs = branchId ? `?branchId=${encodeURIComponent(branchId)}` : '';
+    return requestJson<{
+      entries: Array<{
+        waitlistEntryId: string;
+        patientId: string;
+        opdId: string;
+        patientName: string;
+        procedureLabel: string;
+        desiredDurationMinutes: number;
+        entrySource: string;
+      }>;
+    }>(`/scheduling/waitlist${qs}`, { method: 'GET', accessToken });
+  },
+
+  addWaitlist(
+    accessToken: string,
+    input: { branchId: string; patientId: string; procedureLabel?: string; desiredDurationMinutes?: number },
+  ) {
+    return requestJson<{ waitlistEntryId: string }>('/scheduling/waitlist', {
+      method: 'POST',
+      accessToken,
+      body: input,
+    });
+  },
+
+  blastWaitlistOffers(accessToken: string, appointmentId: string, waitlistEntryIds: string[]) {
+    return requestJson<{
+      deliveryStatus: 'QUEUED';
+      offersQueued: number;
+      offers: Array<{
+        offerId: string;
+        patientId: string;
+        claimToken: string;
+        claimPath: string;
+        outboxEventId: string;
+        deliveryStatus: 'QUEUED';
+      }>;
+    }>(`/appointments/${encodeURIComponent(appointmentId)}/blast-waitlist`, {
+      method: 'POST',
+      accessToken,
+      body: { waitlistEntryIds },
+    });
+  },
+
+  inspectPublicConfirmToken(token: string) {
+    return requestJson<{
+      appointmentId: string;
+      branchName: string;
+      doctorName: string;
+      procedureLabel: string;
+      startAtUtc: string;
+      endAtUtc: string;
+      bsDateFormatted: string;
+      confirmStatus: string;
+      attendanceStatus: string;
+      canAct: boolean;
+    }>(`/public/appointments/confirm/${encodeURIComponent(token)}`, { method: 'GET' });
+  },
+
+  actOnPublicConfirmToken(input: { token: string; action: 'CONFIRM' | 'RESCHEDULE'; reason?: string }) {
+    return requestJson<{ appointmentId: string; confirmStatus: string; alreadyConfirmed: boolean }>(
+      '/public/appointments/confirm',
+      { method: 'POST', body: input },
+    );
+  },
+
+  claimPublicWaitlistOffer(token: string) {
+    return requestJson<{ claimed: boolean; appointmentId: string; bsDateFormatted: string; startAtUtc: string }>(
+      '/public/waitlist/claim',
+      { method: 'POST', body: { token } },
+    );
+  },
+
+  fetchWorkflowBoard(accessToken: string, branchId: string, dateAd?: string) {
+    const qs = new URLSearchParams({ branchId, ...(dateAd ? { dateAd } : {}) }).toString();
+    return requestJson<{
+      businessDateAd: string;
+      businessDateBs: string;
+      arrivals: Array<{
+        arrivalId: string;
+        patientId: string;
+        opdId: string;
+        patientName: string;
+        doctorName: string | null;
+        chairLabel: string | null;
+        tokenDisplay: string;
+        stage: string;
+        painScore: number | null;
+        chiefComplaint: string | null;
+        priorityFlag: boolean;
+        priorityReason: string | null;
+        overrunConflictAlert: boolean;
+        waitMinutes: number;
+        prolongedWait: boolean;
+      }>;
+    }>(`/workflow/board?${qs}`, { method: 'GET', accessToken });
+  },
+
+  checkInWorkflowArrival(
+    accessToken: string,
+    input: {
+      branchId: string;
+      patientId: string;
+      assignedDoctorId?: string | null;
+      assignedChairId?: string | null;
+      painScore?: number | null;
+      chiefComplaint?: string | null;
+      emergencyOverride?: boolean;
+      emergencyReason?: string | null;
+      bypassTriage?: boolean;
+    },
+  ) {
+    return requestJson<{ arrivalId: string; tokenDisplay: string; stage: string; priorityFlag: boolean }>(
+      '/workflow/checkin',
+      { method: 'POST', accessToken, body: input },
+    );
+  },
+
+  transitionWorkflowStage(
+    accessToken: string,
+    arrivalId: string,
+    input: {
+      nextStage: string;
+      assignedDoctorId?: string | null;
+      assignedChairId?: string | null;
+      emergencyOverride?: boolean;
+      emergencyReason?: string | null;
+    },
+  ) {
+    return requestJson<{ arrivalId: string; stage: string; priorityFlag: boolean; overrunConflictAlert: boolean }>(
+      `/workflow/arrivals/${encodeURIComponent(arrivalId)}/stage`,
+      { method: 'PATCH', accessToken, body: input },
+    );
+  },
 };

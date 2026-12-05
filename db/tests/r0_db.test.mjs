@@ -13,7 +13,7 @@ import pg from 'pg';
 
 const require = createRequire(import.meta.url);
 const { IdempotencyService } = require('../../apps/api/dist/common/idempotency/idempotency.service.js');
-const { dispatchOutboxBatch, processOutboxEventAtomically } = require('../../apps/api/dist/worker.js');
+const { dispatchOutboxBatch, processOutboxEventAtomically, handleSchedulingOutboxEvent } = require('../../apps/api/dist/worker.js');
 const { DatabaseService } = require('../../apps/api/dist/common/db/database.service.js');
 const { AuditService } = require('../../apps/api/dist/modules/audit/audit.service.js');
 const { AuthService } = require('../../apps/api/dist/modules/auth/auth.service.js');
@@ -30,8 +30,13 @@ const {
   NotificationsService,
   computeWebhookSignature,
 } = require('../../apps/api/dist/modules/notifications/notifications.service.js');
+const {
+  SesSandboxEmailAdapter,
+  NepalSmsGatewayAdapter,
+} = require('../../apps/api/dist/modules/notifications/notification-providers.js');
 const { QrCheckinService } = require('../../apps/api/dist/modules/qr-checkin/qr-checkin.service.js');
 const { PatientPortalService } = require('../../apps/api/dist/modules/portal/portal.service.js');
+const { SchedulingService } = require('../../apps/api/dist/modules/scheduling/scheduling.service.js');
 
 const adminUrl = process.env.DATABASE_ADMIN_URL;
 const runtimeUrl = process.env.DATABASE_URL;
@@ -4035,6 +4040,897 @@ if (!adminUrl || !runtimeUrl) {
         portalService.getPatientPortalOverview(t.tenantId, login.portalAccountId, adultB.patientId),
         (err) => err?.getStatus?.() === 403,
       );
+    } finally {
+      await entitlementsCache.onModuleDestroy();
+      await dbService.onModuleDestroy();
+    }
+  });
+
+  test('Phase 2 (US-P2-001..004 / AT-SCH-01 & AT-SCH-02): Chair quota trigger, doctor rosters/leaves/attendance/contracts, dual-resource GiST overlap exclusion, BS recurring series & immediate gap finder', async () => {
+    const dbService = new DatabaseService();
+    const auditService = new AuditService();
+    const idempotencyService = new IdempotencyService();
+    const outboxService = new OutboxService();
+    const authService = new AuthService(dbService, auditService);
+    const entitlementsCache = new EntitlementCacheService(dbService);
+    const patientsService = new PatientsService(dbService, idempotencyService, auditService);
+    const schedulingService = new SchedulingService(
+      dbService,
+      outboxService,
+      auditService,
+      authService,
+      entitlementsCache,
+    );
+
+    try {
+      const t = await provisionTenant('p2-sched', 10);
+      await adminPool.query('UPDATE tenant_licenses SET max_dental_chairs = 2 WHERE tenant_id = $1', [t.tenantId]);
+
+      const branch2Id = crypto.randomUUID();
+      await withTenant(runtimePool, t.tenantId, (c) =>
+        c.query('INSERT INTO branches (id, tenant_id, legal_entity_id, name, code) VALUES ($1,$2,$3,$4,$5)', [
+          branch2Id,
+          t.tenantId,
+          t.legalEntityId,
+          'Patan Branch',
+          'PAT',
+        ]),
+      );
+
+      // Create doctor account + membership
+      const doctorId = crypto.randomUUID();
+      const docEmail = `dr-${doctorId.slice(0, 8)}@everest.np`;
+      await adminPool.query(
+        'INSERT INTO staff_accounts (id, tenant_id, email, password_hash, full_name) VALUES ($1,$2,$3,$4,$5)',
+        [doctorId, t.tenantId, docEmail, 'hash-placeholder', 'Dr. Suman Karki'],
+      );
+      const memId = crypto.randomUUID();
+      await withTenant(runtimePool, t.tenantId, async (c) => {
+        await c.query(
+          'INSERT INTO staff_memberships (id, tenant_id, staff_account_id, is_active) VALUES ($1,$2,$3,true)',
+          [memId, t.tenantId, doctorId],
+        );
+        await c.query(
+          "INSERT INTO membership_roles (tenant_id, membership_id, role) VALUES ($1,$2,'DENTIST_SPECIALIST')",
+          [t.tenantId, memId],
+        );
+        await c.query(
+          'INSERT INTO membership_branches (tenant_id, membership_id, branch_id) VALUES ($1,$2,$3), ($1,$2,$4)',
+          [t.tenantId, memId, t.branchId, branch2Id],
+        );
+      });
+
+      const actorBase = {
+        tenantId: t.tenantId,
+        actorId: doctorId,
+        actorRole: 'CLINIC_OWNER_ADMIN',
+        actorBranchIds: [t.branchId, branch2Id],
+      };
+
+      // 1. Chair Registry + License Quota Enforcement (max_dental_chairs = 2)
+      const ch1 = await schedulingService.createChair({
+        ...actorBase,
+        branchId: t.branchId,
+        chairLabel: 'Chair 1 - Operatory A',
+        cleanupBufferMinutes: 10,
+        requestId: 'req-p2-ch1',
+      });
+      const ch2 = await schedulingService.createChair({
+        ...actorBase,
+        branchId: branch2Id,
+        chairLabel: 'Chair 2 - Patan',
+        cleanupBufferMinutes: 10,
+        requestId: 'req-p2-ch2',
+      });
+      await assert.rejects(
+        schedulingService.createChair({
+          ...actorBase,
+          branchId: t.branchId,
+          chairLabel: 'Chair 3 - Over Quota',
+          requestId: 'req-p2-ch3',
+        }),
+        (err) => err?.getStatus?.() === 403 && err?.getResponse?.()?.code === 'CHAIR_QUOTA_EXCEEDED',
+      );
+
+      // 2. Doctor Shift Template + Attendance + Specialist Contract
+      // Configure shift for every weekday (0..6) 09:00-17:00 NPT with lunch 13:00-13:30 NPT
+      let shift;
+      for (let dow = 0; dow <= 6; dow += 1) {
+        shift = await schedulingService.upsertShiftTemplate({
+          ...actorBase,
+          branchId: t.branchId,
+          staffAccountId: doctorId,
+          dayOfWeek: dow,
+          startTimeLocal: '09:00',
+          endTimeLocal: '17:00',
+          breakStartLocal: '13:00',
+          breakEndLocal: '13:30',
+          requestId: `req-p2-shift-${dow}`,
+        });
+      }
+      assert.ok(shift.shiftId);
+      const att = await schedulingService.logStaffAttendance({
+        ...actorBase,
+        branchId: t.branchId,
+        staffAccountId: doctorId,
+        action: 'CHECK_IN',
+        notes: 'Morning arrival',
+        requestId: 'req-p2-att',
+      });
+      assert.equal(att.action, 'CHECK_IN');
+      const contract = await schedulingService.createSpecialistContract({
+        ...actorBase,
+        branchId: t.branchId,
+        staffAccountId: doctorId,
+        specialty: 'Endodontist',
+        effectiveFromAd: '2026-06-01',
+        scheduleSummary: 'Mon/Wed/Fri',
+        requestId: 'req-p2-contract',
+      });
+      assert.ok(contract.contractId);
+
+      // Register two patients
+      const p1 = await patientsService.registerPatient({
+        tenantId: t.tenantId,
+        branchId: t.branchId,
+        actorId: doctorId,
+        actorRole: 'RECEPTIONIST',
+        idempotencyKey: `idem-p2-p1-${crypto.randomUUID()}`,
+        requestId: 'req-p2-p1',
+        fullName: 'Aarav Sharma',
+        gender: 'MALE',
+        estimatedAgeValue: 30,
+        estimatedAgeUnit: 'YEARS',
+        phonePrimary: '9841222333',
+        noEmailConfirmed: true,
+      });
+      const p2 = await patientsService.registerPatient({
+        tenantId: t.tenantId,
+        branchId: t.branchId,
+        actorId: doctorId,
+        actorRole: 'RECEPTIONIST',
+        idempotencyKey: `idem-p2-p2-${crypto.randomUUID()}`,
+        requestId: 'req-p2-p2',
+        fullName: 'Sita Gurung',
+        gender: 'FEMALE',
+        estimatedAgeValue: 26,
+        estimatedAgeUnit: 'YEARS',
+        phonePrimary: '9841444555',
+        noEmailConfirmed: true,
+      });
+
+      // 3. Dual-Resource GiST Overlap Exclusion (Chair + Cleanup Buffer & Cross-Branch Doctor) + Shift/Break Validation
+      // Outside shift (08:00 NPT) and overlapping lunch break (13:15 NPT) MUST be rejected with OUTSIDE_DOCTOR_SHIFT
+      await assert.rejects(
+        schedulingService.bookAppointment({
+          ...actorBase,
+          branchId: t.branchId,
+          patientId: p1.patientId,
+          doctorId,
+          dentalChairId: ch1.chairId,
+          procedureCode: 'CONSULT',
+          durationMinutes: 30,
+          startAtUtc: '2026-07-15T02:15:00.000Z', // 08:00 NPT (< 09:00 shift start)
+          initialStatus: 'ACKNOWLEDGED_PENDING',
+          requestId: 'req-p2-outside-shift',
+        }),
+        (err) => err?.getStatus?.() === 409 && err?.getResponse?.()?.code === 'OUTSIDE_DOCTOR_SHIFT',
+      );
+      await assert.rejects(
+        schedulingService.bookAppointment({
+          ...actorBase,
+          branchId: t.branchId,
+          patientId: p1.patientId,
+          doctorId,
+          dentalChairId: ch1.chairId,
+          procedureCode: 'CONSULT',
+          durationMinutes: 30,
+          startAtUtc: '2026-07-15T07:30:00.000Z', // 13:15 NPT (during 13:00-13:30 lunch break)
+          initialStatus: 'ACKNOWLEDGED_PENDING',
+          requestId: 'req-p2-lunch-break',
+        }),
+        (err) => err?.getStatus?.() === 409 && err?.getResponse?.()?.code === 'OUTSIDE_DOCTOR_SHIFT',
+      );
+
+      const slotStart = '2026-07-15T04:15:00.000Z'; // 10:00 NPT
+      const booked1 = await schedulingService.bookAppointment({
+        ...actorBase,
+        branchId: t.branchId,
+        patientId: p1.patientId,
+        doctorId,
+        dentalChairId: ch1.chairId,
+        procedureCode: 'RCT_SITTING',
+        durationMinutes: 60,
+        startAtUtc: slotStart, // 10:00-11:00 NPT (+10m cleanup => chair reserved until 11:10 NPT)
+        initialStatus: 'ACKNOWLEDGED_PENDING',
+        requestId: 'req-p2-book1',
+      });
+      assert.equal(booked1.bookedCount, 1);
+
+      // Chair cleanup buffer enforcement (P2 fix): booking at 11:00 NPT (inside 10m cleanup) MUST fail with 409 RESOURCE_OVERLAP!
+      await assert.rejects(
+        schedulingService.bookAppointment({
+          ...actorBase,
+          branchId: t.branchId,
+          patientId: p2.patientId,
+          doctorId,
+          dentalChairId: ch1.chairId,
+          procedureCode: 'CONSULT',
+          durationMinutes: 15,
+          startAtUtc: '2026-07-15T05:15:00.000Z', // 11:00 NPT (within 11:00-11:10 cleanup buffer)
+          initialStatus: 'ACKNOWLEDGED_PENDING',
+          requestId: 'req-p2-cleanup-clash',
+        }),
+        (err) => err?.getStatus?.() === 409 && err?.getResponse?.()?.code === 'RESOURCE_OVERLAP',
+      );
+
+      // Booking at 11:10 NPT (after 10m cleanup buffer) succeeds!
+      const afterCleanup = await schedulingService.bookAppointment({
+        ...actorBase,
+        branchId: t.branchId,
+        patientId: p2.patientId,
+        doctorId,
+        dentalChairId: ch1.chairId,
+        procedureCode: 'CONSULT',
+        durationMinutes: 15,
+        startAtUtc: '2026-07-15T05:25:00.000Z', // 11:10 NPT
+        initialStatus: 'ACKNOWLEDGED_PENDING',
+        requestId: 'req-p2-after-cleanup',
+      });
+      assert.equal(afterCleanup.bookedCount, 1);
+
+      // Cross-branch same-doctor overlap on Chair 2 MUST fail with 409 RESOURCE_OVERLAP
+      await assert.rejects(
+        schedulingService.bookAppointment({
+          ...actorBase,
+          branchId: branch2Id,
+          patientId: p2.patientId,
+          doctorId,
+          dentalChairId: ch2.chairId,
+          procedureCode: 'CONSULT',
+          durationMinutes: 30,
+          startAtUtc: '2026-07-15T04:30:00.000Z',
+          initialStatus: 'ACKNOWLEDGED_PENDING',
+          requestId: 'req-p2-overlap-doc',
+        }),
+        (err) => err?.getStatus?.() === 409 && err?.getResponse?.()?.code === 'RESOURCE_OVERLAP',
+      );
+
+      // SLOT_REQUESTED does NOT hold chair/doctor (overlap with active reservation is permitted until acknowledged)
+      const reqOnly = await schedulingService.bookAppointment({
+        ...actorBase,
+        branchId: t.branchId,
+        patientId: p2.patientId,
+        doctorId,
+        dentalChairId: ch1.chairId,
+        procedureCode: 'CONSULT',
+        durationMinutes: 15,
+        startAtUtc: slotStart,
+        initialStatus: 'SLOT_REQUESTED',
+        requestId: 'req-p2-slot-req',
+      });
+      assert.equal(reqOnly.appointments[0].confirmStatus, 'SLOT_REQUESTED');
+
+      // 4. Doctor Leave Block reports impacted appointments (both booked1 and afterCleanup on 2026-07-15)
+      const leaveRes = await schedulingService.createAvailabilityBlock({
+        ...actorBase,
+        branchId: t.branchId,
+        staffAccountId: doctorId,
+        blockType: 'DOCTOR_LEAVE',
+        startAtUtc: '2026-07-15T00:00:00.000Z',
+        endAtUtc: '2026-07-15T18:00:00.000Z',
+        reason: 'Dental conference',
+        requestId: 'req-p2-leave',
+      });
+      assert.equal(leaveRes.impactedAppointments.length, 2);
+      assert.ok(leaveRes.impactedAppointments.some((a) => a.appointmentId === booked1.appointments[0].appointmentId));
+
+      // 5. BS Monthly Recurring Series: ALL_OR_NONE rolls back on conflict; ACCEPT_PARTIAL skips conflict
+      await assert.rejects(
+        schedulingService.bookAppointment({
+          ...actorBase,
+          branchId: t.branchId,
+          patientId: p2.patientId,
+          doctorId,
+          dentalChairId: ch1.chairId,
+          procedureCode: 'ORTHO_ADJUST',
+          durationMinutes: 20,
+          startAtUtc: slotStart, // collides on occurrence #1
+          occurrenceCount: 2,
+          seriesCalendar: 'BS',
+          intervalType: 'MONTHLY',
+          conflictPolicy: 'ALL_OR_NONE',
+          requestId: 'req-p2-rec-all',
+        }),
+        (err) => err?.getStatus?.() === 409 && err?.getResponse?.()?.code === 'AVAILABILITY_BLOCKED',
+      );
+
+      const partialRes = await schedulingService.bookAppointment({
+        ...actorBase,
+        branchId: t.branchId,
+        patientId: p2.patientId,
+        doctorId,
+        dentalChairId: ch1.chairId,
+        procedureCode: 'ORTHO_ADJUST',
+        durationMinutes: 20,
+        startAtUtc: slotStart, // occurrence #1 conflicts, occurrence #2 succeeds
+        occurrenceCount: 2,
+        seriesCalendar: 'BS',
+        intervalType: 'MONTHLY',
+        conflictPolicy: 'ACCEPT_PARTIAL',
+        requestId: 'req-p2-rec-partial',
+      });
+      assert.equal(partialRes.bookedCount, 1);
+      assert.equal(partialRes.skippedConflicts.length, 1);
+
+      // 6. Immediate Chair Gap Finder executes cleanly
+      const gapRes = await schedulingService.findImmediateGaps({
+        tenantId: t.tenantId,
+        branchId: t.branchId,
+        minGapMinutes: 15,
+        actorBranchIds: [t.branchId, branch2Id],
+      });
+      assert.ok(Array.isArray(gapRes.gaps));
+    } finally {
+      await entitlementsCache.onModuleDestroy();
+      await dbService.onModuleDestroy();
+    }
+  });
+
+  test('Phase 2 (US-P2-005..008 / AT-SCH-03 & AT-SCH-04): 2-Way Confirmation FSM, read-only GET link, T-24h/T-4h non-auto-cancel, release follow-up & atomic single-winner waitlist claim', async () => {
+    const dbService = new DatabaseService();
+    const auditService = new AuditService();
+    const idempotencyService = new IdempotencyService();
+    const outboxService = new OutboxService();
+    const authService = new AuthService(dbService, auditService);
+    const entitlementsCache = new EntitlementCacheService(dbService);
+    const patientsService = new PatientsService(dbService, idempotencyService, auditService);
+    const schedulingService = new SchedulingService(
+      dbService,
+      outboxService,
+      auditService,
+      authService,
+      entitlementsCache,
+    );
+
+    try {
+      const t = await provisionTenant('p2-confirm', 10);
+      await adminPool.query(
+        `UPDATE tenant_licenses
+            SET feature_flags = jsonb_set(COALESCE(feature_flags, '{}'::jsonb), '{FEAT_2WAY_VISIT_CONFIRM}', 'true'::jsonb)
+          WHERE tenant_id = $1`,
+        [t.tenantId],
+      );
+      await entitlementsCache.invalidate(t.tenantId);
+
+      const doctorId = crypto.randomUUID();
+      await adminPool.query(
+        'INSERT INTO staff_accounts (id, tenant_id, email, password_hash, full_name) VALUES ($1,$2,$3,$4,$5)',
+        [doctorId, t.tenantId, `dr2-${doctorId.slice(0, 8)}@everest.np`, 'hash', 'Dr. Maya Thapa'],
+      );
+      const memId = crypto.randomUUID();
+      await withTenant(runtimePool, t.tenantId, async (c) => {
+        await c.query(
+          'INSERT INTO staff_memberships (id, tenant_id, staff_account_id, is_active) VALUES ($1,$2,$3,true)',
+          [memId, t.tenantId, doctorId],
+        );
+        await c.query(
+          "INSERT INTO membership_roles (tenant_id, membership_id, role) VALUES ($1,$2,'DENTIST_SPECIALIST')",
+          [t.tenantId, memId],
+        );
+        await c.query(
+          'INSERT INTO membership_branches (tenant_id, membership_id, branch_id) VALUES ($1,$2,$3)',
+          [t.tenantId, memId, t.branchId],
+        );
+      });
+      const actorBase = {
+        tenantId: t.tenantId,
+        actorId: doctorId,
+        actorRole: 'CLINIC_OWNER_ADMIN',
+        actorBranchIds: [t.branchId],
+      };
+
+      const ch = await schedulingService.createChair({
+        ...actorBase,
+        branchId: t.branchId,
+        chairLabel: 'Chair A',
+        requestId: 'req-p2c-ch',
+      });
+      const p1 = await patientsService.registerPatient({
+        tenantId: t.tenantId,
+        branchId: t.branchId,
+        actorId: doctorId,
+        actorRole: 'RECEPTIONIST',
+        idempotencyKey: `idem-p2c-p1-${crypto.randomUUID()}`,
+        requestId: 'req-p2c-p1',
+        fullName: 'Bikram Rai',
+        gender: 'MALE',
+        estimatedAgeValue: 35,
+        estimatedAgeUnit: 'YEARS',
+        phonePrimary: '9841666777',
+        noEmailConfirmed: true,
+      });
+      const p2 = await patientsService.registerPatient({
+        tenantId: t.tenantId,
+        branchId: t.branchId,
+        actorId: doctorId,
+        actorRole: 'RECEPTIONIST',
+        idempotencyKey: `idem-p2c-p2-${crypto.randomUUID()}`,
+        requestId: 'req-p2c-p2',
+        fullName: 'Nisha Lama',
+        gender: 'FEMALE',
+        estimatedAgeValue: 28,
+        estimatedAgeUnit: 'YEARS',
+        phonePrimary: '9841888999',
+        noEmailConfirmed: true,
+      });
+      const p3 = await patientsService.registerPatient({
+        tenantId: t.tenantId,
+        branchId: t.branchId,
+        actorId: doctorId,
+        actorRole: 'RECEPTIONIST',
+        idempotencyKey: `idem-p2c-p3-${crypto.randomUUID()}`,
+        requestId: 'req-p2c-p3',
+        fullName: 'Kiran Adhikari',
+        gender: 'MALE',
+        estimatedAgeValue: 42,
+        estimatedAgeUnit: 'YEARS',
+        phonePrimary: '9841000111',
+        noEmailConfirmed: true,
+      });
+
+      // 1. SLOT_REQUESTED -> Acknowledge -> Read-Only GET -> Deliberate POST CONFIRM
+      const futureStart = new Date(Date.now() + 48 * 3600_000).toISOString();
+      const reqBooked = await schedulingService.bookAppointment({
+        ...actorBase,
+        branchId: t.branchId,
+        patientId: p1.patientId,
+        doctorId,
+        dentalChairId: ch.chairId,
+        procedureCode: 'SCALING',
+        durationMinutes: 30,
+        startAtUtc: futureStart,
+        initialStatus: 'SLOT_REQUESTED',
+        requestId: 'req-p2c-req1',
+      });
+      const apptId = reqBooked.appointments[0].appointmentId;
+
+      const acked = await schedulingService.acknowledgeSlotRequest({
+        ...actorBase,
+        appointmentId: apptId,
+        requestId: 'req-p2c-ack',
+      });
+      assert.equal(acked.confirmStatus, 'ACKNOWLEDGED_PENDING');
+      assert.ok(acked.confirmToken);
+
+      // GET inspect MUST NOT mutate confirm_status
+      const inspected = await schedulingService.inspectConfirmationToken(acked.confirmToken);
+      assert.equal(inspected.confirmStatus, 'ACKNOWLEDGED_PENDING');
+      assert.equal(inspected.canAct, true);
+
+      // Deliberate POST CONFIRM mutates state & is idempotent
+      const confirmed = await schedulingService.actOnConfirmationToken({
+        token: acked.confirmToken,
+        action: 'CONFIRM',
+      });
+      assert.equal(confirmed.confirmStatus, 'CONFIRMED_BY_PATIENT');
+      assert.equal(confirmed.alreadyConfirmed, false);
+
+      const confirmedAgain = await schedulingService.actOnConfirmationToken({
+        token: acked.confirmToken,
+        action: 'CONFIRM',
+      });
+      assert.equal(confirmedAgain.alreadyConfirmed, true);
+
+      // Attendance status updates independently of confirmation status
+      const attUpdated = await schedulingService.updateAttendanceStatus({
+        ...actorBase,
+        appointmentId: apptId,
+        attendanceStatus: 'ARRIVED',
+        requestId: 'req-p2c-att',
+      });
+      assert.equal(attUpdated.attendanceStatus, 'ARRIVED');
+
+      // 2. T-4h UNCONFIRMED_AT_RISK evaluation (never auto-cancels) -> Release -> Atomic Single-Winner Waitlist Blast
+      const soonStart = new Date(Date.now() + 2 * 60_000).toISOString(); // T-2m also exercises minimum 5-minute token TTL
+      const soonAppt = await schedulingService.bookAppointment({
+        ...actorBase,
+        branchId: t.branchId,
+        patientId: p1.patientId,
+        doctorId,
+        dentalChairId: ch.chairId,
+        procedureCode: 'FILLING',
+        durationMinutes: 45,
+        startAtUtc: soonStart,
+        initialStatus: 'ACKNOWLEDGED_PENDING',
+        requestId: 'req-p2c-soon',
+      });
+      const soonId = soonAppt.appointments[0].appointmentId;
+      const staleToken = soonAppt.appointments[0].confirmToken;
+
+      const evalRes = await schedulingService.evaluateConfirmationLeadTimes({
+        ...actorBase,
+        requestId: 'req-p2c-eval',
+      });
+      assert.equal(evalRes.deliveryStatus, 'QUEUED');
+      assert.ok(evalRes.t24RemindersQueuedAppointmentIds.includes(soonId));
+      assert.equal(evalRes.t24OutboxEventIds.length, 1);
+      assert.ok(evalRes.t4AtRiskAppointmentIds.includes(soonId));
+
+      const reminderEvent = await withTenant(runtimePool, t.tenantId, (c) => c.query(
+        "SELECT payload_json FROM outbox_events WHERE tenant_id = $1 AND aggregate_id = $2 AND event_type = 'APPOINTMENT_T24_REMINDER_QUEUED'",
+        [t.tenantId, soonId],
+      ));
+      const reminderToken = reminderEvent.rows[0].payload_json.confirmPath.slice('/confirm/'.length);
+      assert.equal(reminderToken, staleToken, 'Reminder must preserve the original valid confirmation link');
+      const reminderInspection = await schedulingService.inspectConfirmationToken(reminderToken);
+      assert.equal(reminderInspection.canAct, true);
+
+      // Verify T-24h reminder outbox event was persisted transactionally
+      const remOutbox = await withTenant(runtimePool, t.tenantId, (c) =>
+        c.query(
+          "SELECT event_type FROM outbox_events WHERE tenant_id = $1 AND aggregate_id = $2 AND event_type = 'APPOINTMENT_T24_REMINDER_QUEUED'",
+          [t.tenantId, soonId],
+        ),
+      );
+      assert.equal(remOutbox.rowCount, 1);
+
+      // Release to waitlist -> invalidates stale confirm token & creates RESCHEDULE_FOLLOWUP
+      const released = await schedulingService.releaseAppointmentToWaitlist({
+        ...actorBase,
+        appointmentId: soonId,
+        reason: 'No answer on phone follow-up',
+        requestId: 'req-p2c-rel',
+      });
+      assert.equal(released.confirmStatus, 'RELEASED_TO_WAITLIST');
+      assert.ok(released.followUpEntryId);
+
+      // Stale confirm link MUST be rejected with 410 Gone
+      await assert.rejects(
+        schedulingService.actOnConfirmationToken({ token: staleToken, action: 'CONFIRM' }),
+        (err) => err?.getStatus?.() === 410,
+      );
+
+      // Add p2 and p3 to short-notice waitlist & blast slot recovery offers
+      const w2 = await schedulingService.addWaitlistEntry({
+        ...actorBase,
+        branchId: t.branchId,
+        patientId: p2.patientId,
+        procedureLabel: 'Filling',
+        desiredDurationMinutes: 45,
+        requestId: 'req-p2c-w2',
+      });
+      const w3 = await schedulingService.addWaitlistEntry({
+        ...actorBase,
+        branchId: t.branchId,
+        patientId: p3.patientId,
+        procedureLabel: 'Filling',
+        desiredDurationMinutes: 45,
+        requestId: 'req-p2c-w3',
+      });
+      const blast = await schedulingService.blastWaitlistOffers({
+        ...actorBase,
+        releasedAppointmentId: soonId,
+        waitlistEntryIds: [w2.waitlistEntryId, w3.waitlistEntryId],
+        requestId: 'req-p2c-blast',
+      });
+      assert.equal(blast.deliveryStatus, 'QUEUED');
+      assert.equal(blast.offersQueued, 2);
+
+      // Verify transactional outbox events were queued for every waitlist offer
+      const offerOutbox = await withTenant(runtimePool, t.tenantId, (c) =>
+        c.query(
+          "SELECT COUNT(*)::int AS cnt FROM outbox_events WHERE tenant_id = $1 AND event_type = 'WAITLIST_SLOT_OFFER_QUEUED'",
+          [t.tenantId],
+        ),
+      );
+      assert.equal(offerOutbox.rows[0].cnt, 2);
+
+      // P1 end-to-end verification: consume queued T-24h reminder + waitlist blast outbox events
+      // through handleSchedulingOutboxEvent -> NotificationsService dispatch -> outbox PROCESSED!
+      const usageMeter = new UsageMeterService(dbService, auditService);
+      const notificationsService = new NotificationsService(
+        dbService,
+        idempotencyService,
+        outboxService,
+        auditService,
+        patientsService,
+        usageMeter,
+        entitlementsCache,
+        new SesSandboxEmailAdapter(),
+        new NepalSmsGatewayAdapter(),
+      );
+      const pendingSchedEvents = await withTenant(runtimePool, t.tenantId, (c) =>
+        c.query(
+          `SELECT id, tenant_id, aggregate_type, aggregate_id, event_type, payload_json
+             FROM outbox_events
+            WHERE tenant_id = $1
+              AND event_type IN ('APPOINTMENT_T24_REMINDER_QUEUED', 'WAITLIST_SLOT_OFFER_QUEUED')
+              AND status = 'PENDING'`,
+          [t.tenantId],
+        ),
+      );
+      assert.equal(pendingSchedEvents.rowCount, 3, 'Expected 1 T-24h reminder + 2 waitlist offer outbox events');
+      for (const ev of pendingSchedEvents.rows) {
+        const consumed = await handleSchedulingOutboxEvent(adminPool, notificationsService, ev.event_type, {
+          event_id: ev.id,
+          tenant_id: ev.tenant_id,
+          aggregate_type: ev.aggregate_type,
+          aggregate_id: ev.aggregate_id,
+          payload: ev.payload_json,
+        });
+        assert.equal(consumed.handled, true);
+        assert.equal(consumed.duplicate, false);
+        assert.ok(consumed.intentId, 'Consumer must create a real notification intent');
+        assert.ok((consumed.dispatchedCount ?? 0) >= 1, 'Consumer must dispatch notification deliveries');
+
+        // Re-delivery of same outbox event is idempotent
+        const redelivered = await handleSchedulingOutboxEvent(adminPool, notificationsService, ev.event_type, {
+          event_id: ev.id,
+          tenant_id: ev.tenant_id,
+          aggregate_type: ev.aggregate_type,
+          aggregate_id: ev.aggregate_id,
+          payload: ev.payload_json,
+        });
+        assert.equal(redelivered.duplicate, true);
+      }
+
+      const processedCountRes = await withTenant(runtimePool, t.tenantId, (c) =>
+        c.query(
+          `SELECT COUNT(*)::int AS cnt FROM outbox_events
+            WHERE tenant_id = $1
+              AND event_type IN ('APPOINTMENT_T24_REMINDER_QUEUED', 'WAITLIST_SLOT_OFFER_QUEUED')
+              AND status = 'PROCESSED'`,
+          [t.tenantId],
+        ),
+      );
+      assert.equal(processedCountRes.rows[0].cnt, 3, 'All 3 scheduling outbox events must be marked PROCESSED');
+
+      const dispatchedDeliveriesRes = await withTenant(runtimePool, t.tenantId, (c) =>
+        c.query(
+          `SELECT COUNT(*)::int AS cnt
+             FROM notification_channel_deliveries d
+             JOIN notification_intents i ON i.tenant_id = d.tenant_id AND i.id = d.intent_id
+            WHERE d.tenant_id = $1
+              AND i.source_event_type IN ('APPOINTMENT_T24_REMINDER_QUEUED', 'WAITLIST_SLOT_OFFER_QUEUED')
+              AND d.status IN ('PROVIDER_ACCEPTED', 'DELIVERED', 'SUPPRESSED')`,
+          [t.tenantId],
+        ),
+      );
+      assert.ok(dispatchedDeliveriesRes.rows[0].cnt >= 3, 'Dispatched notification deliveries must be persisted');
+
+      // P2 verification: Waitlist claim MUST revalidate current chair activity & doctor leave before claiming!
+      await schedulingService.updateChair({
+        ...actorBase,
+        chairId: ch.chairId,
+        isActive: false,
+        requestId: 'req-p2c-deact-ch',
+      });
+      await assert.rejects(
+        schedulingService.claimWaitlistOffer(blast.offers[0].claimToken),
+        (err) => err?.getStatus?.() === 409 && err?.getResponse?.()?.code === 'CHAIR_UNAVAILABLE',
+      );
+      await schedulingService.updateChair({
+        ...actorBase,
+        chairId: ch.chairId,
+        isActive: true,
+        requestId: 'req-p2c-react-ch',
+      });
+
+      // Concurrent first-click-wins claim (deadlock-free advisory lock before row locks):
+      // EXACTLY ONE succeeds, the other gets 409 SLOT_ALREADY_CLAIMED (never 40P01 deadlock!)
+      const [claimA, claimB] = await Promise.allSettled([
+        schedulingService.claimWaitlistOffer(blast.offers[0].claimToken),
+        schedulingService.claimWaitlistOffer(blast.offers[1].claimToken),
+      ]);
+      const fulfilled = [claimA, claimB].filter((r) => r.status === 'fulfilled');
+      const rejected = [claimA, claimB].filter((r) => r.status === 'rejected');
+      assert.equal(fulfilled.length, 1, 'Exactly one patient must win the atomic waitlist slot');
+      assert.equal(rejected.length, 1, 'Second concurrent claim must lose atomically');
+      assert.equal(rejected[0].reason?.getStatus?.(), 409);
+      assert.equal(rejected[0].reason?.getResponse?.()?.code, 'SLOT_ALREADY_CLAIMED');
+    } finally {
+      await entitlementsCache.onModuleDestroy();
+      await dbService.onModuleDestroy();
+    }
+  });
+
+  test('Phase 2 (US-P2-009 & US-P2-010 / AT-SCH-05): 5-Stage Patient Workflow Board, routine triage bypass, Pain Score >= 8 auto Emergency Priority pinning & manual override', async () => {
+    const dbService = new DatabaseService();
+    const auditService = new AuditService();
+    const idempotencyService = new IdempotencyService();
+    const outboxService = new OutboxService();
+    const authService = new AuthService(dbService, auditService);
+    const entitlementsCache = new EntitlementCacheService(dbService);
+    const patientsService = new PatientsService(dbService, idempotencyService, auditService);
+    const schedulingService = new SchedulingService(
+      dbService,
+      outboxService,
+      auditService,
+      authService,
+      entitlementsCache,
+    );
+
+    try {
+      const t = await provisionTenant('p2-workflow', 10);
+      const doctorId = crypto.randomUUID();
+      await adminPool.query(
+        'INSERT INTO staff_accounts (id, tenant_id, email, password_hash, full_name) VALUES ($1,$2,$3,$4,$5)',
+        [doctorId, t.tenantId, `dr3-${doctorId.slice(0, 8)}@everest.np`, 'hash', 'Dr. Anil Basnet'],
+      );
+      const memId = crypto.randomUUID();
+      await withTenant(runtimePool, t.tenantId, async (c) => {
+        await c.query(
+          'INSERT INTO staff_memberships (id, tenant_id, staff_account_id, is_active) VALUES ($1,$2,$3,true)',
+          [memId, t.tenantId, doctorId],
+        );
+        await c.query(
+          "INSERT INTO membership_roles (tenant_id, membership_id, role) VALUES ($1,$2,'RECEPTIONIST')",
+          [t.tenantId, memId],
+        );
+        await c.query(
+          'INSERT INTO membership_branches (tenant_id, membership_id, branch_id) VALUES ($1,$2,$3)',
+          [t.tenantId, memId, t.branchId],
+        );
+      });
+      const actorBase = {
+        tenantId: t.tenantId,
+        actorId: doctorId,
+        actorRole: 'CLINIC_OWNER_ADMIN',
+        actorBranchIds: [t.branchId],
+      };
+
+      const ch = await schedulingService.createChair({
+        ...actorBase,
+        branchId: t.branchId,
+        chairLabel: 'Chair 1',
+        requestId: 'req-p2w-ch',
+      });
+      const pNormal = await patientsService.registerPatient({
+        tenantId: t.tenantId,
+        branchId: t.branchId,
+        actorId: doctorId,
+        actorRole: 'RECEPTIONIST',
+        idempotencyKey: `idem-p2w-p1-${crypto.randomUUID()}`,
+        requestId: 'req-p2w-p1',
+        fullName: 'Routine Patient',
+        gender: 'MALE',
+        estimatedAgeValue: 25,
+        estimatedAgeUnit: 'YEARS',
+        phonePrimary: '9841111222',
+        noEmailConfirmed: true,
+      });
+      const pEmergency = await patientsService.registerPatient({
+        tenantId: t.tenantId,
+        branchId: t.branchId,
+        actorId: doctorId,
+        actorRole: 'RECEPTIONIST',
+        idempotencyKey: `idem-p2w-p2-${crypto.randomUUID()}`,
+        requestId: 'req-p2w-p2',
+        fullName: 'Emergency Pain Patient',
+        gender: 'FEMALE',
+        estimatedAgeValue: 40,
+        estimatedAgeUnit: 'YEARS',
+        phonePrimary: '9841333444',
+        noEmailConfirmed: true,
+      });
+
+      // 1. Check in routine patient with bypassTriage=true -> lands directly in WAITING
+      const a1 = await schedulingService.checkInArrival({
+        ...actorBase,
+        branchId: t.branchId,
+        patientId: pNormal.patientId,
+        painScore: 2,
+        bypassTriage: true,
+        requestId: 'req-p2w-a1',
+      });
+      assert.equal(a1.stage, 'WAITING');
+      assert.equal(a1.priorityFlag, false);
+
+      // 2. Check in severe pain patient (painScore = 9 >= 8) -> auto priorityFlag = true and pinned FIRST on board
+      const a2 = await schedulingService.checkInArrival({
+        ...actorBase,
+        branchId: t.branchId,
+        patientId: pEmergency.patientId,
+        painScore: 9,
+        chiefComplaint: 'Acute abscess pain',
+        bypassTriage: true,
+        requestId: 'req-p2w-a2',
+      });
+      assert.equal(a2.priorityFlag, true);
+
+      const board = await schedulingService.listWorkflowBoard({
+        tenantId: t.tenantId,
+        branchId: t.branchId,
+        actorBranchIds: [t.branchId],
+      });
+      assert.equal(board.arrivals.length, 2);
+      // Emergency patient MUST be pinned at index 0 ahead of earlier token!
+      assert.equal(board.arrivals[0].arrivalId, a2.arrivalId);
+      assert.equal(board.arrivals[0].priorityFlag, true);
+      assert.equal(board.arrivals[0].painScore, 9);
+
+      // 3. Cross-branch / wrong-patient check-in security guard (P1 fix)
+      const branch2Id = crypto.randomUUID();
+      await withTenant(runtimePool, t.tenantId, (c) =>
+        c.query('INSERT INTO branches (id, tenant_id, legal_entity_id, name, code) VALUES ($1,$2,$3,$4,$5)', [
+          branch2Id,
+          t.tenantId,
+          t.legalEntityId,
+          'Other Branch',
+          'OTH',
+        ]),
+      );
+      const chB2 = await schedulingService.createChair({
+        ...actorBase,
+        actorBranchIds: [t.branchId, branch2Id],
+        branchId: branch2Id,
+        chairLabel: 'Chair B2',
+        requestId: 'req-p2w-chb2',
+      });
+      const apptB2 = await schedulingService.bookAppointment({
+        ...actorBase,
+        actorBranchIds: [t.branchId, branch2Id],
+        branchId: branch2Id,
+        patientId: pNormal.patientId,
+        doctorId,
+        dentalChairId: chB2.chairId,
+        procedureCode: 'CONSULT',
+        durationMinutes: 15,
+        startAtUtc: '2026-07-16T04:15:00.000Z',
+        initialStatus: 'ACKNOWLEDGED_PENDING',
+        requestId: 'req-p2w-apptb2',
+      });
+      // Attempting to check in Branch 2's appointment from Branch 1 MUST fail with 403 APPOINTMENT_BRANCH_MISMATCH
+      await assert.rejects(
+        schedulingService.checkInArrival({
+          ...actorBase,
+          branchId: t.branchId,
+          patientId: pNormal.patientId,
+          appointmentId: apptB2.appointments[0].appointmentId,
+          requestId: 'req-p2w-xbranch',
+        }),
+        (err) => err?.getStatus?.() === 403 && err?.getResponse?.()?.code === 'APPOINTMENT_BRANCH_MISMATCH',
+      );
+      // Attempting to check in with wrong patient MUST fail with 400 APPOINTMENT_PATIENT_MISMATCH
+      await assert.rejects(
+        schedulingService.checkInArrival({
+          ...actorBase,
+          actorBranchIds: [t.branchId, branch2Id],
+          branchId: branch2Id,
+          patientId: pEmergency.patientId,
+          appointmentId: apptB2.appointments[0].appointmentId,
+          requestId: 'req-p2w-xpatient',
+        }),
+        (err) => err?.getStatus?.() === 400 && err?.getResponse?.()?.code === 'APPOINTMENT_PATIENT_MISMATCH',
+      );
+
+      // 4. Stage transitions: WAITING -> IN_CHAIR -> READY_FOR_CHECKOUT -> CHECKED_OUT
+      const inChair = await schedulingService.transitionWorkflowStage({
+        ...actorBase,
+        arrivalId: a2.arrivalId,
+        nextStage: 'IN_CHAIR',
+        assignedDoctorId: doctorId,
+        assignedChairId: ch.chairId,
+        requestId: 'req-p2w-chair',
+      });
+      assert.equal(inChair.stage, 'IN_CHAIR');
+
+      const ready = await schedulingService.transitionWorkflowStage({
+        ...actorBase,
+        arrivalId: a2.arrivalId,
+        nextStage: 'READY_FOR_CHECKOUT',
+        requestId: 'req-p2w-ready',
+      });
+      assert.equal(ready.stage, 'READY_FOR_CHECKOUT');
+
+      const done = await schedulingService.transitionWorkflowStage({
+        ...actorBase,
+        arrivalId: a2.arrivalId,
+        nextStage: 'CHECKED_OUT',
+        requestId: 'req-p2w-done',
+      });
+      assert.equal(done.stage, 'CHECKED_OUT');
     } finally {
       await entitlementsCache.onModuleDestroy();
       await dbService.onModuleDestroy();

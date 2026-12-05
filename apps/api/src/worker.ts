@@ -10,8 +10,20 @@
  *   and `dispatchOutboxBatch` regenerates the BullMQ job from PostgreSQL until acknowledged or `max_attempts`
  *   moves the row to `DEAD_LETTER`.
  */
-import { Queue } from 'bullmq';
+import { Queue, Worker } from 'bullmq';
 import { Pool, PoolClient } from 'pg';
+import { DatabaseService } from './common/db/database.service';
+import { IdempotencyService } from './common/idempotency/idempotency.service';
+import { OutboxService } from './common/outbox/outbox.service';
+import { EntitlementCacheService } from './common/cache/entitlement-cache.service';
+import { AuditService } from './modules/audit/audit.service';
+import { PatientsService } from './modules/patients/patients.service';
+import { UsageMeterService } from './modules/usage/usage-meter.service';
+import { NotificationsService } from './modules/notifications/notifications.service';
+import {
+  NepalSmsGatewayAdapter,
+  SesSandboxEmailAdapter,
+} from './modules/notifications/notification-providers';
 
 const REDIS_URL = process.env.REDIS_URL || 'redis://localhost:6379';
 const DATABASE_ADMIN_URL = process.env.DATABASE_ADMIN_URL || process.env.DATABASE_URL;
@@ -222,6 +234,121 @@ export async function processOutboxEventAtomically<T>(
   }
 }
 
+export const SCHEDULING_NOTIFICATION_CONSUMER = 'scheduling-notification-consumer';
+
+export interface SchedulingOutboxJobData {
+  event_id: string;
+  tenant_id: string;
+  aggregate_type: string;
+  aggregate_id: string;
+  payload: Record<string, unknown>;
+}
+
+/**
+ * Consumes scheduling domain outbox events (`APPOINTMENT_T24_REMINDER_QUEUED` &
+ * `WAITLIST_SLOT_OFFER_QUEUED`), creates & dispatches multi-channel patient notifications
+ * via `NotificationsService`. Intent creation is idempotent; every retry resumes pending
+ * deliveries before acknowledging the event. Failed attempts retain the durable outbox
+ * retry path, including after a crash between intent creation and dispatch.
+ */
+export async function handleSchedulingOutboxEvent(
+  pool: Pool,
+  notifications: Pick<NotificationsService, 'enqueueNotificationIntent' | 'dispatchIntentChannels'>,
+  eventType: string,
+  job: SchedulingOutboxJobData,
+): Promise<{
+  handled: boolean;
+  duplicate?: boolean;
+  intentId?: string;
+  dispatchedCount?: number;
+}> {
+  if (
+    eventType !== 'APPOINTMENT_T24_REMINDER_QUEUED' &&
+    eventType !== 'WAITLIST_SLOT_OFFER_QUEUED'
+  ) {
+    return { handled: false };
+  }
+
+  const payload = job.payload || {};
+  const patientId = typeof payload.patientId === 'string' ? payload.patientId : null;
+  if (!patientId) {
+    throw new Error(`Missing patientId in ${eventType} payload for event ${job.event_id}`);
+  }
+
+  // Idempotency guard: if already acknowledged in consumer_inbox, skip re-dispatch cleanly.
+  const alreadyProcessed = await pool.query(
+    `SELECT 1 FROM consumer_inbox
+      WHERE tenant_id = $1 AND consumer_name = $2 AND event_id = $3`,
+    [job.tenant_id, SCHEDULING_NOTIFICATION_CONSUMER, job.event_id],
+  );
+  if ((alreadyProcessed.rowCount ?? 0) > 0) {
+    return { handled: true, duplicate: true };
+  }
+
+  const isReminder = eventType === 'APPOINTMENT_T24_REMINDER_QUEUED';
+  const actionPath = isReminder ? payload.confirmPath : payload.claimPath;
+  if (typeof actionPath !== 'string' || !actionPath.startsWith(isReminder ? '/confirm/' : '/waitlist-claim/')) {
+    throw new Error(`Missing scheduling action path for event ${job.event_id}`);
+  }
+  const baseUrl = process.env.PUBLIC_PORTAL_BASE_URL || 'https://clinic.dpms.np';
+  const actionUrl = new URL(actionPath, baseUrl).href;
+  const start = new Date(String(payload.startAtUtc));
+  if (!Number.isFinite(start.getTime())) throw new Error('Invalid scheduling startAtUtc');
+  const nepalLocal = new Date(start.getTime() + 20_700_000).toISOString();
+  const intent = await notifications.enqueueNotificationIntent({
+    tenantId: job.tenant_id,
+    patientId,
+    sourceEventType: eventType,
+    sourceEntityId: job.aggregate_id,
+    category: 'APPOINTMENT_REMINDERS',
+    templateKey: isReminder ? 'REMINDER_T24H' : 'WAITLIST_SLOT_OFFER',
+    locale: 'en',
+    requestedChannels: ['EMAIL', 'SMS'],
+    priorityClass: 'STANDARD',
+    payloadJson: {
+      visitDateBs: payload.bsDateFormatted ?? '',
+      visitTimeLocal: `${nepalLocal.slice(11, 16)} NPT`,
+      confirmationUrl: actionUrl,
+    },
+    idempotencyKey: `outbox:${job.event_id}`,
+    dispatchImmediately: false,
+    actorId: null,
+    actorRole: 'SYSTEM_WORKER',
+    requestId: `outbox-consumer-${job.event_id}`,
+  });
+
+  // Always resume the intent, including idempotent replays after a crash. The delivery
+  // service skips accepted/terminal channels and respects backoff and in-flight claims.
+  const dispatched = await notifications.dispatchIntentChannels({
+    tenantId: job.tenant_id,
+    intentId: intent.intentId,
+    actorId: null,
+    actorRole: 'SYSTEM_WORKER',
+    requestId: `outbox-consumer-${job.event_id}`,
+    ignoreBackoff: false,
+  });
+  if (dispatched.results.some((result) => result.status === 'QUEUED' || result.status === 'UNKNOWN_OUTCOME' || 'error' in result)) {
+    throw new Error(`Notification intent ${intent.intentId} still has pending deliveries`);
+  }
+
+  const ack = await processOutboxEventAtomically(
+    pool,
+    {
+      tenantId: job.tenant_id,
+      consumerName: SCHEDULING_NOTIFICATION_CONSUMER,
+      eventId: job.event_id,
+    },
+    async () => ({ intentId: intent.intentId }),
+  );
+
+  return {
+    handled: true,
+    duplicate: ack.duplicate,
+    intentId: intent.intentId,
+    dispatchedCount: dispatched.results.length,
+  };
+}
+
 async function runWorker() {
   if (!DATABASE_ADMIN_URL) {
     throw new Error('DATABASE_ADMIN_URL is required for outbox worker');
@@ -229,7 +356,39 @@ async function runWorker() {
   const pool = new Pool({ connectionString: DATABASE_ADMIN_URL, max: 5 });
   const queue = new Queue('dpms-domain-events', { connection: { url: REDIS_URL } });
 
-  console.log('DPMS R0 Outbox Worker started (with Redis-loss reconciliation).');
+  const dbService = new DatabaseService();
+  const auditService = new AuditService();
+  const idempotencyService = new IdempotencyService();
+  const outboxService = new OutboxService();
+  const patientsService = new PatientsService(dbService, idempotencyService, auditService);
+  const usageMeterService = new UsageMeterService(dbService, auditService);
+  const entitlementsCache = new EntitlementCacheService(dbService);
+  const notificationsService = new NotificationsService(
+    dbService,
+    idempotencyService,
+    outboxService,
+    auditService,
+    patientsService,
+    usageMeterService,
+    entitlementsCache,
+    new SesSandboxEmailAdapter(),
+    new NepalSmsGatewayAdapter(),
+  );
+
+  const consumerWorker = new Worker(
+    'dpms-domain-events',
+    async (job) => {
+      return handleSchedulingOutboxEvent(
+        pool,
+        notificationsService,
+        job.name,
+        job.data as SchedulingOutboxJobData,
+      );
+    },
+    { connection: { url: REDIS_URL } },
+  );
+
+  console.log('DPMS Outbox Worker + Scheduling Notification Consumer started (with Redis-loss reconciliation).');
   const timer = setInterval(async () => {
     try {
       const { dispatched, deadLettered } = await dispatchOutboxBatch(pool, queue);
@@ -243,7 +402,10 @@ async function runWorker() {
 
   const shutdown = async () => {
     clearInterval(timer);
+    await consumerWorker.close();
     await queue.close();
+    await entitlementsCache.onModuleDestroy();
+    await dbService.onModuleDestroy();
     await pool.end();
     process.exit(0);
   };
