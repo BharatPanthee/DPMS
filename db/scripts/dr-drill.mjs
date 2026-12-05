@@ -453,6 +453,11 @@ async function seedDrCanaryTenant(adminClient) {
       [canaryId, notifDeliveryId, `msg-${canaryMarker}`],
     );
     await adminClient.query(
+      `INSERT INTO notification_suppressions (tenant_id, channel, normalized_destination, reason_code, source_provider)
+       VALUES ($1,'EMAIL',$2,'HARD_BOUNCE','aws_ses')`,
+      [canaryId, `bounced-${canaryMarker}@example.np`],
+    );
+    await adminClient.query(
       `INSERT INTO provider_webhook_events (tenant_id, provider_name, provider_event_id, event_type, provider_message_id, payload_json)
        VALUES ($1,'sparrow_sms',$2,'DELIVERED',$3,'{"status":"DELIVERED"}'::jsonb)`,
       [canaryId, `evt-${canaryMarker}`, `msg-${canaryMarker}`],

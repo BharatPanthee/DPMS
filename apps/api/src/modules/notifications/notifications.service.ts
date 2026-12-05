@@ -229,7 +229,7 @@ export class NotificationsService {
         },
         async () => {
           const patientRes = await client.query(
-            'SELECT id, branch_id, full_name FROM patients WHERE tenant_id = $1 AND id = $2',
+            'SELECT id, branch_id, full_name_display FROM patients WHERE tenant_id = $1 AND id = $2',
             [params.tenantId, params.patientId],
           );
           if (patientRes.rowCount === 0) {
@@ -497,7 +497,7 @@ export class NotificationsService {
                 d.suppression_reason, d.destination_normalized, d.recipient_patient_id,
                 i.branch_id, i.patient_id, i.category, i.template_key, i.locale,
                 i.priority_class, i.payload_json, i.ics_uid, i.ics_sequence,
-                p.full_name AS patient_name,
+                p.full_name_display AS patient_name,
                 b.name AS branch_name, b.address_text AS branch_address
            FROM notification_channel_deliveries d
            JOIN notification_intents i ON i.tenant_id = d.tenant_id AND i.id = d.intent_id
@@ -1351,7 +1351,7 @@ export class NotificationsService {
 
     return this.db.withTenantTransaction(params.tenantId, async (client) => {
       const res = await client.query(
-        `SELECT d.id, d.intent_id, i.patient_id, p.full_name AS patient_name, i.branch_id,
+        `SELECT d.id, d.intent_id, i.patient_id, p.full_name_display AS patient_name, i.branch_id,
                 i.category, i.template_key, i.locale, d.channel, d.status,
                 d.recipient_patient_id, d.destination_normalized, d.suppression_reason,
                 d.provider_name, d.provider_message_id, d.billable_segments,
