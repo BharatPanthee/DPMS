@@ -6,7 +6,7 @@ import {
   NotFoundException,
   UnauthorizedException,
 } from '@nestjs/common';
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { evaluateEntitlement } from '@dpms/shared';
 import { EntitlementCacheService } from '../../common/cache/entitlement-cache.service';
 import { DatabaseService } from '../../common/db/database.service';
@@ -489,10 +489,11 @@ export class NotificationsService {
     ignoreBackoff?: boolean;
     forceRetry?: boolean;
   }) {
-    // 1. Inspect and atomically claim this delivery row under FOR UPDATE
+    // 1. Inspect and atomically claim this delivery row under FOR UPDATE with a non-bypassable in-flight lease
     const claimed = await this.db.withTenantTransaction(params.tenantId, async (client) => {
       const res = await client.query(
         `SELECT d.id, d.intent_id, d.channel, d.status, d.attempt_count, d.max_attempts,
+                d.claim_token, d.claimed_until_utc,
                 d.next_retry_at_utc, d.provider_message_id, d.deep_link_url, d.billable_segments,
                 d.suppression_reason, d.destination_normalized, d.recipient_patient_id,
                 i.branch_id, i.patient_id, i.category, i.template_key, i.locale,
@@ -521,6 +522,25 @@ export class NotificationsService {
       const currentStatus = row.status as NotificationDeliveryStatus;
       let maxAttempts = Number(row.max_attempts);
       const currentAttemptCount = Number(row.attempt_count);
+
+      // NON-BYPASSABLE in-flight claim check (never bypassed by ignoreBackoff or forceRetry)
+      if (
+        row.claim_token &&
+        row.claimed_until_utc &&
+        new Date(row.claimed_until_utc).getTime() > Date.now()
+      ) {
+        return {
+          action: 'SKIP' as const,
+          reason: 'IN_FLIGHT_ALREADY_CLAIMED',
+          deliveryId: row.id as string,
+          channel: row.channel as NotificationChannel,
+          status: currentStatus,
+          providerMessageId: (row.provider_message_id as string | null) ?? null,
+          deepLinkUrl: (row.deep_link_url as string | null) ?? null,
+          billableSegments: Number(row.billable_segments ?? 0),
+          suppressionReason: (row.suppression_reason as string | null) ?? null,
+        };
+      }
 
       if (currentStatus !== 'QUEUED') {
         if (currentStatus === 'FAILED' && params.forceRetry) {
@@ -564,15 +584,17 @@ export class NotificationsService {
         };
       }
 
-      // Claim next attempt slot and set short in-flight lease on next_retry_at_utc
+      // Claim next attempt slot with an independent, non-bypassable claim token
       const nextAttemptCount = currentAttemptCount + 1;
+      const claimToken = randomUUID();
       await client.query(
         `UPDATE notification_channel_deliveries
             SET attempt_count = $3,
-                next_retry_at_utc = now() + interval '2 minutes',
+                claim_token = $4,
+                claimed_until_utc = now() + interval '5 minutes',
                 updated_at_utc = now()
           WHERE tenant_id = $1 AND id = $2`,
-        [params.tenantId, params.deliveryId, nextAttemptCount],
+        [params.tenantId, params.deliveryId, nextAttemptCount, claimToken],
       );
 
       // Load optional clinic settings (SMS sender ID, reply-to email)
@@ -588,6 +610,7 @@ export class NotificationsService {
 
       return {
         action: 'DISPATCH' as const,
+        claimToken,
         deliveryId: row.id as string,
         intentId: row.intent_id as string,
         branchId: row.branch_id as string,
@@ -627,6 +650,7 @@ export class NotificationsService {
       };
     }
 
+    try {
     // 2. Live entitlement re-check for EMAIL channel (FR-PLAT-03)
     if (claimed.channel === 'EMAIL') {
       const emailEnt = await this.evaluateEmailEntitlement(params.tenantId);
@@ -635,6 +659,7 @@ export class NotificationsService {
         await this.markSuppressed(
           params.tenantId,
           claimed.deliveryId,
+          claimed.claimToken,
           this.emailAdapter.providerName,
           reason,
           null,
@@ -667,6 +692,7 @@ export class NotificationsService {
       await this.markSuppressed(
         params.tenantId,
         claimed.deliveryId,
+        claimed.claimToken,
         'dpms_privacy_gate',
         routing.reason,
         null,
@@ -695,6 +721,7 @@ export class NotificationsService {
       await this.markSuppressed(
         params.tenantId,
         claimed.deliveryId,
+        claimed.claimToken,
         'dpms_suppression_list',
         reason,
         routing.recipientPatientId,
@@ -735,26 +762,39 @@ export class NotificationsService {
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Invalid destination phone for deep-link.';
         await this.db.withTenantTransaction(params.tenantId, async (client) => {
-          await client.query(
+          const upd = await client.query(
             `UPDATE notification_channel_deliveries
                 SET status = 'FAILED',
                     recipient_patient_id = $3,
                     destination_normalized = $4,
                     provider_name = $5,
                     billable_segments = 0,
+                    claim_token = NULL,
+                    claimed_until_utc = NULL,
                     next_retry_at_utc = NULL,
                     last_error = $6,
                     updated_at_utc = now()
-              WHERE tenant_id = $1 AND id = $2`,
-            [params.tenantId, claimed.deliveryId, routing.recipientPatientId, routing.destination, providerName, msg],
+              WHERE tenant_id = $1 AND id = $2 AND claim_token = $7
+              RETURNING id`,
+            [
+              params.tenantId,
+              claimed.deliveryId,
+              routing.recipientPatientId,
+              routing.destination,
+              providerName,
+              msg,
+              claimed.claimToken,
+            ],
           );
-          await this.appendAttempt(client, {
-            tenantId: params.tenantId,
-            deliveryId: claimed.deliveryId,
-            providerName,
-            outcome: 'PERMANENT_FAILURE',
-            responseSummary: { errorCode: 'INVALID_DEEPLINK_PHONE', message: msg },
-          });
+          if (upd.rowCount) {
+            await this.appendAttempt(client, {
+              tenantId: params.tenantId,
+              deliveryId: claimed.deliveryId,
+              providerName,
+              outcome: 'PERMANENT_FAILURE',
+              responseSummary: { errorCode: 'INVALID_DEEPLINK_PHONE', message: msg },
+            });
+          }
         });
         return {
           deliveryId: claimed.deliveryId,
@@ -769,7 +809,7 @@ export class NotificationsService {
       }
 
       await this.db.withTenantTransaction(params.tenantId, async (client) => {
-        await client.query(
+        const upd = await client.query(
           `UPDATE notification_channel_deliveries
               SET status = 'MANUAL_SHARE',
                   recipient_patient_id = $3,
@@ -777,11 +817,14 @@ export class NotificationsService {
                   provider_name = $5,
                   billable_segments = 0,
                   deep_link_url = $6,
+                  claim_token = NULL,
+                  claimed_until_utc = NULL,
                   next_retry_at_utc = NULL,
                   last_error = NULL,
                   suppression_reason = NULL,
                   updated_at_utc = now()
-            WHERE tenant_id = $1 AND id = $2`,
+            WHERE tenant_id = $1 AND id = $2 AND claim_token = $7
+            RETURNING id`,
           [
             params.tenantId,
             claimed.deliveryId,
@@ -789,20 +832,23 @@ export class NotificationsService {
             routing.destination,
             providerName,
             deepLinkUrl,
+            claimed.claimToken,
           ],
         );
-        await this.appendAttempt(client, {
-          tenantId: params.tenantId,
-          deliveryId: claimed.deliveryId,
-          providerName,
-          outcome: 'MANUAL_OFFERED',
-          responseSummary: {
-            channel: claimed.channel,
-            status: 'MANUAL_SHARE',
-            unmetered: true,
-            routingSource: routing.source,
-          },
-        });
+        if (upd.rowCount) {
+          await this.appendAttempt(client, {
+            tenantId: params.tenantId,
+            deliveryId: claimed.deliveryId,
+            providerName,
+            outcome: 'MANUAL_OFFERED',
+            responseSummary: {
+              channel: claimed.channel,
+              status: 'MANUAL_SHARE',
+              unmetered: true,
+              routingSource: routing.source,
+            },
+          });
+        }
       });
 
       return {
@@ -865,6 +911,7 @@ export class NotificationsService {
       return this.finalizeChannelOutcome({
         tenantId: params.tenantId,
         deliveryId: claimed.deliveryId,
+        claimToken: claimed.claimToken,
         channel: 'EMAIL',
         providerName: this.emailAdapter.providerName,
         recipientPatientId: routing.recipientPatientId,
@@ -900,6 +947,7 @@ export class NotificationsService {
       await this.markSuppressed(
         params.tenantId,
         claimed.deliveryId,
+        claimed.claimToken,
         this.smsAdapter.providerName,
         reason,
         routing.recipientPatientId,
@@ -939,6 +987,7 @@ export class NotificationsService {
     return this.finalizeChannelOutcome({
       tenantId: params.tenantId,
       deliveryId: claimed.deliveryId,
+      claimToken: claimed.claimToken,
       channel: 'SMS',
       providerName: this.smsAdapter.providerName,
       recipientPatientId: routing.recipientPatientId,
@@ -956,6 +1005,10 @@ export class NotificationsService {
         routingSource: routing.source,
       },
     });
+    } catch (err) {
+      await this.releaseClaimToken(params.tenantId, claimed.deliveryId, claimed.claimToken);
+      throw err;
+    }
   }
 
   /**
@@ -1459,16 +1512,34 @@ export class NotificationsService {
     });
   }
 
+  private async releaseClaimToken(
+    tenantId: string,
+    deliveryId: string,
+    claimToken: string,
+  ): Promise<void> {
+    await this.db
+      .withTenantTransaction(tenantId, async (client) => {
+        await client.query(
+          `UPDATE notification_channel_deliveries
+              SET claim_token = NULL, claimed_until_utc = NULL, updated_at_utc = now()
+            WHERE tenant_id = $1 AND id = $2 AND claim_token = $3`,
+          [tenantId, deliveryId, claimToken],
+        );
+      })
+      .catch(() => {});
+  }
+
   private async markSuppressed(
     tenantId: string,
     deliveryId: string,
+    claimToken: string,
     providerName: string,
     reason: string,
     recipientPatientId: string | null,
     destinationNormalized: string | null,
   ): Promise<void> {
     await this.db.withTenantTransaction(tenantId, async (client) => {
-      await client.query(
+      const upd = await client.query(
         `UPDATE notification_channel_deliveries
             SET status = 'SUPPRESSED',
                 recipient_patient_id = COALESCE($3, recipient_patient_id),
@@ -1476,24 +1547,30 @@ export class NotificationsService {
                 suppression_reason = $5,
                 provider_name = $6,
                 billable_segments = 0,
+                claim_token = NULL,
+                claimed_until_utc = NULL,
                 next_retry_at_utc = NULL,
                 updated_at_utc = now()
-          WHERE tenant_id = $1 AND id = $2`,
-        [tenantId, deliveryId, recipientPatientId, destinationNormalized, reason, providerName],
+          WHERE tenant_id = $1 AND id = $2 AND claim_token = $7
+          RETURNING id`,
+        [tenantId, deliveryId, recipientPatientId, destinationNormalized, reason, providerName, claimToken],
       );
-      await this.appendAttempt(client, {
-        tenantId,
-        deliveryId,
-        providerName,
-        outcome: 'SUPPRESSED',
-        responseSummary: { reason },
-      });
+      if (upd.rowCount) {
+        await this.appendAttempt(client, {
+          tenantId,
+          deliveryId,
+          providerName,
+          outcome: 'SUPPRESSED',
+          responseSummary: { reason },
+        });
+      }
     });
   }
 
   private async finalizeChannelOutcome(params: {
     tenantId: string;
     deliveryId: string;
+    claimToken: string;
     channel: 'EMAIL' | 'SMS';
     providerName: string;
     recipientPatientId: string;
@@ -1520,7 +1597,7 @@ export class NotificationsService {
       }
 
       await this.db.withTenantTransaction(params.tenantId, async (client) => {
-        await client.query(
+        const upd = await client.query(
           `UPDATE notification_channel_deliveries
               SET status = 'PROVIDER_ACCEPTED',
                   recipient_patient_id = $3,
@@ -1529,11 +1606,14 @@ export class NotificationsService {
                   provider_message_id = $6,
                   sms_reservation_id = $7,
                   billable_segments = $8,
+                  claim_token = NULL,
+                  claimed_until_utc = NULL,
                   next_retry_at_utc = NULL,
                   last_error = NULL,
                   suppression_reason = NULL,
                   updated_at_utc = now()
-            WHERE tenant_id = $1 AND id = $2`,
+            WHERE tenant_id = $1 AND id = $2 AND claim_token = $9
+            RETURNING id`,
           [
             params.tenantId,
             params.deliveryId,
@@ -1543,16 +1623,19 @@ export class NotificationsService {
             outcome.providerMessageId,
             params.smsReservationId,
             params.billableSegments,
+            params.claimToken,
           ],
         );
-        await this.appendAttempt(client, {
-          tenantId: params.tenantId,
-          deliveryId: params.deliveryId,
-          providerName: params.providerName,
-          outcome: 'PROVIDER_ACCEPTED',
-          providerMessageId: outcome.providerMessageId,
-          responseSummary: { ...params.extraMeta, ...(outcome.rawMeta || {}) },
-        });
+        if (upd.rowCount) {
+          await this.appendAttempt(client, {
+            tenantId: params.tenantId,
+            deliveryId: params.deliveryId,
+            providerName: params.providerName,
+            outcome: 'PROVIDER_ACCEPTED',
+            providerMessageId: outcome.providerMessageId,
+            responseSummary: { ...params.extraMeta, ...(outcome.rawMeta || {}) },
+          });
+        }
       });
 
       return {
@@ -1570,7 +1653,7 @@ export class NotificationsService {
     if (outcome.outcome === 'TIMEOUT_UNKNOWN') {
       // Hold SMS reservation until reconciliation resolves outcome (INTEGRATIONS.md §§2, 8)
       await this.db.withTenantTransaction(params.tenantId, async (client) => {
-        await client.query(
+        const upd = await client.query(
           `UPDATE notification_channel_deliveries
               SET status = 'UNKNOWN_OUTCOME',
                   recipient_patient_id = $3,
@@ -1579,10 +1662,13 @@ export class NotificationsService {
                   provider_message_id = $6,
                   sms_reservation_id = $7,
                   billable_segments = $8,
+                  claim_token = NULL,
+                  claimed_until_utc = NULL,
                   next_retry_at_utc = now() + interval '2 minutes',
                   last_error = $9,
                   updated_at_utc = now()
-            WHERE tenant_id = $1 AND id = $2`,
+            WHERE tenant_id = $1 AND id = $2 AND claim_token = $10
+            RETURNING id`,
           [
             params.tenantId,
             params.deliveryId,
@@ -1593,16 +1679,19 @@ export class NotificationsService {
             params.smsReservationId,
             params.billableSegments,
             outcome.message,
+            params.claimToken,
           ],
         );
-        await this.appendAttempt(client, {
-          tenantId: params.tenantId,
-          deliveryId: params.deliveryId,
-          providerName: params.providerName,
-          outcome: 'TIMEOUT_UNKNOWN',
-          providerMessageId: outcome.providerMessageId ?? null,
-          responseSummary: { ...params.extraMeta, message: outcome.message, reservationHeld: Boolean(params.smsReservationId) },
-        });
+        if (upd.rowCount) {
+          await this.appendAttempt(client, {
+            tenantId: params.tenantId,
+            deliveryId: params.deliveryId,
+            providerName: params.providerName,
+            outcome: 'TIMEOUT_UNKNOWN',
+            providerMessageId: outcome.providerMessageId ?? null,
+            responseSummary: { ...params.extraMeta, message: outcome.message, reservationHeld: Boolean(params.smsReservationId) },
+          });
+        }
       });
 
       return {
@@ -1628,7 +1717,7 @@ export class NotificationsService {
 
     if (outcome.outcome === 'BOUNCED') {
       await this.db.withTenantTransaction(params.tenantId, async (client) => {
-        await client.query(
+        const upd = await client.query(
           `UPDATE notification_channel_deliveries
               SET status = 'BOUNCED',
                   recipient_patient_id = $3,
@@ -1636,10 +1725,13 @@ export class NotificationsService {
                   provider_name = $5,
                   sms_reservation_id = NULL,
                   billable_segments = 0,
+                  claim_token = NULL,
+                  claimed_until_utc = NULL,
                   next_retry_at_utc = NULL,
                   last_error = $6,
                   updated_at_utc = now()
-            WHERE tenant_id = $1 AND id = $2`,
+            WHERE tenant_id = $1 AND id = $2 AND claim_token = $7
+            RETURNING id`,
           [
             params.tenantId,
             params.deliveryId,
@@ -1647,29 +1739,32 @@ export class NotificationsService {
             params.destinationNormalized,
             params.providerName,
             outcome.message,
+            params.claimToken,
           ],
         );
-        await client.query(
-          `INSERT INTO notification_suppressions (
-             tenant_id, channel, normalized_destination, reason_code, source_provider
-           ) VALUES ($1, $2::notification_channel_enum, $3, $4, $5)
-           ON CONFLICT (tenant_id, channel, normalized_destination)
-           WHERE cleared_at_utc IS NULL DO NOTHING`,
-          [
-            params.tenantId,
-            params.channel,
-            params.destinationNormalized,
-            outcome.bounceReason,
-            params.providerName,
-          ],
-        );
-        await this.appendAttempt(client, {
-          tenantId: params.tenantId,
-          deliveryId: params.deliveryId,
-          providerName: params.providerName,
-          outcome: 'BOUNCED',
-          responseSummary: { ...params.extraMeta, bounceReason: outcome.bounceReason, message: outcome.message },
-        });
+        if (upd.rowCount) {
+          await client.query(
+            `INSERT INTO notification_suppressions (
+               tenant_id, channel, normalized_destination, reason_code, source_provider
+             ) VALUES ($1, $2::notification_channel_enum, $3, $4, $5)
+             ON CONFLICT (tenant_id, channel, normalized_destination)
+             WHERE cleared_at_utc IS NULL DO NOTHING`,
+            [
+              params.tenantId,
+              params.channel,
+              params.destinationNormalized,
+              outcome.bounceReason,
+              params.providerName,
+            ],
+          );
+          await this.appendAttempt(client, {
+            tenantId: params.tenantId,
+            deliveryId: params.deliveryId,
+            providerName: params.providerName,
+            outcome: 'BOUNCED',
+            responseSummary: { ...params.extraMeta, bounceReason: outcome.bounceReason, message: outcome.message },
+          });
+        }
       });
 
       return {
@@ -1689,7 +1784,7 @@ export class NotificationsService {
     const backoffSeconds = canRetry ? 30 * Math.pow(2, Math.max(0, params.attemptCount - 1)) : 0;
 
     await this.db.withTenantTransaction(params.tenantId, async (client) => {
-      await client.query(
+      const upd = await client.query(
         `UPDATE notification_channel_deliveries
             SET status = $3::notification_delivery_status_enum,
                 recipient_patient_id = $4,
@@ -1697,10 +1792,13 @@ export class NotificationsService {
                 provider_name = $6,
                 sms_reservation_id = NULL,
                 billable_segments = 0,
+                claim_token = NULL,
+                claimed_until_utc = NULL,
                 next_retry_at_utc = CASE WHEN $7 > 0 THEN now() + make_interval(secs => $7) ELSE NULL END,
                 last_error = $8,
                 updated_at_utc = now()
-          WHERE tenant_id = $1 AND id = $2`,
+          WHERE tenant_id = $1 AND id = $2 AND claim_token = $9
+          RETURNING id`,
         [
           params.tenantId,
           params.deliveryId,
@@ -1710,21 +1808,24 @@ export class NotificationsService {
           params.providerName,
           backoffSeconds,
           `${outcome.errorCode}: ${outcome.message}`,
+          params.claimToken,
         ],
       );
-      await this.appendAttempt(client, {
-        tenantId: params.tenantId,
-        deliveryId: params.deliveryId,
-        providerName: params.providerName,
-        outcome: outcome.outcome === 'TRANSIENT_FAILURE' ? 'TRANSIENT_FAILURE' : 'PERMANENT_FAILURE',
-        responseSummary: {
-          ...params.extraMeta,
-          errorCode: outcome.errorCode,
-          message: outcome.message,
-          willRetry: canRetry,
-          backoffSeconds,
-        },
-      });
+      if (upd.rowCount) {
+        await this.appendAttempt(client, {
+          tenantId: params.tenantId,
+          deliveryId: params.deliveryId,
+          providerName: params.providerName,
+          outcome: outcome.outcome === 'TRANSIENT_FAILURE' ? 'TRANSIENT_FAILURE' : 'PERMANENT_FAILURE',
+          responseSummary: {
+            ...params.extraMeta,
+            errorCode: outcome.errorCode,
+            message: outcome.message,
+            willRetry: canRetry,
+            backoffSeconds,
+          },
+        });
+      }
     });
 
     return {

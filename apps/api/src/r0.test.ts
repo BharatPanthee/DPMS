@@ -903,10 +903,17 @@ test('US-P1-008 & US-P1-009 / FR-COM-01..03: RFC 5545 .ics, bilingual EN/NE priv
   assert.ok(viberUrl.startsWith('viber://chat?number=%2B9779841234567&draft='));
   assert.throws(() => buildManualShareDeepLink('WHATSAPP_DEEPLINK', '123', 'hi'));
 
-  // 4. Live production adapters fail closed when credentials are missing
+  // 4. P1 fix (Honest Live Adapters): SES sandbox explicitly rejects live/production even with env vars set;
+  //    NepalSmsGatewayAdapter requires credentials in live mode and executes real HTTP fetch (never fabricates DELIVERED).
   assert.throws(
-    () => new SesSandboxEmailAdapter({ NODE_ENV: 'production', NOTIFICATION_PROVIDER_MODE: 'live' }),
-    /AWS_SES_FROM_EMAIL/,
+    () =>
+      new SesSandboxEmailAdapter({
+        NODE_ENV: 'production',
+        NOTIFICATION_PROVIDER_MODE: 'live',
+        AWS_SES_FROM_EMAIL: 'noreply@clinic.np',
+        AWS_REGION: 'ap-south-1',
+      }),
+    /LIVE_EMAIL_TRANSPORT_UNAVAILABLE/,
   );
   assert.throws(
     () => new NepalSmsGatewayAdapter('sparrow_sms', { NODE_ENV: 'production', NOTIFICATION_PROVIDER_MODE: 'live' }),
@@ -918,6 +925,90 @@ test('US-P1-008 & US-P1-009 / FR-COM-01..03: RFC 5545 .ics, bilingual EN/NE priv
   const sig2 = computeWebhookSignature('{"event":"DELIVERED"}', 'dpms-unit-test-key');
   assert.equal(sig1.length, 64);
   assert.equal(sig1, sig2);
+});
+
+test('P1 fix (Live SMS Transport): NepalSmsGatewayAdapter performs real HTTP fetch in live mode and never fabricates DELIVERED', async () => {
+  const requests: Array<{ url: string; body: string }> = [];
+  let mockStatus = 200;
+  let mockPayload: Record<string, unknown> = { id: 'sparrow-live-991', response_code: 200 };
+  let throwNetErr = false;
+
+  const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    requests.push({ url: String(input), body: String(init?.body || '') });
+    if (throwNetErr) throw new Error('ECONNRESET');
+    return new Response(JSON.stringify(mockPayload), {
+      status: mockStatus,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  const liveSms = new NepalSmsGatewayAdapter(
+    'sparrow_sms',
+    {
+      NODE_ENV: 'production',
+      NOTIFICATION_PROVIDER_MODE: 'live',
+      SPARROW_SMS_TOKEN: 'sparrow-live-tok',
+      SPARROW_SMS_API_URL: 'https://api.sparrowsms.com/v2/sms/',
+    },
+    mockFetch,
+  );
+
+  const ok = await liveSms.sendSms({
+    tenantId: 't-1',
+    deliveryId: 'd-1',
+    toPhone: '9841223344',
+    senderId: 'DPMS',
+    messageBody: 'Test OTP 123456',
+    isUnicode: false,
+    billableSegments: 1,
+  });
+  assert.equal(requests.length, 1, 'Live mode MUST execute an actual HTTP request');
+  assert.equal(ok.outcome, 'PROVIDER_ACCEPTED');
+  if (ok.outcome === 'PROVIDER_ACCEPTED') {
+    assert.equal(ok.providerMessageId, 'sparrow-live-991');
+  }
+
+  // Without SPARROW_SMS_STATUS_URL configured, lookupStatus MUST return PENDING (never fabricated DELIVERED!)
+  const lookup = await liveSms.lookupStatus('sparrow-live-991');
+  assert.equal(lookup.status, 'PENDING');
+  assert.equal(liveSms.capabilities().supportsStatusLookup, false);
+
+  // HTTP 503 -> TRANSIENT_FAILURE; HTTP 400 -> PERMANENT_FAILURE; network error -> TIMEOUT_UNKNOWN
+  mockStatus = 503;
+  const transient = await liveSms.sendSms({
+    tenantId: 't-1',
+    deliveryId: 'd-2',
+    toPhone: '9841223344',
+    senderId: 'DPMS',
+    messageBody: 'Test',
+    isUnicode: false,
+    billableSegments: 1,
+  });
+  assert.equal(transient.outcome, 'TRANSIENT_FAILURE');
+
+  mockStatus = 400;
+  const perm = await liveSms.sendSms({
+    tenantId: 't-1',
+    deliveryId: 'd-3',
+    toPhone: '9841223344',
+    senderId: 'DPMS',
+    messageBody: 'Test',
+    isUnicode: false,
+    billableSegments: 1,
+  });
+  assert.equal(perm.outcome, 'PERMANENT_FAILURE');
+
+  throwNetErr = true;
+  const timedOut = await liveSms.sendSms({
+    tenantId: 't-1',
+    deliveryId: 'd-4',
+    toPhone: '9841223344',
+    senderId: 'DPMS',
+    messageBody: 'Test',
+    isUnicode: false,
+    billableSegments: 1,
+  });
+  assert.equal(timedOut.outcome, 'TIMEOUT_UNKNOWN');
 });
 
 test('US-P1-006 & US-P1-010: Printable Wall QR Standee escapes HTML safely and portal HS256 JWT validates typ=portal', () => {

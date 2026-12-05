@@ -49,12 +49,18 @@ const revokeGrantSchema = z.object({
   reason: z.string().min(3).max(300),
 });
 
+const uploadAssetSchema = z.object({
+  patientId: z.string().uuid(),
+  mimeType: z.enum(['application/pdf', 'image/png', 'image/jpeg', 'image/webp']),
+  base64Content: z.string().min(4),
+});
+
 const publishSharedSchema = z.object({
   patientId: z.string().uuid(),
   recordType: recordTypeEnum,
   title: z.string().min(2).max(200),
   sharedWithPatient: z.boolean(),
-  objectKey: z.string().max(500).nullable().optional(),
+  assetId: z.string().uuid().nullable().optional(),
   summaryJson: z.record(z.unknown()).optional(),
 });
 
@@ -218,6 +224,27 @@ export class PatientPortalController {
     });
   }
 
+  @Post('portal/staff/assets')
+  @RequireAuth()
+  @RequireRoles('CLINIC_OWNER_ADMIN', 'RECEPTIONIST', 'DENTIST_SPECIALIST', 'HYGIENIST')
+  async uploadPatientAsset(@Req() req: AuthenticatedRequest, @Body() rawBody: unknown) {
+    const parsed = uploadAssetSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new BadRequestException({
+        code: 'VALIDATION_ERROR',
+        message: 'Invalid patient asset upload payload.',
+        details: parsed.error.flatten(),
+      });
+    }
+    const ctx = assertTenantCtx(req);
+    return this.portalService.uploadPatientAsset({
+      ...ctx,
+      patientId: parsed.data.patientId,
+      mimeType: parsed.data.mimeType,
+      base64Content: parsed.data.base64Content,
+    });
+  }
+
   @Post('portal/staff/shared-records')
   @RequireAuth()
   @RequireRoles('CLINIC_OWNER_ADMIN', 'RECEPTIONIST', 'DENTIST_SPECIALIST', 'HYGIENIST')
@@ -237,7 +264,7 @@ export class PatientPortalController {
       recordType: parsed.data.recordType as PortalSharedRecordType,
       title: parsed.data.title,
       sharedWithPatient: parsed.data.sharedWithPatient,
-      objectKey: parsed.data.objectKey ?? null,
+      assetId: parsed.data.assetId ?? null,
       summaryJson: parsed.data.summaryJson,
     });
   }

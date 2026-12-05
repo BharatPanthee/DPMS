@@ -65,6 +65,7 @@ const EXPECTED_RLS_TABLES = [
   'portal_otp_challenges',
   'portal_sessions',
   'patient_access_grants',
+  'patient_assets',
   'portal_shared_records',
   'portal_document_issuances',
   'command_results',
@@ -141,6 +142,7 @@ const RESTORE_TABLES = [
   { name: 'portal_otp_challenges', orderBy: ['id'], tenantScoped: true },
   { name: 'portal_sessions', orderBy: ['id'], tenantScoped: true },
   { name: 'patient_access_grants', orderBy: ['id'], tenantScoped: true },
+  { name: 'patient_assets', orderBy: ['id'], tenantScoped: true },
   { name: 'portal_shared_records', orderBy: ['id'], tenantScoped: true },
   { name: 'portal_document_issuances', orderBy: ['id'], tenantScoped: true },
   { name: 'command_results', orderBy: ['id'], tenantScoped: true },
@@ -487,6 +489,7 @@ async function seedDrCanaryTenant(adminClient) {
     const stagingId = crypto.randomUUID();
     const arrivalId = crypto.randomUUID();
     const portalAccountId = crypto.randomUUID();
+    const patientAssetId = crypto.randomUUID();
     const sharedRecordId = crypto.randomUUID();
     await adminClient.query(
       `INSERT INTO qr_standee_directory (public_code, tenant_id, branch_id, standee_title, is_active, created_by_id)
@@ -529,9 +532,22 @@ async function seedDrCanaryTenant(adminClient) {
       [canaryId, portalAccountId, guardianPatientId, staffAccId],
     );
     await adminClient.query(
-      `INSERT INTO portal_shared_records (id, tenant_id, branch_id, patient_id, record_type, title, shared_with_patient, object_key, summary_json, created_by_staff_id)
-       VALUES ($1,$2,$3,$4,'IRD_RECEIPT_PDF','Receipt #1',TRUE,$5,'{"amountPaisa":150000}'::jsonb,$6)`,
-      [sharedRecordId, canaryId, branchId, guardianPatientId, `tenants/${canaryId}/receipts/canary.pdf`, staffAccId],
+      `INSERT INTO patient_assets (id, tenant_id, branch_id, patient_id, object_key, mime_type, size_bytes, sha256_hex, uploaded_by_staff_id)
+       VALUES ($1,$2,$3,$4,$5,'application/pdf',2048,$6,$7)`,
+      [
+        patientAssetId,
+        canaryId,
+        branchId,
+        guardianPatientId,
+        `tenants/${canaryId}/branches/${branchId}/patients/${guardianPatientId}/assets/${patientAssetId}.pdf`,
+        crypto.createHash('sha256').update(`asset-${canaryMarker}`).digest('hex'),
+        staffAccId,
+      ],
+    );
+    await adminClient.query(
+      `INSERT INTO portal_shared_records (id, tenant_id, branch_id, patient_id, asset_id, record_type, title, shared_with_patient, summary_json, created_by_staff_id)
+       VALUES ($1,$2,$3,$4,$5,'IRD_RECEIPT_PDF','Receipt #1',TRUE,'{"amountPaisa":150000}'::jsonb,$6)`,
+      [sharedRecordId, canaryId, branchId, guardianPatientId, patientAssetId, staffAccId],
     );
     await adminClient.query(
       `INSERT INTO portal_document_issuances (tenant_id, patient_id, portal_account_id, shared_record_id, document_type, issuance_number, watermark_label, issued_by_role)

@@ -101,6 +101,7 @@ try {
       portal_otp_challenges,
       portal_sessions,
       patient_access_grants,
+      patient_assets,
       portal_shared_records,
       command_results,
       outbox_events,

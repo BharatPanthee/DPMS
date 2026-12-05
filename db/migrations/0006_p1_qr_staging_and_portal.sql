@@ -222,19 +222,40 @@ CREATE INDEX IF NOT EXISTS idx_portal_grants_account
   WHERE revoked_at_utc IS NULL;
 
 -- ============================================================================
--- 5. Portal Shared Clinical/Document Records & Append-Only Issuance Log (US-P1-011 / FR-ID-04)
+-- 5. Authorized Patient Assets, Portal Shared Records & Append-Only Issuance Log (US-P1-011 / FR-ID-04)
+--    Server-owned asset records bind object keys strictly to (tenant_id, branch_id, patient_id).
 -- ============================================================================
+CREATE TABLE IF NOT EXISTS patient_assets (
+  id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id           UUID NOT NULL REFERENCES tenants(id),
+  branch_id           UUID NOT NULL,
+  patient_id          UUID NOT NULL,
+  object_key          TEXT NOT NULL,
+  mime_type           VARCHAR(64) NOT NULL,
+  size_bytes          INTEGER NOT NULL CHECK (size_bytes > 0),
+  sha256_hex          CHAR(64) NOT NULL,
+  uploaded_by_staff_id UUID NULL,
+  created_at_utc      TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (tenant_id, id),
+  UNIQUE (tenant_id, patient_id, id),
+  UNIQUE (tenant_id, object_key),
+  CONSTRAINT fk_patient_assets_branch
+    FOREIGN KEY (tenant_id, branch_id) REFERENCES branches (tenant_id, id),
+  CONSTRAINT fk_patient_assets_patient
+    FOREIGN KEY (tenant_id, patient_id) REFERENCES patients (tenant_id, id)
+);
+
 CREATE TABLE IF NOT EXISTS portal_shared_records (
   id                   UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   tenant_id            UUID NOT NULL REFERENCES tenants(id),
   branch_id            UUID NOT NULL,
   patient_id           UUID NOT NULL,
+  asset_id             UUID NULL,
   record_type          VARCHAR(32) NOT NULL CHECK (
     record_type IN ('CONSENT_PDF', 'RX_PDF', 'IRD_RECEIPT_PDF', 'SHARED_IMAGE')
   ),
   title                VARCHAR(200) NOT NULL,
   shared_with_patient  BOOLEAN NOT NULL DEFAULT FALSE,
-  object_key           TEXT NULL,
   summary_json         JSONB NOT NULL DEFAULT '{}'::jsonb,
   created_by_staff_id  UUID NULL,
   created_at_utc       TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -243,7 +264,9 @@ CREATE TABLE IF NOT EXISTS portal_shared_records (
   CONSTRAINT fk_portal_shared_branch
     FOREIGN KEY (tenant_id, branch_id) REFERENCES branches (tenant_id, id),
   CONSTRAINT fk_portal_shared_patient
-    FOREIGN KEY (tenant_id, patient_id) REFERENCES patients (tenant_id, id)
+    FOREIGN KEY (tenant_id, patient_id) REFERENCES patients (tenant_id, id),
+  CONSTRAINT fk_portal_shared_asset
+    FOREIGN KEY (tenant_id, patient_id, asset_id) REFERENCES patient_assets (tenant_id, patient_id, id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_portal_shared_patient
@@ -291,6 +314,7 @@ DECLARE
     'portal_otp_challenges',
     'portal_sessions',
     'patient_access_grants',
+    'patient_assets',
     'portal_shared_records',
     'portal_document_issuances'
   ];

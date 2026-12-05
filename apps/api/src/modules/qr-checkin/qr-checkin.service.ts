@@ -590,10 +590,12 @@ export class QrCheckinService {
    * Atomically approves a Wall QR staging check-in as either a new patient or a match to an existing patient
    * and issues a unique daily branch waiting token (`AT-ID-02` & `FR-SCH-05`).
    *
-   * Replay safety (`AT-ID-02`):
-   * - Serializes concurrent approvals via `FOR UPDATE` on `staging_qr_checkins`.
-   * - Replaying approval twice (with same or even different idempotency keys) returns the EXACT SAME
-   *   `patientId` and `arrivalId` / `tokenNumber`, never creating a second patient or second arrival token.
+   * Single-transaction atomicity (`AT-ID-02` P1 fix):
+   * - Staging lock (`pg_advisory_xact_lock` + `FOR UPDATE`), validation (`PENDING_REVIEW` & unexpired),
+   *   patient creation/linking (`registerPatientInTx`), daily token counter increment, arrival creation,
+   *   staging status update, outbox, and audit ALL commit or roll back inside ONE PostgreSQL transaction.
+   * - Concurrent approvals by DIFFERENT staff actors can NEVER create orphan/duplicate patients.
+   * - Concurrent rejection and approval are strictly serialized so a rejection can NEVER be overwritten.
    */
   async approveStagingCheckin(params: {
     tenantId: string;
@@ -608,10 +610,11 @@ export class QrCheckinService {
     actorBranchIds?: string[];
     requestId: string;
   }) {
-    // 1. Validate staging state & serialize concurrent approval attempts on this staging item
-    const pre = await this.db.withTenantTransaction(params.tenantId, async (client) => {
+    const businessDateAd = getClinicBusinessDateAd(new Date());
+
+    return this.db.withTenantTransaction(params.tenantId, async (client) => {
       await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
-        `dpms:qr_approve:${params.tenantId}:${params.stagingId}`,
+        `dpms:qr_staging_decision:${params.tenantId}:${params.stagingId}`,
       ]);
 
       const stRes = await client.query(
@@ -628,9 +631,10 @@ export class QrCheckinService {
         });
       }
       const st = stRes.rows[0];
-      assertBranchAllowed(params.actorBranchIds, st.branch_id as string);
+      const branchId = st.branch_id as string;
+      assertBranchAllowed(params.actorBranchIds, branchId);
 
-      // Replay-safe idempotent return if already approved!
+      // Replay-safe idempotent return if already approved (even by a different staff member!)
       if (st.status === 'APPROVED_NEW' || st.status === 'APPROVED_MATCHED') {
         const arrRes = await client.query(
           `SELECT id, patient_id, business_date_ad, token_number, token_display, stage, priority_flag
@@ -640,7 +644,6 @@ export class QrCheckinService {
         );
         const arr = arrRes.rows[0];
         return {
-          kind: 'ALREADY_APPROVED' as const,
           stagingId: st.id as string,
           status: st.status as StagingCheckinStatus,
           patientId: (arr?.patient_id ?? st.approved_patient_id) as string,
@@ -653,13 +656,17 @@ export class QrCheckinService {
         };
       }
 
-      if (st.status === 'REJECTED' || st.status === 'EXPIRED' || new Date(st.expires_at_utc).getTime() <= Date.now()) {
+      if (
+        st.status !== 'PENDING_REVIEW' ||
+        new Date(st.expires_at_utc).getTime() <= Date.now()
+      ) {
         throw new ConflictException({
           code: 'STAGING_NOT_APPROVABLE',
           message: 'Staging check-in is rejected or expired and cannot be approved.',
         });
       }
 
+      let resolvedPatientId: string;
       if (params.action === 'MATCH_EXISTING') {
         if (!params.existingPatientId) {
           throw new BadRequestException({
@@ -675,90 +682,40 @@ export class QrCheckinService {
           throw new NotFoundException({ code: 'PATIENT_NOT_FOUND', message: 'Matched patient not found.' });
         }
         assertBranchAllowed(params.actorBranchIds, pRes.rows[0].branch_id as string);
+        resolvedPatientId = params.existingPatientId;
+      } else {
+        // Execute patient registration inside this EXACT SAME transaction so zero orphan patients can ever commit!
+        const created = await this.patients.registerPatientInTx(client, {
+          tenantId: params.tenantId,
+          branchId,
+          fullName: st.full_name_display as string,
+          gender: st.gender as PatientGender,
+          dobAd: st.dob_ad ? new Date(st.dob_ad).toISOString().slice(0, 10) : null,
+          estimatedAgeValue:
+            st.estimated_age_value !== null && st.estimated_age_value !== undefined
+              ? Number(st.estimated_age_value)
+              : null,
+          estimatedAgeUnit: (st.estimated_age_unit as 'YEARS' | 'MONTHS' | null) ?? null,
+          phonePrimary: (st.phone_display as string | null) ?? null,
+          email: (st.email_display as string | null) ?? null,
+          noPhoneConfirmed: !st.phone_display,
+          noEmailConfirmed: !st.email_display,
+          tole: (st.tole_display as string | null) ?? null,
+          medicalHistoryStatus: st.medical_history_status as MedicalHistoryStatus,
+          triageRedFlags: (st.triage_red_flags_json || {}) as TriageRedFlags,
+          chiefComplaint: (st.chief_complaint as string | null) ?? null,
+          painScore: st.pain_score !== null && st.pain_score !== undefined ? Number(st.pain_score) : null,
+          duplicateReviewDecision: 'CONFIRMED_NEW_PATIENT',
+          duplicateOverrideReason: params.reason?.trim() || 'Approved from Wall QR staging queue',
+          idempotencyKey: `qr-staging-patient:${params.stagingId}`,
+          actorId: params.actorId,
+          actorRole: params.actorRole,
+          actorBranchIds: params.actorBranchIds,
+          requestId: params.requestId,
+        });
+        resolvedPatientId = created.patientId;
       }
 
-      return {
-        kind: 'PROCEED' as const,
-        staging: st,
-      };
-    });
-
-    if (pre.kind === 'ALREADY_APPROVED') {
-      return pre;
-    }
-
-    const st = pre.staging;
-    let resolvedPatientId: string;
-
-    if (params.action === 'MATCH_EXISTING') {
-      resolvedPatientId = params.existingPatientId!;
-    } else {
-      // Deterministic idempotency key per stagingId ensures even a crash-retry creates at most ONE patient
-      const created = await this.patients.registerPatient({
-        tenantId: params.tenantId,
-        branchId: st.branch_id as string,
-        fullName: st.full_name_display as string,
-        gender: st.gender as PatientGender,
-        dobAd: st.dob_ad ? new Date(st.dob_ad).toISOString().slice(0, 10) : null,
-        estimatedAgeValue:
-          st.estimated_age_value !== null && st.estimated_age_value !== undefined
-            ? Number(st.estimated_age_value)
-            : null,
-        estimatedAgeUnit: (st.estimated_age_unit as 'YEARS' | 'MONTHS' | null) ?? null,
-        phonePrimary: (st.phone_display as string | null) ?? null,
-        email: (st.email_display as string | null) ?? null,
-        noPhoneConfirmed: !st.phone_display,
-        noEmailConfirmed: !st.email_display,
-        tole: (st.tole_display as string | null) ?? null,
-        medicalHistoryStatus: st.medical_history_status as MedicalHistoryStatus,
-        triageRedFlags: (st.triage_red_flags_json || {}) as TriageRedFlags,
-        chiefComplaint: (st.chief_complaint as string | null) ?? null,
-        painScore: st.pain_score !== null && st.pain_score !== undefined ? Number(st.pain_score) : null,
-        duplicateReviewDecision: 'CONFIRMED_NEW_PATIENT',
-        duplicateOverrideReason: params.reason?.trim() || 'Approved from Wall QR staging queue',
-        idempotencyKey: `qr-staging-patient:${params.stagingId}`,
-        actorId: params.actorId,
-        actorRole: params.actorRole,
-        actorBranchIds: params.actorBranchIds,
-        requestId: params.requestId,
-      });
-      resolvedPatientId = created.patientId;
-    }
-
-    // 2. Atomically lock staging row, allocate daily branch token, create arrival_episode & finalize approval
-    const businessDateAd = getClinicBusinessDateAd(new Date());
-    return this.db.withTenantTransaction(params.tenantId, async (client) => {
-      await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
-        `dpms:qr_approve:${params.tenantId}:${params.stagingId}`,
-      ]);
-
-      const lockedRes = await client.query(
-        'SELECT status, approved_patient_id, approved_arrival_id, branch_id, chief_complaint, pain_score FROM staging_qr_checkins WHERE tenant_id = $1 AND id = $2 FOR UPDATE',
-        [params.tenantId, params.stagingId],
-      );
-      const locked = lockedRes.rows[0];
-      if (locked.status === 'APPROVED_NEW' || locked.status === 'APPROVED_MATCHED') {
-        const arrRes = await client.query(
-          `SELECT id, patient_id, token_number, token_display, stage, priority_flag
-             FROM arrival_episodes
-            WHERE tenant_id = $1 AND staging_checkin_id = $2`,
-          [params.tenantId, params.stagingId],
-        );
-        const arr = arrRes.rows[0];
-        return {
-          stagingId: params.stagingId,
-          status: locked.status as StagingCheckinStatus,
-          patientId: (arr?.patient_id ?? locked.approved_patient_id) as string,
-          arrivalId: (arr?.id ?? locked.approved_arrival_id) as string,
-          tokenNumber: arr ? Number(arr.token_number) : 0,
-          tokenDisplay: (arr?.token_display as string) || '',
-          stage: (arr?.stage as ArrivalStage) || 'ARRIVED',
-          priorityFlag: Boolean(arr?.priority_flag),
-          alreadyApproved: true,
-        };
-      }
-
-      const branchId = locked.branch_id as string;
       const tokRes = await client.query(
         `INSERT INTO daily_token_counters (tenant_id, branch_id, business_date_ad, last_token_no, updated_at_utc)
          VALUES ($1, $2, $3::date, 1, now())
@@ -770,7 +727,7 @@ export class QrCheckinService {
       const tokenNumber = Number(tokRes.rows[0].last_token_no);
       const tokenDisplay = `T-${String(tokenNumber).padStart(3, '0')}`;
       const painScore =
-        locked.pain_score !== null && locked.pain_score !== undefined ? Number(locked.pain_score) : null;
+        st.pain_score !== null && st.pain_score !== undefined ? Number(st.pain_score) : null;
       const severePain = painScore !== null && painScore >= 8;
       const priorityFlag = Boolean(params.priorityFlag) || severePain;
       const priorityReason =
@@ -793,7 +750,7 @@ export class QrCheckinService {
           tokenDisplay,
           priorityFlag,
           priorityReason,
-          locked.chief_complaint ?? null,
+          st.chief_complaint ?? null,
           painScore,
           params.actorId,
         ],
@@ -873,6 +830,8 @@ export class QrCheckinService {
 
   /**
    * Rejects a Wall QR staging check-in while retaining minimum audit evidence (FR-ID-02).
+   * Shares the same per-staging advisory lock as `approveStagingCheckin` so concurrent
+   * approve vs reject operations are strictly serialized.
    */
   async rejectStagingCheckin(params: {
     tenantId: string;
@@ -884,6 +843,9 @@ export class QrCheckinService {
     requestId: string;
   }) {
     return this.db.withTenantTransaction(params.tenantId, async (client) => {
+      await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
+        `dpms:qr_staging_decision:${params.tenantId}:${params.stagingId}`,
+      ]);
       const res = await client.query(
         'SELECT id, branch_id, status FROM staging_qr_checkins WHERE tenant_id = $1 AND id = $2 FOR UPDATE',
         [params.tenantId, params.stagingId],

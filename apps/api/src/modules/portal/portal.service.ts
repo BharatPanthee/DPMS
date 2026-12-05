@@ -52,6 +52,22 @@ const RECORD_TYPE_REQUIRED_SCOPE: Record<PortalSharedRecordType, PortalGrantScop
   SHARED_IMAGE: 'SHARED_IMAGING',
 };
 
+const ALLOWED_ASSET_MIME_EXT: Record<string, string> = {
+  'application/pdf': 'pdf',
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/webp': 'webp',
+};
+const MAX_PATIENT_ASSET_BYTES = 10 * 1024 * 1024; // 10 MB
+
+export function buildAuthorizedPatientAssetPrefix(
+  tenantId: string,
+  branchId: string,
+  patientId: string,
+): string {
+  return `tenants/${tenantId}/branches/${branchId}/patients/${patientId}/assets/`;
+}
+
 function normalizeBranchScope(actorBranchIds?: string[]): string[] | null {
   if (!actorBranchIds || actorBranchIds.length === 0) return null;
   return Array.from(new Set(actorBranchIds));
@@ -292,8 +308,109 @@ export class PatientPortalService {
   }
 
   /**
+   * Registers a server-owned patient asset under an opaque tenant/branch/patient-scoped storage key
+   * (FR-CLI-05 / SECURITY-AND-OFFLINE.md §8). Callers can NEVER supply arbitrary storage keys.
+   */
+  async uploadPatientAsset(params: {
+    tenantId: string;
+    patientId: string;
+    mimeType: string;
+    base64Content: string;
+    actorId: string;
+    actorRole: string;
+    actorBranchIds?: string[];
+    requestId: string;
+  }) {
+    const ext = ALLOWED_ASSET_MIME_EXT[params.mimeType];
+    if (!ext) {
+      throw new BadRequestException({
+        code: 'UNSUPPORTED_ASSET_TYPE',
+        message: 'Only PDF, PNG, JPEG, and WebP patient assets are permitted.',
+      });
+    }
+    const buf = Buffer.from(params.base64Content, 'base64');
+    if (buf.length === 0 || buf.length > MAX_PATIENT_ASSET_BYTES) {
+      throw new BadRequestException({
+        code: 'INVALID_ASSET_SIZE',
+        message: `Asset size must be between 1 byte and ${MAX_PATIENT_ASSET_BYTES} bytes.`,
+      });
+    }
+
+    const patientBranchId = await this.db.withTenantTransaction(params.tenantId, async (client) => {
+      const pRes = await client.query(
+        'SELECT id, branch_id FROM patients WHERE tenant_id = $1 AND id = $2',
+        [params.tenantId, params.patientId],
+      );
+      if (pRes.rowCount === 0) {
+        throw new NotFoundException({ code: 'PATIENT_NOT_FOUND', message: 'Patient not found.' });
+      }
+      const branchId = pRes.rows[0].branch_id as string;
+      assertBranchAllowed(params.actorBranchIds, branchId);
+      return branchId;
+    });
+
+    const assetId = randomUUID();
+    const objectKey = `${buildAuthorizedPatientAssetPrefix(params.tenantId, patientBranchId, params.patientId)}${assetId}.${ext}`;
+    const stored = await this.storage.putObject({
+      key: objectKey,
+      body: buf,
+      contentType: params.mimeType,
+    });
+
+    return this.db.withTenantTransaction(params.tenantId, async (client) => {
+      const ins = await client.query(
+        `INSERT INTO patient_assets (
+           id, tenant_id, branch_id, patient_id, object_key,
+           mime_type, size_bytes, sha256_hex, uploaded_by_staff_id
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+         RETURNING id, created_at_utc`,
+        [
+          assetId,
+          params.tenantId,
+          patientBranchId,
+          params.patientId,
+          stored.key,
+          params.mimeType,
+          stored.bytes,
+          stored.sha256Hex,
+          params.actorId,
+        ],
+      );
+
+      await this.audit.record(client, {
+        tenantId: params.tenantId,
+        branchId: patientBranchId,
+        actorId: params.actorId,
+        actorRole: params.actorRole,
+        requestId: params.requestId,
+        entityType: 'patient_asset',
+        entityId: assetId,
+        operation: 'UPLOAD_PATIENT_ASSET',
+        change: {
+          patientId: params.patientId,
+          mimeType: params.mimeType,
+          sizeBytes: stored.bytes,
+          sha256Hex: stored.sha256Hex,
+        },
+      });
+
+      return {
+        assetId,
+        patientId: params.patientId,
+        branchId: patientBranchId,
+        mimeType: params.mimeType,
+        sizeBytes: stored.bytes,
+        sha256Hex: stored.sha256Hex,
+        createdAtUtc: new Date(ins.rows[0].created_at_utc).toISOString(),
+      };
+    });
+  }
+
+  /**
    * Staff/clinician helper to register a patient-visible document or clinician-shared X-ray
    * (`sharedWithPatient` explicitly controls visibility per US-P1-011 / FR-CLI-05).
+   * Resolves storage keys STRICTLY through authorized `patient_assets` owned by the same
+   * tenant, branch, and patient — never accepting arbitrary client-supplied object keys!
    */
   async publishSharedRecord(params: {
     tenantId: string;
@@ -301,7 +418,7 @@ export class PatientPortalService {
     recordType: PortalSharedRecordType;
     title: string;
     sharedWithPatient: boolean;
-    objectKey?: string | null;
+    assetId?: string | null;
     summaryJson?: Record<string, unknown>;
     actorId: string;
     actorRole: string;
@@ -319,20 +436,54 @@ export class PatientPortalService {
       const branchId = pRes.rows[0].branch_id as string;
       assertBranchAllowed(params.actorBranchIds, branchId);
 
+      let verifiedAssetId: string | null = null;
+      if (params.assetId) {
+        const assetRes = await client.query(
+          `SELECT id, branch_id, patient_id, object_key
+             FROM patient_assets
+            WHERE tenant_id = $1 AND id = $2`,
+          [params.tenantId, params.assetId],
+        );
+        if (assetRes.rowCount === 0) {
+          throw new NotFoundException({
+            code: 'ASSET_NOT_FOUND',
+            message: 'Referenced patient asset was not found in this tenant.',
+          });
+        }
+        const asset = assetRes.rows[0];
+        assertBranchAllowed(params.actorBranchIds, asset.branch_id as string);
+        const expectedPrefix = buildAuthorizedPatientAssetPrefix(
+          params.tenantId,
+          branchId,
+          params.patientId,
+        );
+        if (
+          asset.patient_id !== params.patientId ||
+          asset.branch_id !== branchId ||
+          !(asset.object_key as string).startsWith(expectedPrefix)
+        ) {
+          throw new ForbiddenException({
+            code: 'ASSET_OWNERSHIP_MISMATCH',
+            message: 'Asset does not belong to the target patient and branch.',
+          });
+        }
+        verifiedAssetId = asset.id as string;
+      }
+
       const ins = await client.query(
         `INSERT INTO portal_shared_records (
-           tenant_id, branch_id, patient_id, record_type, title,
-           shared_with_patient, object_key, summary_json, created_by_staff_id
+           tenant_id, branch_id, patient_id, asset_id, record_type, title,
+           shared_with_patient, summary_json, created_by_staff_id
          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9)
          RETURNING id, created_at_utc`,
         [
           params.tenantId,
           branchId,
           params.patientId,
+          verifiedAssetId,
           params.recordType,
           params.title.trim().slice(0, 200),
           Boolean(params.sharedWithPatient),
-          params.objectKey ?? null,
           JSON.stringify(params.summaryJson ?? {}),
           params.actorId,
         ],
@@ -350,6 +501,7 @@ export class PatientPortalService {
         operation: 'PUBLISH_PORTAL_SHARED_RECORD',
         change: {
           patientId: params.patientId,
+          assetId: verifiedAssetId,
           recordType: params.recordType,
           sharedWithPatient: Boolean(params.sharedWithPatient),
         },
@@ -358,6 +510,7 @@ export class PatientPortalService {
       return {
         recordId,
         patientId: params.patientId,
+        assetId: verifiedAssetId,
         recordType: params.recordType,
         title: params.title.trim(),
         sharedWithPatient: Boolean(params.sharedWithPatient),
@@ -917,9 +1070,15 @@ export class PatientPortalService {
       }
 
       const recRes = await client.query(
-        `SELECT id, branch_id, record_type, title, shared_with_patient, object_key, summary_json
-           FROM portal_shared_records
-          WHERE tenant_id = $1 AND patient_id = $2 AND id = $3`,
+        `SELECT r.id, r.branch_id, r.asset_id, r.record_type, r.title,
+                r.shared_with_patient, r.summary_json,
+                a.object_key AS asset_object_key, a.branch_id AS asset_branch_id, a.patient_id AS asset_patient_id
+           FROM portal_shared_records r
+           LEFT JOIN patient_assets a
+             ON a.tenant_id = r.tenant_id
+            AND a.patient_id = r.patient_id
+            AND a.id = r.asset_id
+          WHERE r.tenant_id = $1 AND r.patient_id = $2 AND r.id = $3`,
         [params.tenantId, params.patientId, params.recordId],
       );
       if (recRes.rowCount === 0 || !recRes.rows[0].shared_with_patient) {
@@ -936,6 +1095,28 @@ export class PatientPortalService {
           code: 'PORTAL_GRANT_SCOPE_DENIED',
           message: `Active grant lacks required scope ${requiredScope} for ${recType}.`,
         });
+      }
+
+      // Re-verify storage key namespace strictly before signing (defense in depth)
+      let verifiedObjectKey: string | null = null;
+      if (rec.asset_id) {
+        const expectedPrefix = buildAuthorizedPatientAssetPrefix(
+          params.tenantId,
+          rec.branch_id as string,
+          params.patientId,
+        );
+        if (
+          !rec.asset_object_key ||
+          rec.asset_patient_id !== params.patientId ||
+          rec.asset_branch_id !== rec.branch_id ||
+          !(rec.asset_object_key as string).startsWith(expectedPrefix)
+        ) {
+          throw new ForbiddenException({
+            code: 'ASSET_OWNERSHIP_MISMATCH',
+            message: 'Asset ownership verification failed at download time.',
+          });
+        }
+        verifiedObjectKey = rec.asset_object_key as string;
       }
 
       await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
@@ -993,7 +1174,7 @@ export class PatientPortalService {
         title: rec.title as string,
         printCount: nextIssuanceNo,
         watermarkLabel,
-        objectKey: (rec.object_key as string | null) ?? null,
+        objectKey: verifiedObjectKey,
         summary: (rec.summary_json || {}) as Record<string, unknown>,
         issuedAtUtc: new Date(ins.rows[0].issued_at_utc).toISOString(),
       };

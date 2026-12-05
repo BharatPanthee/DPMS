@@ -114,6 +114,8 @@ CREATE TABLE IF NOT EXISTS notification_channel_deliveries (
   billable_segments      SMALLINT NOT NULL DEFAULT 0 CHECK (billable_segments >= 0),
   attempt_count          SMALLINT NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
   max_attempts           SMALLINT NOT NULL DEFAULT 3 CHECK (max_attempts BETWEEN 1 AND 5),
+  claim_token            UUID NULL,
+  claimed_until_utc      TIMESTAMPTZ NULL,
   next_retry_at_utc      TIMESTAMPTZ NULL,
   last_error             TEXT NULL,
   deep_link_url          TEXT NULL,
