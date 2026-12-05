@@ -42,6 +42,7 @@ export function PlatformTenantSetupPage({ onNavigate }: PlatformTenantSetupPageP
   const ownerEmailId = useId();
   const ownerPassId = useId();
   const reasonId = useId();
+  const enrollTotpId = useId();
 
   // Platform Super-Admin session state (isolated from Clinic Staff store)
   const [platformToken, setPlatformToken] = useState<string | null>(null);
@@ -49,6 +50,11 @@ export function PlatformTenantSetupPage({ onNavigate }: PlatformTenantSetupPageP
   const [platformPassword, setPlatformPassword] = useState('');
   const [platformTotp, setPlatformTotp] = useState('');
   const [mfaPrompted, setMfaPrompted] = useState(false);
+  const [mfaVerified, setMfaVerified] = useState(false);
+  const [mfaEnrollmentRequired, setMfaEnrollmentRequired] = useState(false);
+  const [enrollData, setEnrollData] = useState<{ secretBase32: string; otpauthUri: string } | null>(null);
+  const [enrollTotp, setEnrollTotp] = useState('');
+  const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null);
   const [adminIdentity, setAdminIdentity] = useState<string | null>(null);
 
   // Tenant directory & selected tenant live editor
@@ -135,10 +141,23 @@ export function PlatformTenantSetupPage({ onNavigate }: PlatformTenantSetupPageP
         totpCode: platformTotp.trim() || undefined,
       });
       setPlatformToken(res.accessToken);
-      setAdminIdentity(`${res.principal.roles.join(', ')} · MFA ${res.mfaVerified ? 'Verified' : 'Required'}`);
+      setAdminIdentity(`${res.principal.roles.join(', ')} · MFA ${res.mfaVerified ? 'Verified' : 'Enrollment Required'}`);
       setPlatformPassword('');
       setPlatformTotp('');
       setMfaPrompted(false);
+      setEnrollData(null);
+      setEnrollTotp('');
+      setRecoveryCodes(null);
+
+      if (res.mfaEnrollmentRequired || !res.mfaVerified) {
+        setMfaVerified(false);
+        setMfaEnrollmentRequired(true);
+        setFeedback('Password verified. Enroll and verify mandatory TOTP MFA to unlock Control Plane controls.');
+        return;
+      }
+
+      setMfaVerified(true);
+      setMfaEnrollmentRequired(false);
       const list = await loadDirectory(res.accessToken);
       setFeedback(`Signed in to DPMS SaaS Control Plane (${list.length} provisioned clinic(s)).`);
       if (list[0]) {
@@ -157,6 +176,74 @@ export function PlatformTenantSetupPage({ onNavigate }: PlatformTenantSetupPageP
       }
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleStartPlatformMfaEnroll = async () => {
+    if (!platformToken) return;
+    setBusy(true);
+    setError(null);
+    setFeedback(null);
+    try {
+      const data = await clinicApi.enrollMfa(platformToken);
+      setEnrollData(data);
+      setFeedback('Add the Base32 secret to your authenticator app, then submit the 6-digit code below.');
+    } catch (err) {
+      setError(err instanceof ApiClientError ? `${err.code}: ${err.message}` : 'Failed to start MFA enrollment.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleVerifyPlatformMfaEnroll = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!platformToken) return;
+    setBusy(true);
+    setError(null);
+    setFeedback(null);
+    try {
+      const res = await clinicApi.verifyMfa(platformToken, enrollTotp.trim());
+      setPlatformToken(res.accessToken);
+      setMfaVerified(true);
+      setMfaEnrollmentRequired(false);
+      setEnrollData(null);
+      setEnrollTotp('');
+      setRecoveryCodes(res.recoveryCodes);
+      setAdminIdentity(`${res.principal.roles.join(', ')} · MFA Verified`);
+      const list = await loadDirectory(res.accessToken);
+      setFeedback(`Super-Admin MFA activated & session rotated (${list.length} provisioned clinic(s)).`);
+      if (list[0]) {
+        await loadTenantDetails(res.accessToken, list[0]);
+      }
+    } catch (err) {
+      setError(err instanceof ApiClientError ? `${err.code}: ${err.message}` : 'MFA verification failed.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handlePlatformSignOut = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      if (platformToken) {
+        await clinicApi.logoutSession(platformToken).catch(() => undefined);
+      }
+    } finally {
+      setPlatformToken(null);
+      setAdminIdentity(null);
+      setMfaVerified(false);
+      setMfaEnrollmentRequired(false);
+      setMfaPrompted(false);
+      setEnrollData(null);
+      setEnrollTotp('');
+      setRecoveryCodes(null);
+      setTenants([]);
+      setSelectedTenant(null);
+      setSelectedLicense(null);
+      setSelectedUsage(null);
+      setBusy(false);
+      setFeedback('Signed out of Platform Control Plane and revoked server session.');
     }
   };
 
@@ -256,13 +343,8 @@ export function PlatformTenantSetupPage({ onNavigate }: PlatformTenantSetupPageP
             <button
               type="button"
               className="dpms-btn-ghost"
-              onClick={() => {
-                setPlatformToken(null);
-                setAdminIdentity(null);
-                setTenants([]);
-                setSelectedTenant(null);
-                setFeedback('Signed out of Platform Control Plane.');
-              }}
+              disabled={busy}
+              onClick={() => void handlePlatformSignOut()}
             >
               Sign Out
             </button>
@@ -336,8 +418,63 @@ export function PlatformTenantSetupPage({ onNavigate }: PlatformTenantSetupPageP
               </form>
             </article>
           </div>
+        ) : mfaEnrollmentRequired || !mfaVerified ? (
+          <div style={{ maxWidth: 520, margin: '28px auto' }}>
+            <article className="dpms-card">
+              <h1 className="dpms-page-h1">Mandatory Super-Admin TOTP MFA Enrollment</h1>
+              <p className="dpms-help" style={{ marginBottom: 14 }}>
+                Platform Control Plane actions require verified TOTP MFA. Enroll your authenticator app to rotate into
+                an MFA-verified session.
+              </p>
+              {!enrollData ? (
+                <button
+                  type="button"
+                  className="dpms-btn-primary"
+                  disabled={busy}
+                  onClick={() => void handleStartPlatformMfaEnroll()}
+                >
+                  {busy ? 'Generating Secret…' : 'Enroll Mandatory TOTP MFA'}
+                </button>
+              ) : (
+                <form className="dpms-form" onSubmit={handleVerifyPlatformMfaEnroll}>
+                  <p className="dpms-help">
+                    Add secret <code>{enrollData.secretBase32}</code> in your authenticator app, then enter the 6-digit
+                    code:
+                  </p>
+                  <div className="dpms-field">
+                    <label htmlFor={enrollTotpId}>6-Digit Verification Code</label>
+                    <input
+                      id={enrollTotpId}
+                      type="text"
+                      inputMode="numeric"
+                      autoComplete="one-time-code"
+                      pattern="\d{6}"
+                      maxLength={6}
+                      required
+                      value={enrollTotp}
+                      onChange={(e) => setEnrollTotp(e.target.value)}
+                    />
+                  </div>
+                  <button type="submit" className="dpms-btn-primary" disabled={busy}>
+                    {busy ? 'Activating…' : 'Activate MFA & Rotate Session'}
+                  </button>
+                </form>
+              )}
+            </article>
+          </div>
         ) : (
           <div className="dpms-stack">
+            {recoveryCodes && (
+              <div className="dpms-alert dpms-alert-ok">
+                <strong>Save these 8 one-time Super-Admin recovery codes now:</strong>
+                <div className="dpms-code-grid">
+                  {recoveryCodes.map((c) => (
+                    <code key={c}>{c}</code>
+                  ))}
+                </div>
+              </div>
+            )}
+
             {/* 1. Provision New Clinic Tenant Form (US-P0-001) */}
             <article className="dpms-card">
               <div className="dpms-card-head">
