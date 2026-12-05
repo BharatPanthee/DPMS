@@ -813,4 +813,281 @@ export const clinicApi = {
       accessToken,
     });
   },
+
+  // Wall QR Self-Check-In Standee, Staging Queue & Live Waiting Board (US-P1-006 / US-P1-007)
+  rotateQrStandee(
+    accessToken: string,
+    input: { branchId: string; standeeTitle?: string; publicBaseUrl?: string },
+  ) {
+    return requestJson<{
+      standeeId: string;
+      publicCode: string;
+      branchId: string;
+      branchName: string;
+      clinicName: string;
+      standeeTitle: string;
+      intakeUrl: string;
+      printableHtml: string;
+    }>('/qr-checkins/standee/rotate', {
+      method: 'POST',
+      accessToken,
+      body: input,
+    });
+  },
+
+  fetchQrStandee(accessToken: string, branchId: string) {
+    return requestJson<{
+      standee: {
+        standeeId: string;
+        publicCode: string;
+        branchId: string;
+        branchName: string;
+        clinicName: string;
+        standeeTitle: string;
+        intakeUrl: string;
+        printableHtml: string;
+      } | null;
+    }>(`/qr-checkins/standee?branchId=${encodeURIComponent(branchId)}`, {
+      method: 'GET',
+      accessToken,
+    });
+  },
+
+  submitPublicQrCheckin(
+    publicCode: string,
+    input: {
+      locale: 'en' | 'ne';
+      fullName: string;
+      gender: 'MALE' | 'FEMALE' | 'OTHER' | 'UNDISCLOSED';
+      estimatedAgeValue: number;
+      estimatedAgeUnit: 'YEARS' | 'MONTHS';
+      phone?: string;
+      email?: string;
+      tole?: string;
+      chiefComplaint?: string;
+      painScore?: number | null;
+    },
+  ) {
+    return requestJson<{
+      stagingId: string;
+      status: 'PENDING_REVIEW';
+      confirmationMessage: string;
+    }>(`/public/qr/${encodeURIComponent(publicCode)}/submit`, {
+      method: 'POST',
+      body: input,
+    });
+  },
+
+  listQrStagingQueue(accessToken: string, branchId?: string) {
+    const qs = branchId ? `?branchId=${encodeURIComponent(branchId)}` : '';
+    return requestJson<{
+      unreadCount: number;
+      items: Array<{
+        stagingId: string;
+        branchId: string;
+        status: string;
+        locale: 'en' | 'ne';
+        fullName: string;
+        gender: string;
+        estimatedAgeValue: number | null;
+        phone: string | null;
+        email: string | null;
+        tole: string | null;
+        chiefComplaint: string | null;
+        painScore: number | null;
+        duplicateCandidates: Array<{
+          patientId: string;
+          opdId: string;
+          fullName: string;
+          score: number;
+          matchReasons: string[];
+        }>;
+      }>;
+    }>(`/qr-checkins/staging${qs}`, {
+      method: 'GET',
+      accessToken,
+    });
+  },
+
+  approveQrStaging(
+    accessToken: string,
+    stagingId: string,
+    input: { action: 'APPROVE_NEW' | 'MATCH_EXISTING'; existingPatientId?: string; reason?: string },
+  ) {
+    return requestJson<{
+      stagingId: string;
+      status: string;
+      patientId: string;
+      arrivalId: string;
+      tokenNumber: number;
+      tokenDisplay: string;
+      stage: string;
+      priorityFlag: boolean;
+      alreadyApproved: boolean;
+    }>(`/qr-checkins/staging/${encodeURIComponent(stagingId)}/approve`, {
+      method: 'POST',
+      accessToken,
+      body: input,
+    });
+  },
+
+  rejectQrStaging(accessToken: string, stagingId: string, reason: string) {
+    return requestJson<{ stagingId: string; status: string }>(
+      `/qr-checkins/staging/${encodeURIComponent(stagingId)}/reject`,
+      {
+        method: 'POST',
+        accessToken,
+        body: { reason },
+      },
+    );
+  },
+
+  listWaitingBoard(accessToken: string, branchId?: string) {
+    const qs = branchId ? `?branchId=${encodeURIComponent(branchId)}` : '';
+    return requestJson<{
+      businessDateAd: string;
+      arrivals: Array<{
+        arrivalId: string;
+        branchId: string;
+        patientId: string;
+        opdId: string;
+        patientName: string;
+        tokenNumber: number;
+        tokenDisplay: string;
+        stage: string;
+        priorityFlag: boolean;
+        priorityReason: string | null;
+        painScore: number | null;
+      }>;
+    }>(`/qr-checkins/arrivals${qs}`, {
+      method: 'GET',
+      accessToken,
+    });
+  },
+
+  transitionArrivalStage(accessToken: string, arrivalId: string, nextStage: string) {
+    return requestJson<{ arrivalId: string; stage: string }>(
+      `/qr-checkins/arrivals/${encodeURIComponent(arrivalId)}/stage`,
+      {
+        method: 'PATCH',
+        accessToken,
+        body: { nextStage },
+      },
+    );
+  },
+
+  // Patient Portal Staff Grants & Patient OTP Self-Service (US-P1-010 / US-P1-011)
+  grantPortalAccess(
+    accessToken: string,
+    input: {
+      patientId: string;
+      primaryChannel: 'SMS' | 'EMAIL';
+      contactValue: string;
+      grantBasis: 'SELF' | 'GUARDIAN' | 'DELEGATE';
+      allowedScopes: Array<'PROFILE_VIEW' | 'APPOINTMENTS' | 'FINANCE_RECEIPTS' | 'CLINICAL_DOCUMENTS' | 'SHARED_IMAGING'>;
+      evidenceReference: string;
+    },
+  ) {
+    return requestJson<{
+      grantId: string;
+      portalAccountId: string;
+      patientId: string;
+      grantBasis: string;
+      allowedScopes: string[];
+    }>('/portal/staff/grants', {
+      method: 'POST',
+      accessToken,
+      body: input,
+    });
+  },
+
+  requestPortalOtp(
+    tenantSlug: string,
+    input: { channel: 'SMS' | 'EMAIL'; contactValue: string; locale: 'en' | 'ne' },
+  ) {
+    return requestJson<{ accepted: boolean; expiresInSeconds: number; message: string }>(
+      `/public/portal/${encodeURIComponent(tenantSlug)}/otp/request`,
+      {
+        method: 'POST',
+        body: input,
+      },
+    );
+  },
+
+  verifyPortalOtp(
+    tenantSlug: string,
+    input: { channel: 'SMS' | 'EMAIL'; contactValue: string; otpCode: string },
+  ) {
+    return requestJson<{
+      accessToken: string;
+      expiresInSeconds: number;
+      portalAccountId: string;
+      role: 'PATIENT_PORTAL';
+    }>(`/public/portal/${encodeURIComponent(tenantSlug)}/otp/verify`, {
+      method: 'POST',
+      body: input,
+    });
+  },
+
+  listPortalProfiles(portalAccessToken: string) {
+    return requestJson<{
+      profiles: Array<{
+        patientId: string;
+        opdId: string;
+        fullName: string;
+        gender: string;
+        ageLabel: string;
+        grantBasis: string;
+        allowedScopes: string[];
+      }>;
+    }>('/portal/me/profiles', {
+      method: 'GET',
+      accessToken: portalAccessToken,
+    });
+  },
+
+  getPortalPatientOverview(portalAccessToken: string, patientId: string) {
+    return requestJson<{
+      patient: {
+        patientId: string;
+        opdId: string;
+        fullName: string;
+        ageLabel: string;
+        primaryPhone: string | null;
+        primaryEmail: string | null;
+        canEditOwnEmail: boolean;
+      };
+      grantedScopes: string[];
+      moduleAvailability: {
+        arrivalsAndCheckins: boolean;
+        sharedDocumentsAndImaging: boolean;
+        schedulingCalendar: boolean;
+        treatmentPlansAndInstallments: boolean;
+      };
+      arrivals: Array<{ arrivalId: string; businessDateAd: string; tokenDisplay: string; stage: string }>;
+      sharedDocuments: Array<{
+        recordId: string;
+        recordType: string;
+        title: string;
+        printCount: number;
+      }>;
+    }>(`/portal/patients/${encodeURIComponent(patientId)}/overview`, {
+      method: 'GET',
+      accessToken: portalAccessToken,
+    });
+  },
+
+  downloadPortalDocument(portalAccessToken: string, patientId: string, recordId: string) {
+    return requestJson<{
+      issuanceId: string;
+      title: string;
+      printCount: number;
+      watermarkLabel: 'ORIGINAL' | 'COPY OF ORIGINAL';
+      signedUrl: string | null;
+      signedUrlExpiresInSeconds: number | null;
+    }>(`/portal/patients/${encodeURIComponent(patientId)}/documents/${encodeURIComponent(recordId)}/download`, {
+      method: 'POST',
+      accessToken: portalAccessToken,
+    });
+  },
 };

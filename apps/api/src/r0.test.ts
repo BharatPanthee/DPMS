@@ -41,6 +41,7 @@ import {
   SesSandboxEmailAdapter,
 } from './modules/notifications/notification-providers';
 import { computeWebhookSignature } from './modules/notifications/notifications.service';
+import { buildPrintableStandeeHtml } from './modules/qr-checkin/qr-checkin.service';
 import {
   computeTotpForStep,
   decryptMfaSecret,
@@ -917,4 +918,40 @@ test('US-P1-008 & US-P1-009 / FR-COM-01..03: RFC 5545 .ics, bilingual EN/NE priv
   const sig2 = computeWebhookSignature('{"event":"DELIVERED"}', 'dpms-unit-test-key');
   assert.equal(sig1.length, 64);
   assert.equal(sig1, sig2);
+});
+
+test('US-P1-006 & US-P1-010: Printable Wall QR Standee escapes HTML safely and portal HS256 JWT validates typ=portal', () => {
+  const html = buildPrintableStandeeHtml({
+    clinicName: 'Everest <script>alert(1)</script> Dental',
+    branchName: 'Baneshwor & Main',
+    standeeTitle: 'Walk-In Check-In',
+    publicCode: 'qr_testcode1234',
+    intakeUrl: 'https://clinic.dpms.np/qr-checkin/qr_testcode1234',
+  });
+  assert.equal(html.includes('<script>'), false, 'Standee HTML must escape untrusted clinic names');
+  assert.ok(html.includes('&lt;script&gt;'));
+  assert.ok(html.includes('qr_testcode1234'));
+  assert.ok(html.includes('मोबाइलबाट QR स्क्यान गर्नुहोस्'));
+
+  // Portal JWT signing & verification (typ: 'portal', mid: null)
+  const cfg = loadAuthConfig({ NODE_ENV: 'test' });
+  const nowMs = 1_770_000_000_000;
+  const { token } = signAccessToken(
+    {
+      typ: 'portal',
+      sub: 'portal-acct-1',
+      sid: 'portal-sess-1',
+      tid: 'tenant-1',
+      mid: null,
+      rv: 1,
+      mfa: false,
+    },
+    cfg,
+    nowMs,
+  );
+  const claims = verifyAccessToken(token, cfg, nowMs + 10_000);
+  assert.ok(claims);
+  assert.equal(claims.typ, 'portal');
+  assert.equal(claims.sub, 'portal-acct-1');
+  assert.equal(claims.mid, null);
 });

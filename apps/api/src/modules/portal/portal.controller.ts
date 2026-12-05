@@ -1,0 +1,335 @@
+import {
+  BadRequestException,
+  Body,
+  Controller,
+  ForbiddenException,
+  Get,
+  HttpCode,
+  Param,
+  Post,
+  Req,
+} from '@nestjs/common';
+import { z } from 'zod';
+import {
+  AuthenticatedRequest,
+  RequireAuth,
+  RequireFeature,
+  RequireRoles,
+} from '../../common/guards/access-control.guard';
+import {
+  PatientPortalService,
+  PortalChannel,
+  PortalGrantBasis,
+  PortalGrantScope,
+  PortalSharedRecordType,
+} from './portal.service';
+
+const uuidSchema = z.string().uuid();
+const channelEnum = z.enum(['SMS', 'EMAIL']);
+const scopeEnum = z.enum([
+  'PROFILE_VIEW',
+  'APPOINTMENTS',
+  'FINANCE_RECEIPTS',
+  'CLINICAL_DOCUMENTS',
+  'SHARED_IMAGING',
+]);
+const recordTypeEnum = z.enum(['CONSENT_PDF', 'RX_PDF', 'IRD_RECEIPT_PDF', 'SHARED_IMAGE']);
+
+const staffGrantSchema = z.object({
+  patientId: z.string().uuid(),
+  primaryChannel: channelEnum,
+  contactValue: z.string().min(5).max(160),
+  grantBasis: z.enum(['SELF', 'GUARDIAN', 'DELEGATE']),
+  allowedScopes: z.array(scopeEnum).min(1),
+  evidenceReference: z.string().min(4).max(300),
+  effectiveToUtc: z.string().datetime().nullable().optional(),
+});
+
+const revokeGrantSchema = z.object({
+  reason: z.string().min(3).max(300),
+});
+
+const publishSharedSchema = z.object({
+  patientId: z.string().uuid(),
+  recordType: recordTypeEnum,
+  title: z.string().min(2).max(200),
+  sharedWithPatient: z.boolean(),
+  objectKey: z.string().max(500).nullable().optional(),
+  summaryJson: z.record(z.unknown()).optional(),
+});
+
+const otpRequestSchema = z.object({
+  channel: channelEnum,
+  contactValue: z.string().min(5).max(160),
+  locale: z.enum(['en', 'ne']).optional(),
+});
+
+const otpVerifySchema = z.object({
+  channel: channelEnum,
+  contactValue: z.string().min(5).max(160),
+  otpCode: z.string().regex(/^\d{6}$/),
+});
+
+const contactChangeRequestSchema = z.object({
+  patientId: z.string().uuid(),
+  newEmail: z.string().email().max(160),
+  locale: z.enum(['en', 'ne']).optional(),
+});
+
+const contactChangeConfirmSchema = z.object({
+  patientId: z.string().uuid(),
+  newEmail: z.string().email().max(160),
+  otpCode: z.string().regex(/^\d{6}$/),
+});
+
+function assertUuid(val: string, label: string): string {
+  const res = uuidSchema.safeParse(val);
+  if (!res.success) {
+    throw new BadRequestException({ code: 'VALIDATION_ERROR', message: `${label} must be a valid UUID.` });
+  }
+  return res.data;
+}
+
+function assertTenantCtx(req: AuthenticatedRequest) {
+  if (!req.principal?.tenantId) {
+    throw new ForbiddenException({ code: 'TENANT_CONTEXT_REQUIRED', message: 'Tenant context required.' });
+  }
+  return {
+    tenantId: req.principal.tenantId,
+    actorId: req.principal.principalId,
+    actorRole: req.principal.roles[0] ?? 'PATIENT_PORTAL',
+    actorBranchIds: req.principal.branchIds,
+    requestId: req.id || `req-${Date.now()}`,
+  };
+}
+
+function extractClientIp(req: AuthenticatedRequest & { ip?: string }): string {
+  const fwd = req.headers['x-forwarded-for'];
+  if (typeof fwd === 'string' && fwd.trim()) {
+    return fwd.split(',')[0].trim();
+  }
+  return req.ip || '127.0.0.1';
+}
+
+@Controller()
+export class PatientPortalController {
+  constructor(private readonly portalService: PatientPortalService) {}
+
+  // =========================================================================
+  // Public Passwordless OTP Endpoints (No Enumeration; Strict Rate Limits)
+  // =========================================================================
+  @Post('public/portal/:tenantSlug/otp/request')
+  @HttpCode(202)
+  async requestOtp(
+    @Param('tenantSlug') tenantSlug: string,
+    @Req() req: AuthenticatedRequest & { ip?: string },
+    @Body() rawBody: unknown,
+  ) {
+    if (!/^[a-z0-9-]{2,64}$/i.test(tenantSlug)) {
+      throw new BadRequestException({ code: 'VALIDATION_ERROR', message: 'Invalid clinic slug.' });
+    }
+    const parsed = otpRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new BadRequestException({
+        code: 'VALIDATION_ERROR',
+        message: 'Invalid OTP request payload.',
+        details: parsed.error.flatten(),
+      });
+    }
+    return this.portalService.requestPortalOtp({
+      tenantSlug,
+      channel: parsed.data.channel as PortalChannel,
+      contactValue: parsed.data.contactValue,
+      locale: parsed.data.locale,
+      ipAddress: extractClientIp(req),
+      requestId: req.id,
+    });
+  }
+
+  @Post('public/portal/:tenantSlug/otp/verify')
+  @HttpCode(200)
+  async verifyOtp(
+    @Param('tenantSlug') tenantSlug: string,
+    @Req() req: AuthenticatedRequest,
+    @Body() rawBody: unknown,
+  ) {
+    if (!/^[a-z0-9-]{2,64}$/i.test(tenantSlug)) {
+      throw new BadRequestException({ code: 'VALIDATION_ERROR', message: 'Invalid clinic slug.' });
+    }
+    const parsed = otpVerifySchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new BadRequestException({ code: 'VALIDATION_ERROR', message: 'Invalid OTP verification payload.' });
+    }
+    return this.portalService.verifyPortalOtp({
+      tenantSlug,
+      channel: parsed.data.channel as PortalChannel,
+      contactValue: parsed.data.contactValue,
+      otpCode: parsed.data.otpCode,
+      requestId: req.id,
+    });
+  }
+
+  // =========================================================================
+  // Clinic Staff Portal Grant & Shared Document Management
+  // =========================================================================
+  @Post('portal/staff/grants')
+  @RequireAuth()
+  @RequireRoles('CLINIC_OWNER_ADMIN', 'RECEPTIONIST', 'DENTIST_SPECIALIST')
+  @RequireFeature('FEAT_CLIENT_PATIENT_PORTAL', 'NEW_WORK')
+  async grantPortalAccess(@Req() req: AuthenticatedRequest, @Body() rawBody: unknown) {
+    const parsed = staffGrantSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new BadRequestException({
+        code: 'VALIDATION_ERROR',
+        message: 'Invalid portal grant payload.',
+        details: parsed.error.flatten(),
+      });
+    }
+    const ctx = assertTenantCtx(req);
+    return this.portalService.grantPortalAccess({
+      ...ctx,
+      patientId: parsed.data.patientId,
+      primaryChannel: parsed.data.primaryChannel as PortalChannel,
+      contactValue: parsed.data.contactValue,
+      grantBasis: parsed.data.grantBasis as PortalGrantBasis,
+      allowedScopes: parsed.data.allowedScopes as PortalGrantScope[],
+      evidenceReference: parsed.data.evidenceReference,
+      effectiveToUtc: parsed.data.effectiveToUtc ?? null,
+    });
+  }
+
+  @Post('portal/staff/grants/:grantId/revoke')
+  @RequireAuth()
+  @RequireRoles('CLINIC_OWNER_ADMIN', 'RECEPTIONIST', 'DENTIST_SPECIALIST')
+  async revokePortalAccess(
+    @Req() req: AuthenticatedRequest,
+    @Param('grantId') grantId: string,
+    @Body() rawBody: unknown,
+  ) {
+    const parsed = revokeGrantSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new BadRequestException({ code: 'VALIDATION_ERROR', message: 'Revocation reason (>= 3 chars) required.' });
+    }
+    const ctx = assertTenantCtx(req);
+    return this.portalService.revokePortalAccess({
+      ...ctx,
+      grantId: assertUuid(grantId, 'grantId'),
+      reason: parsed.data.reason,
+    });
+  }
+
+  @Post('portal/staff/shared-records')
+  @RequireAuth()
+  @RequireRoles('CLINIC_OWNER_ADMIN', 'RECEPTIONIST', 'DENTIST_SPECIALIST', 'HYGIENIST')
+  async publishSharedRecord(@Req() req: AuthenticatedRequest, @Body() rawBody: unknown) {
+    const parsed = publishSharedSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new BadRequestException({
+        code: 'VALIDATION_ERROR',
+        message: 'Invalid shared record payload.',
+        details: parsed.error.flatten(),
+      });
+    }
+    const ctx = assertTenantCtx(req);
+    return this.portalService.publishSharedRecord({
+      ...ctx,
+      patientId: parsed.data.patientId,
+      recordType: parsed.data.recordType as PortalSharedRecordType,
+      title: parsed.data.title,
+      sharedWithPatient: parsed.data.sharedWithPatient,
+      objectKey: parsed.data.objectKey ?? null,
+      summaryJson: parsed.data.summaryJson,
+    });
+  }
+
+  // =========================================================================
+  // Authenticated Patient / Guardian Portal Endpoints (`PATIENT_PORTAL` role)
+  // =========================================================================
+  @Get('portal/me/profiles')
+  @RequireAuth()
+  @RequireRoles('PATIENT_PORTAL')
+  @RequireFeature('FEAT_CLIENT_PATIENT_PORTAL', 'HISTORICAL_READ_EXPORT')
+  async listMyProfiles(@Req() req: AuthenticatedRequest) {
+    const ctx = assertTenantCtx(req);
+    return this.portalService.listGrantedProfiles(ctx.tenantId, ctx.actorId);
+  }
+
+  @Get('portal/patients/:patientId/overview')
+  @RequireAuth()
+  @RequireRoles('PATIENT_PORTAL')
+  @RequireFeature('FEAT_CLIENT_PATIENT_PORTAL', 'HISTORICAL_READ_EXPORT')
+  async getPatientOverview(
+    @Req() req: AuthenticatedRequest,
+    @Param('patientId') patientId: string,
+  ) {
+    const ctx = assertTenantCtx(req);
+    return this.portalService.getPatientPortalOverview(
+      ctx.tenantId,
+      ctx.actorId,
+      assertUuid(patientId, 'patientId'),
+    );
+  }
+
+  @Post('portal/patients/:patientId/documents/:recordId/download')
+  @RequireAuth()
+  @RequireRoles('PATIENT_PORTAL')
+  @RequireFeature('FEAT_CLIENT_PATIENT_PORTAL', 'HISTORICAL_READ_EXPORT')
+  async downloadDocument(
+    @Req() req: AuthenticatedRequest,
+    @Param('patientId') patientId: string,
+    @Param('recordId') recordId: string,
+  ) {
+    const ctx = assertTenantCtx(req);
+    return this.portalService.downloadPortalDocument({
+      tenantId: ctx.tenantId,
+      portalAccountId: ctx.actorId,
+      patientId: assertUuid(patientId, 'patientId'),
+      recordId: assertUuid(recordId, 'recordId'),
+      requestId: ctx.requestId,
+    });
+  }
+
+  @Post('portal/me/contact-change/request')
+  @RequireAuth()
+  @RequireRoles('PATIENT_PORTAL')
+  @RequireFeature('FEAT_CLIENT_PATIENT_PORTAL', 'NEW_WORK')
+  async requestEmailChange(
+    @Req() req: AuthenticatedRequest & { ip?: string },
+    @Body() rawBody: unknown,
+  ) {
+    const parsed = contactChangeRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new BadRequestException({ code: 'VALIDATION_ERROR', message: 'Invalid email change payload.' });
+    }
+    const ctx = assertTenantCtx(req);
+    return this.portalService.requestContactEmailChange({
+      tenantId: ctx.tenantId,
+      portalAccountId: ctx.actorId,
+      patientId: parsed.data.patientId,
+      newEmail: parsed.data.newEmail,
+      locale: parsed.data.locale,
+      ipAddress: extractClientIp(req),
+      requestId: ctx.requestId,
+    });
+  }
+
+  @Post('portal/me/contact-change/confirm')
+  @RequireAuth()
+  @RequireRoles('PATIENT_PORTAL')
+  @RequireFeature('FEAT_CLIENT_PATIENT_PORTAL', 'NEW_WORK')
+  async confirmEmailChange(@Req() req: AuthenticatedRequest, @Body() rawBody: unknown) {
+    const parsed = contactChangeConfirmSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new BadRequestException({ code: 'VALIDATION_ERROR', message: 'Invalid email confirmation payload.' });
+    }
+    const ctx = assertTenantCtx(req);
+    return this.portalService.confirmContactEmailChange({
+      tenantId: ctx.tenantId,
+      portalAccountId: ctx.actorId,
+      patientId: parsed.data.patientId,
+      newEmail: parsed.data.newEmail,
+      otpCode: parsed.data.otpCode,
+      requestId: ctx.requestId,
+    });
+  }
+}

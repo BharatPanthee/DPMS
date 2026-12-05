@@ -94,6 +94,14 @@ try {
       notification_intents,
       notification_channel_deliveries,
       provider_webhook_events,
+      staging_qr_checkins,
+      daily_token_counters,
+      arrival_episodes,
+      portal_accounts,
+      portal_otp_challenges,
+      portal_sessions,
+      patient_access_grants,
+      portal_shared_records,
       command_results,
       outbox_events,
       consumer_inbox,
@@ -106,7 +114,8 @@ try {
       audit_events,
       tenant_settings_versions,
       patient_demographic_versions,
-      notification_attempts
+      notification_attempts,
+      portal_document_issuances
     TO dpms_runtime;
   `);
 
