@@ -14,6 +14,7 @@ import {
   resolveApiUrl,
 } from './api/client';
 import { BsAdDatePicker } from './components/BsAdDatePicker';
+import { PatientReceptionCard } from './components/PatientReceptionCard';
 import { TaxPrintAlignmentCard } from './components/TaxPrintAlignmentCard';
 import {
   DpmsOfflineDatabase,
@@ -925,6 +926,20 @@ export function App() {
               <dd>{BS_DATASET_METADATA.provenance}</dd>
             </dl>
           </article>
+
+          {/* Phase 1 (R1) Reception 5-Way Lookup, Express Walk-In & Household Controls (US-P1-001..005) */}
+          <PatientReceptionCard
+            key={principal?.tenantId ?? 'anonymous-reception'}
+            tenantId={principal?.tenantId ?? null}
+            branchId={activeBranchId}
+            accessToken={accessToken}
+            isOnline={isOnline}
+            canRegister={Boolean(
+              principal?.roles.some((r) =>
+                ['CLINIC_OWNER_ADMIN', 'RECEPTIONIST', 'DENTIST_SPECIALIST'].includes(r),
+              ),
+            )}
+          />
 
           {/* Offline Drafts & Idempotent Sync Queue (US-P0-011 / #18) */}
           <article className="dpms-card dpms-card-wide">

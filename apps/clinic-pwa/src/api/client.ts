@@ -107,13 +107,21 @@ export class ApiClientError extends Error {
   readonly status: number;
   readonly code: string;
   readonly retryAfterSeconds?: number;
+  readonly details?: Record<string, unknown>;
 
-  constructor(status: number, code: string, message: string, retryAfterSeconds?: number) {
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    retryAfterSeconds?: number,
+    details?: Record<string, unknown>,
+  ) {
     super(message);
     this.name = 'ApiClientError';
     this.status = status;
     this.code = code;
     this.retryAfterSeconds = retryAfterSeconds;
+    this.details = details;
   }
 }
 
@@ -157,7 +165,13 @@ async function requestJson<T>(
     const code = payload?.code || payload?.error?.code || 'REQUEST_FAILED';
     const message = payload?.message || payload?.error?.message || `HTTP ${res.status}`;
     const retryAfter = payload?.retryAfterSeconds ?? Number(res.headers.get('Retry-After') || 0);
-    throw new ApiClientError(res.status, code, message, retryAfter > 0 ? retryAfter : undefined);
+    throw new ApiClientError(
+      res.status,
+      code,
+      message,
+      retryAfter > 0 ? retryAfter : undefined,
+      payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : undefined,
+    );
   }
   return (payload?.data ?? payload) as T;
 }
@@ -167,6 +181,109 @@ export function resolveApiUrl(url: string | null): string | null {
   if (/^https?:\/\//i.test(url)) return url;
   const origin = new URL(API_BASE_URL).origin;
   return `${origin}${url.startsWith('/') ? '' : '/'}${url}`;
+}
+
+export interface PatientAgeSummaryDto {
+  displayAgeYears: number;
+  precision: 'EXACT' | 'ESTIMATED';
+  displayLabel: string;
+  estimatedBirthYearBs: number | null;
+  currentBsYear: number;
+  dentitionBracket: 'PRIMARY' | 'MIXED' | 'PERMANENT';
+}
+
+export interface PatientDuplicateCandidateDto {
+  patientId: string;
+  opdId: string;
+  fullName: string;
+  gender: 'MALE' | 'FEMALE' | 'OTHER' | 'UNDISCLOSED';
+  age: PatientAgeSummaryDto;
+  phonePrimary: string | null;
+  email: string | null;
+  tole: string | null;
+  score: number;
+  matchReasons: string[];
+}
+
+export interface PatientSearchHitDto {
+  patientId: string;
+  opdId: string;
+  branchId: string;
+  fullName: string;
+  gender: 'MALE' | 'FEMALE' | 'OTHER' | 'UNDISCLOSED';
+  age: PatientAgeSummaryDto;
+  phonePrimary: string | null;
+  email: string | null;
+  noPhoneConfirmed: boolean;
+  noEmailConfirmed: boolean;
+  address: {
+    province: string | null;
+    district: string | null;
+    municipality: string | null;
+    wardNo: number | null;
+    tole: string | null;
+  };
+  medicalHistoryStatus: 'UNKNOWN' | 'RECORDED';
+  triageRedFlags: Record<string, unknown>;
+  initialPainScore: number | null;
+  lastVisitDateAd: string | null;
+  score: number;
+  matchMethods: string[];
+  linkedVia?: {
+    relationshipType: string;
+    relatedPatientId: string;
+    relatedOpdId: string;
+    relatedFullName: string;
+  };
+}
+
+export interface PatientDetailDto {
+  patientId: string;
+  opdId: string;
+  branchId: string;
+  fullName: string;
+  gender: 'MALE' | 'FEMALE' | 'OTHER' | 'UNDISCLOSED';
+  dobAd: string | null;
+  isAgeEstimated: boolean;
+  age: PatientAgeSummaryDto;
+  phonePrimary: string | null;
+  email: string | null;
+  noPhoneConfirmed: boolean;
+  noEmailConfirmed: boolean;
+  address: {
+    province: string | null;
+    district: string | null;
+    municipality: string | null;
+    wardNo: number | null;
+    tole: string | null;
+  };
+  medicalHistoryStatus: 'UNKNOWN' | 'RECORDED';
+  triageRedFlags: Record<string, unknown>;
+  initialChiefComplaint: string | null;
+  initialPainScore: number | null;
+  relationships: Array<{
+    relationshipId: string;
+    subjectPatientId: string;
+    subjectOpdId: string;
+    subjectFullName: string;
+    relatedPatientId: string;
+    relatedOpdId: string;
+    relatedFullName: string;
+    relationshipType: string;
+    isFinancialResponsible: boolean;
+    revokedAtUtc: string | null;
+    revokedReason: string | null;
+  }>;
+  communicationAuthorizations: Array<{
+    authorizationId: string;
+    recipientPatientId: string;
+    recipientOpdId: string;
+    recipientFullName: string;
+    relationshipId: string | null;
+    allowedCategories: Array<'APPOINTMENT_REMINDERS' | 'BILLING_RECEIPTS' | 'CLINICAL_DOCUMENTS'>;
+    allowedChannels: Array<'SMS' | 'EMAIL'>;
+    revokedAtUtc: string | null;
+  }>;
 }
 
 export const clinicApi = {
@@ -355,6 +472,121 @@ export const clinicApi = {
         ttlHours: input.ttlHours,
       },
     });
+  },
+
+  searchPatients(
+    accessToken: string,
+    params: { q?: string; approxAge?: number; tole?: string; nationalId?: string; limit?: number },
+  ) {
+    const qs = new URLSearchParams();
+    if (params.q) qs.set('q', params.q);
+    if (typeof params.approxAge === 'number') qs.set('approxAge', String(params.approxAge));
+    if (params.tole) qs.set('tole', params.tole);
+    if (params.nationalId) qs.set('nationalId', params.nationalId);
+    if (params.limit) qs.set('limit', String(params.limit));
+    return requestJson<{ queryKind: string; results: PatientSearchHitDto[] }>(
+      `/patients/search?${qs.toString()}`,
+      { method: 'GET', accessToken },
+    );
+  },
+
+  checkPatientDuplicates(
+    accessToken: string,
+    input: {
+      fullName?: string;
+      dobAd?: string | null;
+      estimatedAgeValue?: number | null;
+      estimatedAgeUnit?: 'YEARS' | 'MONTHS' | null;
+      phonePrimary?: string | null;
+      email?: string | null;
+      tole?: string | null;
+    },
+  ) {
+    return requestJson<{ candidates: PatientDuplicateCandidateDto[] }>('/patients/duplicate-check', {
+      method: 'POST',
+      accessToken,
+      body: input,
+    });
+  },
+
+  registerPatient(
+    accessToken: string,
+    input: {
+      branchId: string;
+      fullName: string;
+      gender: 'MALE' | 'FEMALE' | 'OTHER' | 'UNDISCLOSED';
+      dobAd?: string | null;
+      estimatedAgeValue?: number | null;
+      estimatedAgeUnit?: 'YEARS' | 'MONTHS' | null;
+      phonePrimary?: string | null;
+      email?: string | null;
+      noPhoneConfirmed?: boolean;
+      noEmailConfirmed?: boolean;
+      province?: string | null;
+      district?: string | null;
+      municipality?: string | null;
+      wardNo?: number | null;
+      tole?: string | null;
+      identifiers?: Array<{ type: 'NATIONAL_ID' | 'CITIZENSHIP' | 'STUDENT_ID' | 'PASSPORT'; value: string }>;
+      medicalHistoryStatus?: 'UNKNOWN' | 'RECORDED';
+      triageRedFlags?: {
+        bp?: boolean;
+        diabetes?: boolean;
+        bloodThinners?: boolean;
+        allergies?: boolean;
+        pregnancy?: boolean;
+      };
+      chiefComplaint?: string | null;
+      painScore?: number | null;
+      duplicateReviewDecision?: 'NONE' | 'CONFIRMED_NEW_PATIENT';
+      duplicateOverrideReason?: string | null;
+    },
+    idempotencyKey: string,
+  ) {
+    return requestJson<PatientDetailDto>('/patients', {
+      method: 'POST',
+      accessToken,
+      idempotencyKey,
+      body: input,
+    });
+  },
+
+  getPatientDetail(accessToken: string, patientId: string) {
+    return requestJson<PatientDetailDto>(`/patients/${encodeURIComponent(patientId)}`, {
+      method: 'GET',
+      accessToken,
+    });
+  },
+
+  linkFamilyRelationship(
+    accessToken: string,
+    subjectPatientId: string,
+    input: {
+      relatedPatientId: string;
+      relationshipType: 'PARENT' | 'CHILD' | 'SPOUSE' | 'GUARDIAN' | 'DEPENDENT' | 'SIBLING' | 'OTHER';
+      isFinancialResponsible?: boolean;
+      communicationAuthorization?: {
+        allowedCategories: Array<'APPOINTMENT_REMINDERS' | 'BILLING_RECEIPTS' | 'CLINICAL_DOCUMENTS'>;
+        allowedChannels?: Array<'SMS' | 'EMAIL'>;
+      };
+    },
+  ) {
+    return requestJson<{ relationshipId: string; authorizationId: string | null }>(
+      `/patients/${encodeURIComponent(subjectPatientId)}/relationships`,
+      { method: 'POST', accessToken, body: input },
+    );
+  },
+
+  revokeFamilyRelationship(
+    accessToken: string,
+    patientId: string,
+    relationshipId: string,
+    reason: string,
+  ) {
+    return requestJson<{ relationshipId: string; revoked: boolean }>(
+      `/patients/${encodeURIComponent(patientId)}/relationships/${encodeURIComponent(relationshipId)}/revoke`,
+      { method: 'POST', accessToken, body: { reason } },
+    );
   },
 
   async replayOfflineCommand(

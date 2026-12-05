@@ -16,6 +16,8 @@ import { AuthService } from './modules/auth/auth.service';
 import { HealthController } from './modules/health/health.controller';
 import { OfflineSyncController } from './modules/offline-sync/offline-sync.controller';
 import { OfflineSyncService } from './modules/offline-sync/offline-sync.service';
+import { PatientsController } from './modules/patients/patients.controller';
+import { PatientsService } from './modules/patients/patients.service';
 import { PlatformController } from './modules/platform/platform.controller';
 import { StaffController } from './modules/staff/staff.controller';
 import { TenantBrandingService } from './modules/tenant-settings/branding.service';
@@ -31,6 +33,7 @@ import { UsageMeterService } from './modules/usage/usage-meter.service';
     StaffController,
     TenantSettingsController,
     OfflineSyncController,
+    PatientsController,
   ],
   providers: [
     DatabaseService,
@@ -48,6 +51,7 @@ import { UsageMeterService } from './modules/usage/usage-meter.service';
     TenantTaxPrintService,
     UsageMeterService,
     OfflineSyncService,
+    PatientsService,
     {
       provide: APP_GUARD,
       useClass: AccessControlGuard,

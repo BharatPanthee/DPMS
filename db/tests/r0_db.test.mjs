@@ -24,6 +24,7 @@ const { UsageMeterService } = require('../../apps/api/dist/modules/usage/usage-m
 const { TenantTaxPrintService } = require('../../apps/api/dist/modules/tenant-settings/tax-print.service.js');
 const { EntitlementCacheService } = require('../../apps/api/dist/common/cache/entitlement-cache.service.js');
 const { OfflineSyncService, loadLeaseKeypair, verifyOfflineLeaseSignature } = require('../../apps/api/dist/modules/offline-sync/offline-sync.service.js');
+const { PatientsService } = require('../../apps/api/dist/modules/patients/patients.service.js');
 
 const adminUrl = process.env.DATABASE_ADMIN_URL;
 const runtimeUrl = process.env.DATABASE_URL;
@@ -1642,6 +1643,339 @@ if (!adminUrl || !runtimeUrl) {
           requestId: 'req-replay-revoked-lease',
         }),
         (err) => err?.getStatus?.() === 403 && err?.getResponse?.()?.code === 'OFFLINE_LEASE_REVOKED',
+      );
+    } finally {
+      await dbService.onModuleDestroy();
+    }
+  });
+
+  test('Phase 1 (AT-ID-01 & AT-ID-03 / US-P1-001..005): Permanent OPD ID, auto-aging, 5-way phonetic search, duplicate review, cycle guard & scoped family comms', async () => {
+    const dbService = new DatabaseService();
+    const patientsService = new PatientsService(dbService, new IdempotencyService(), new AuditService());
+
+    try {
+      const tA = await provisionTenant('p1-clinic-a', 5);
+      const tB = await provisionTenant('p1-clinic-b', 5);
+      const actorId = crypto.randomUUID();
+      const doctorId = crypto.randomUUID();
+
+      // Configure custom OPD prefix 'SMC' for Tenant A
+      await withTenant(runtimePool, tA.tenantId, (c) =>
+        c.query(
+          `INSERT INTO tenant_settings_versions (tenant_id, settings_version, settings_json, branding_json)
+           VALUES ($1, 1, '{"opdPrefix":"SMC"}'::jsonb, '{}'::jsonb)`,
+          [tA.tenantId],
+        ),
+      );
+
+      // 1. Register Guardian with approximate age (68), Nepali Romanized name "Hari Bahadur Shrestha", Tole "Baneshwor", shared mobile, Citizenship ID
+      const regTime = new Date('2026-04-13T06:00:00Z'); // BS 2082-12-30
+      const guardian = await patientsService.registerPatient({
+        tenantId: tA.tenantId,
+        branchId: tA.branchId,
+        actorId,
+        actorRole: 'RECEPTIONIST',
+        idempotencyKey: 'reg-hari-1',
+        requestId: 'req-reg-hari',
+        fullName: 'Hari Bahadur Shrestha',
+        gender: 'MALE',
+        estimatedAgeValue: 68,
+        estimatedAgeUnit: 'YEARS',
+        phonePrimary: '+977-9841-223344',
+        email: 'shrestha.family@clinic.np',
+        district: 'Kathmandu',
+        tole: 'Baneshwor',
+        identifiers: [{ type: 'CITIZENSHIP', value: '27-01-75-01234' }],
+        medicalHistoryStatus: 'RECORDED',
+        triageRedFlags: { bp: true },
+        chiefComplaint: 'Molar sensitivity',
+        painScore: 4,
+        primaryDoctorId: doctorId,
+        now: regTime,
+      });
+      assert.equal(guardian.opdId, 'SMC-2082-0001');
+      assert.equal(guardian.age.displayAgeYears, 68);
+      assert.equal(guardian.age.precision, 'ESTIMATED');
+
+      // Idempotent retry returns identical OPD ID without incrementing sequence
+      const guardianRetry = await patientsService.registerPatient({
+        tenantId: tA.tenantId,
+        branchId: tA.branchId,
+        actorId,
+        actorRole: 'RECEPTIONIST',
+        idempotencyKey: 'reg-hari-1',
+        requestId: 'req-reg-hari-retry',
+        fullName: 'Hari Bahadur Shrestha',
+        gender: 'MALE',
+        estimatedAgeValue: 68,
+        estimatedAgeUnit: 'YEARS',
+        phonePrimary: '+977-9841-223344',
+        email: 'shrestha.family@clinic.np',
+        district: 'Kathmandu',
+        tole: 'Baneshwor',
+        now: regTime,
+      });
+      assert.equal(guardianRetry.patientId, guardian.patientId);
+      assert.equal(guardianRetry.opdId, 'SMC-2082-0001');
+
+      // OPD ID immutability trigger rejects mutation even under admin/runtime update
+      await assert.rejects(
+        withTenant(runtimePool, tA.tenantId, (c) =>
+          c.query("UPDATE patients SET opd_id = 'HACK-2082-9999' WHERE tenant_id = $1 AND id = $2", [
+            tA.tenantId,
+            guardian.patientId,
+          ]),
+        ),
+        /IMMUTABLE_OPD_ID/,
+      );
+
+      // Append-only patient_demographic_versions rejects UPDATE for both runtime role and owner trigger
+      await assert.rejects(
+        withTenant(runtimePool, tA.tenantId, (c) =>
+          c.query("UPDATE patient_demographic_versions SET change_reason = 'tampered' WHERE tenant_id = $1", [
+            tA.tenantId,
+          ]),
+        ),
+        /permission denied/,
+      );
+      await assert.rejects(
+        withTenant(adminPool, tA.tenantId, (c) =>
+          c.query("UPDATE patient_demographic_versions SET change_reason = 'tampered' WHERE tenant_id = $1", [
+            tA.tenantId,
+          ]),
+        ),
+        /IMMUTABLE_RECORD/,
+      );
+
+      // 2. Mandatory Duplicate Review (FR-ID-02): registering adult spouse with SAME phone triggers 409 until confirmed
+      await assert.rejects(
+        patientsService.registerPatient({
+          tenantId: tA.tenantId,
+          branchId: tA.branchId,
+          actorId,
+          actorRole: 'RECEPTIONIST',
+          idempotencyKey: 'reg-spouse-unconfirmed',
+          requestId: 'req-reg-spouse-1',
+          fullName: 'Sita Shrestha',
+          gender: 'FEMALE',
+          dobAd: '1965-06-15',
+          phonePrimary: '9841223344',
+          now: regTime,
+        }),
+        (err) => err?.getStatus?.() === 409 && err?.getResponse?.()?.code === 'DUPLICATE_CANDIDATES_FOUND',
+      );
+
+      // Confirming new patient with audited reason succeeds & allows non-unique shared mobile!
+      const spouse = await patientsService.registerPatient({
+        tenantId: tA.tenantId,
+        branchId: tA.branchId,
+        actorId,
+        actorRole: 'RECEPTIONIST',
+        idempotencyKey: 'reg-spouse-confirmed',
+        requestId: 'req-reg-spouse-2',
+        fullName: 'Sita Shrestha',
+        gender: 'FEMALE',
+        dobAd: '1965-06-15',
+        phonePrimary: '9841223344',
+        duplicateReviewDecision: 'CONFIRMED_NEW_PATIENT',
+        duplicateOverrideReason: 'Spouse sharing household mobile number',
+        now: regTime,
+      });
+      assert.equal(spouse.opdId, 'SMC-2082-0002');
+      assert.equal(spouse.age.precision, 'EXACT');
+
+      // 3. Phone-less / Email-less urgent walk-in child (noPhoneConfirmed: true, exact DOB)
+      const child = await patientsService.registerPatient({
+        tenantId: tA.tenantId,
+        branchId: tA.branchId,
+        actorId,
+        actorRole: 'RECEPTIONIST',
+        idempotencyKey: 'reg-child-phoneless',
+        requestId: 'req-reg-child',
+        fullName: 'Aarav Shrestha',
+        gender: 'MALE',
+        dobAd: '2018-05-10',
+        noPhoneConfirmed: true,
+        noEmailConfirmed: true,
+        tole: 'Baneshwor',
+        duplicateReviewDecision: 'CONFIRMED_NEW_PATIENT',
+        duplicateOverrideReason: 'Grandson of Hari Shrestha',
+        now: regTime,
+      });
+      assert.equal(child.opdId, 'SMC-2082-0003');
+      assert.equal(child.phonePrimary, null);
+      assert.equal(child.noPhoneConfirmed, true);
+
+      // Phone-less adult with NO communication authorization -> must NOT inherit anyone else's phone
+      const unrelatedAdult = await patientsService.registerPatient({
+        tenantId: tA.tenantId,
+        branchId: tA.branchId,
+        actorId,
+        actorRole: 'RECEPTIONIST',
+        idempotencyKey: 'reg-adult-nophone',
+        requestId: 'req-reg-adult-nophone',
+        fullName: 'Bikash Gurung',
+        gender: 'MALE',
+        estimatedAgeValue: 40,
+        estimatedAgeUnit: 'YEARS',
+        noPhoneConfirmed: true,
+        noEmailConfirmed: true,
+        now: regTime,
+      });
+      const noAuthRoute = await patientsService.resolveCommunicationDestination({
+        tenantId: tA.tenantId,
+        patientId: unrelatedAdult.patientId,
+        category: 'CLINICAL_DOCUMENTS',
+        channel: 'SMS',
+      });
+      assert.equal(noAuthRoute.allowed, false);
+      assert.equal(noAuthRoute.fallback, 'MANUAL_PRINT_FOLLOWUP');
+
+      // 4. Household relationship + scoped communication authorization (AT-ID-03)
+      // Self-link rejected
+      await assert.rejects(
+        patientsService.linkFamilyRelationship({
+          tenantId: tA.tenantId,
+          subjectPatientId: child.patientId,
+          relatedPatientId: child.patientId,
+          relationshipType: 'GUARDIAN',
+          actorId,
+          actorRole: 'RECEPTIONIST',
+          requestId: 'req-self-link',
+        }),
+        (err) => err?.getStatus?.() === 400 && err?.getResponse?.()?.code === 'SELF_RELATIONSHIP_DISALLOWED',
+      );
+
+      // Link child -> guardian with ONLY APPOINTMENT_REMINDERS & BILLING_RECEIPTS (NOT CLINICAL_DOCUMENTS!)
+      const link = await patientsService.linkFamilyRelationship({
+        tenantId: tA.tenantId,
+        subjectPatientId: child.patientId,
+        relatedPatientId: guardian.patientId,
+        relationshipType: 'GUARDIAN',
+        isFinancialResponsible: true,
+        communicationAuthorization: {
+          allowedCategories: ['APPOINTMENT_REMINDERS', 'BILLING_RECEIPTS'],
+          allowedChannels: ['SMS', 'EMAIL'],
+        },
+        actorId,
+        actorRole: 'RECEPTIONIST',
+        requestId: 'req-link-child',
+      });
+
+      // Reverse link (cycle: guardian -> child) MUST be rejected!
+      await assert.rejects(
+        patientsService.linkFamilyRelationship({
+          tenantId: tA.tenantId,
+          subjectPatientId: guardian.patientId,
+          relatedPatientId: child.patientId,
+          relationshipType: 'DEPENDENT',
+          actorId,
+          actorRole: 'RECEPTIONIST',
+          requestId: 'req-cycle-link',
+        }),
+        (err) => err?.getStatus?.() === 400 && err?.getResponse?.()?.code === 'CYCLIC_RELATIONSHIP_DISALLOWED',
+      );
+
+      // Authorized category (APPOINTMENT_REMINDERS) routes to guardian; unauthorized CLINICAL_DOCUMENTS is SUPPRESSED!
+      const remRoute = await patientsService.resolveCommunicationDestination({
+        tenantId: tA.tenantId,
+        patientId: child.patientId,
+        category: 'APPOINTMENT_REMINDERS',
+        channel: 'SMS',
+      });
+      assert.equal(remRoute.allowed, true);
+      assert.equal(remRoute.source, 'AUTHORIZED_GUARDIAN');
+      assert.equal(remRoute.destination, '9841223344');
+
+      const rxRouteDenied = await patientsService.resolveCommunicationDestination({
+        tenantId: tA.tenantId,
+        patientId: child.patientId,
+        category: 'CLINICAL_DOCUMENTS',
+        channel: 'EMAIL',
+      });
+      assert.equal(rxRouteDenied.allowed, false, 'Guardian without CLINICAL_DOCUMENTS grant must NOT receive Rx');
+
+      // 5. All 5 Search Paths live against PostgreSQL 16 (pg_trgm + dmetaphone + Baisakh 1 auto-aging)
+      const onBaisakh1 = new Date('2026-04-14T06:00:00Z'); // BS 2083-01-01 -> Hari auto-aged from 68 to 69!
+
+      // Method 1: Mobile returns both primary holders AND linked dependent (Method 4) without merging!
+      const byPhone = await patientsService.searchPatients({
+        tenantId: tA.tenantId,
+        q: '9841-223344',
+        now: onBaisakh1,
+      });
+      assert.equal(byPhone.queryKind, 'PHONE');
+      const phoneIds = new Set(byPhone.results.map((r) => r.patientId));
+      assert.ok(phoneIds.has(guardian.patientId));
+      assert.ok(phoneIds.has(spouse.patientId));
+      assert.ok(phoneIds.has(child.patientId), 'Linked dependent must surface via family relationship');
+      const childHit = byPhone.results.find((r) => r.patientId === child.patientId);
+      assert.equal(childHit.linkedVia?.relatedPatientId, guardian.patientId);
+
+      // Method 2: Exact OPD Card ID (also confirms Baisakh-1 auto-aging to 69!)
+      const byOpd = await patientsService.searchPatients({
+        tenantId: tA.tenantId,
+        q: 'SMC-2082-0001',
+        now: onBaisakh1,
+      });
+      assert.equal(byOpd.results[0].patientId, guardian.patientId);
+      assert.equal(byOpd.results[0].age.displayAgeYears, 69, 'Estimated age must auto-increment on Baisakh 1');
+
+      // Method 3: Phonetic spelling variant ("Hari Srestha 68 Baneswor" matches "Hari Bahadur Shrestha", Tole "Baneshwor")
+      const byPhonetic = await patientsService.searchPatients({
+        tenantId: tA.tenantId,
+        q: 'Hari Srestha 68 Baneswor',
+        now: onBaisakh1,
+      });
+      assert.equal(byPhonetic.results[0]?.patientId, guardian.patientId);
+      assert.ok(byPhonetic.results[0].matchMethods.includes('TOLE_PHONETIC_MATCH'));
+
+      // Method 5a & 5b: Citizenship ID and Doctor filter
+      const byId = await patientsService.searchPatients({
+        tenantId: tA.tenantId,
+        q: '27-01-75-01234',
+        now: onBaisakh1,
+      });
+      assert.equal(byId.results[0]?.patientId, guardian.patientId);
+
+      const byDoc = await patientsService.searchPatients({
+        tenantId: tA.tenantId,
+        doctorId,
+        now: onBaisakh1,
+      });
+      assert.equal(byDoc.results[0]?.patientId, guardian.patientId);
+
+      // 6. Revoking guardian relationship immediately suppresses previously allowed reminder routing (AT-ID-03)
+      const rev = await patientsService.revokeFamilyRelationship({
+        tenantId: tA.tenantId,
+        patientId: child.patientId,
+        relationshipId: link.relationshipId,
+        reason: 'Guardian custody updated',
+        actorId,
+        actorRole: 'RECEPTIONIST',
+        requestId: 'req-revoke-link',
+      });
+      assert.equal(rev.revoked, true);
+      assert.equal(rev.cascadedAuthorizationsRevoked, 1);
+
+      const remRouteAfterRevoke = await patientsService.resolveCommunicationDestination({
+        tenantId: tA.tenantId,
+        patientId: child.patientId,
+        category: 'APPOINTMENT_REMINDERS',
+        channel: 'SMS',
+      });
+      assert.equal(remRouteAfterRevoke.allowed, false, 'Revoked guardian must be blocked immediately');
+
+      // 7. Cross-tenant RLS isolation: Tenant B cannot find or view Tenant A's patients
+      const crossSearch = await patientsService.searchPatients({
+        tenantId: tB.tenantId,
+        q: 'SMC-2082-0001',
+        now: onBaisakh1,
+      });
+      assert.equal(crossSearch.results.length, 0);
+      await assert.rejects(
+        patientsService.getPatientDetail(tB.tenantId, guardian.patientId),
+        (err) => err?.getStatus?.() === 404,
       );
     } finally {
       await dbService.onModuleDestroy();
