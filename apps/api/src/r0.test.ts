@@ -1112,4 +1112,12 @@ test('P2 fix (Local-Memory Patient Asset Signed URLs): scoped /api/v1/portal/ass
   assert.ok(storage.getLocalObject(assetKey));
   await storage.deleteObject(assetKey);
   assert.equal(storage.getLocalObject(assetKey), null);
+
+  // Explicit S3 request timeout defaults to 60s and clamps <= 120s (below 5-min storage reservation TTL)
+  const defaultCfg = loadObjectStorageConfig({ NODE_ENV: 'test' });
+  assert.equal(defaultCfg.requestTimeoutMs, 60_000);
+  const clampedHighCfg = loadObjectStorageConfig({ NODE_ENV: 'test', S3_REQUEST_TIMEOUT_MS: '999999' });
+  assert.equal(clampedHighCfg.requestTimeoutMs, 120_000);
+  const clampedLowCfg = loadObjectStorageConfig({ NODE_ENV: 'test', S3_REQUEST_TIMEOUT_MS: '100' });
+  assert.equal(clampedLowCfg.requestTimeoutMs, 1_000);
 });

@@ -3730,6 +3730,91 @@ if (!adminUrl || !runtimeUrl) {
       );
       assert.equal(releasedResCount.rows[0].cnt, 1, 'Failed putObject must mark reservation RELEASED');
 
+      // Stalled upload (> 5 min reservation expiry) MUST NEVER commit over quota and MUST clean up uploaded object!
+      let stalledOverQuotaKey = null;
+      storage.putObject = async (putParams) => {
+        const res = await origPutObject(putParams);
+        stalledOverQuotaKey = res.key;
+        // Simulate upload stalling beyond 5-minute reservation TTL AND capacity being consumed before commit
+        await withTenant(runtimePool, t.tenantId, (c) =>
+          c.query(
+            `UPDATE usage_reservations
+                SET expires_at_utc = now() - interval '10 seconds'
+              WHERE tenant_id = $1 AND meter_type = 'STORAGE_BYTES' AND status = 'RESERVED'`,
+            [t.tenantId],
+          ),
+        );
+        await adminPool.query(
+          'UPDATE tenant_licenses SET storage_quota_gb = 0.00 WHERE tenant_id = $1',
+          [t.tenantId],
+        );
+        return res;
+      };
+      try {
+        await assert.rejects(
+          portalService.uploadPatientAsset({
+            tenantId: t.tenantId,
+            patientId: adultA.patientId,
+            mimeType: 'application/pdf',
+            base64Content: samplePdfB64,
+            actorId,
+            actorRole: 'RECEPTIONIST',
+            requestId: 'req-asset-stalled-over-quota',
+          }),
+          (err) => err?.getStatus?.() === 403 && err?.getResponse?.()?.code === 'STORAGE_QUOTA_EXCEEDED',
+        );
+      } finally {
+        storage.putObject = origPutObject;
+        await adminPool.query(
+          'UPDATE tenant_licenses SET storage_quota_gb = 25.00 WHERE tenant_id = $1',
+          [t.tenantId],
+        );
+      }
+      assert.ok(stalledOverQuotaKey, 'putObject hook should have captured uploaded key');
+      assert.equal(storage.getLocalObject(stalledOverQuotaKey), null, 'Over-quota stalled upload must delete object');
+
+      // Stalled upload whose reservation expired even with capacity remaining MUST reject with 409 and delete object
+      let stalledExpiredKey = null;
+      storage.putObject = async (putParams) => {
+        const res = await origPutObject(putParams);
+        stalledExpiredKey = res.key;
+        await withTenant(runtimePool, t.tenantId, (c) =>
+          c.query(
+            `UPDATE usage_reservations
+                SET expires_at_utc = now() - interval '10 seconds'
+              WHERE tenant_id = $1 AND meter_type = 'STORAGE_BYTES' AND status = 'RESERVED'`,
+            [t.tenantId],
+          ),
+        );
+        return res;
+      };
+      try {
+        await assert.rejects(
+          portalService.uploadPatientAsset({
+            tenantId: t.tenantId,
+            patientId: adultA.patientId,
+            mimeType: 'application/pdf',
+            base64Content: samplePdfB64,
+            actorId,
+            actorRole: 'RECEPTIONIST',
+            requestId: 'req-asset-stalled-expired',
+          }),
+          (err) => err?.getStatus?.() === 409 && err?.getResponse?.()?.code === 'UPLOAD_RESERVATION_EXPIRED',
+        );
+      } finally {
+        storage.putObject = origPutObject;
+      }
+      assert.ok(stalledExpiredKey, 'putObject hook should have captured expired upload key');
+      assert.equal(storage.getLocalObject(stalledExpiredKey), null, 'Expired reservation upload must delete object');
+
+      const usageAfterStalledTests = await usageMeter.getTenantUsageSummary(t.tenantId);
+      assert.equal(usageAfterStalledTests.storage.usedBytes, expectedStorageBytes);
+      assert.equal(usageAfterStalledTests.storage.reservedBytes, 0);
+      const assetCountAfterStalled = await withTenant(runtimePool, t.tenantId, (c) =>
+        c.query('SELECT COUNT(*)::int AS cnt FROM patient_assets WHERE tenant_id = $1', [t.tenantId]),
+      );
+      assert.equal(assetCountAfterStalled.rows[0].cnt, 4, 'Rejected stalled uploads must never insert patient_assets');
+
       // Attempting to attach Adult A's asset to Minor's portal share MUST fail with 403 ASSET_OWNERSHIP_MISMATCH!
       await assert.rejects(
         portalService.publishSharedRecord({

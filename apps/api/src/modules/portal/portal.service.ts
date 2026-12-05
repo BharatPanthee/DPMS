@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Inject,
   Injectable,
@@ -468,13 +469,158 @@ export class PatientPortalService {
       throw uploadErr;
     }
 
-    // Step 3: Commit asset metadata, finalize storage reservation & record billable usage_events atomically
+    // Step 3: Revalidate active reservation expiry & fresh tenant quota under lock before committing
     const billingPeriod = getClinicBusinessDateAd(new Date()).slice(0, 7);
+    let finalized:
+      | {
+          ok: true;
+          result: {
+            assetId: string;
+            patientId: string;
+            branchId: string;
+            mimeType: string;
+            sizeBytes: number;
+            sha256Hex: string;
+            storageUsedBytes: number;
+            storageWarning: ReturnType<typeof computeQuotaWarning>['warning'];
+            createdAtUtc: string;
+          };
+        }
+      | {
+          ok: false;
+          reason: 'STORAGE_QUOTA_EXCEEDED' | 'UPLOAD_RESERVATION_EXPIRED' | 'UPLOAD_RESERVATION_INVALID';
+          projectedBytes: number;
+          quotaBytes: number;
+        };
+
     try {
-      return await this.db.withTenantTransaction(params.tenantId, async (client) => {
+      const freshQuotaBytes = await this.getStorageQuotaBytes(params.tenantId);
+
+      finalized = await this.db.withTenantTransaction(params.tenantId, async (client) => {
         await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
           `dpms:storage_quota:${params.tenantId}`,
         ]);
+
+        const resRow = await client.query(
+          `SELECT status, (expires_at_utc <= now()) AS is_expired
+             FROM usage_reservations
+            WHERE tenant_id = $1
+              AND id = $2
+              AND meter_type = 'STORAGE_BYTES'
+              FOR UPDATE`,
+          [params.tenantId, reserved.reservationId],
+        );
+
+        const usageSnapshot = await client.query(
+          `SELECT
+             (SELECT COALESCE(SUM(delta_quantity), 0)::bigint
+                FROM usage_events
+               WHERE tenant_id = $1 AND meter_type = 'STORAGE_BYTES') AS used_bytes,
+             (SELECT COALESCE(SUM(quantity), 0)::bigint
+                FROM usage_reservations
+               WHERE tenant_id = $1
+                 AND meter_type = 'STORAGE_BYTES'
+                 AND status = 'RESERVED'
+                 AND expires_at_utc > now()
+                 AND id <> $2) AS other_reserved_bytes`,
+          [params.tenantId, reserved.reservationId],
+        );
+        const committedBytes = Number(usageSnapshot.rows[0]?.used_bytes ?? 0);
+        const otherReservedBytes = Number(usageSnapshot.rows[0]?.other_reserved_bytes ?? 0);
+        const projectedBytes = committedBytes + otherReservedBytes + stored.bytes;
+
+        const status = resRow.rows[0]?.status as string | undefined;
+        const isExpired = Boolean(resRow.rows[0]?.is_expired);
+
+        if (resRow.rowCount === 0 || status !== 'RESERVED') {
+          return {
+            ok: false as const,
+            reason: 'UPLOAD_RESERVATION_INVALID' as const,
+            projectedBytes,
+            quotaBytes: freshQuotaBytes,
+          };
+        }
+
+        if (projectedBytes > freshQuotaBytes) {
+          await client.query(
+            `UPDATE usage_reservations
+                SET status = 'RELEASED'
+              WHERE tenant_id = $1 AND id = $2 AND meter_type = 'STORAGE_BYTES' AND status = 'RESERVED'`,
+            [params.tenantId, reserved.reservationId],
+          );
+          await this.audit.record(client, {
+            tenantId: params.tenantId,
+            branchId: patientBranchId,
+            actorId: params.actorId,
+            actorRole: params.actorRole,
+            requestId: params.requestId,
+            entityType: 'patient_asset',
+            operation: 'UPLOAD_PATIENT_ASSET',
+            outcome: 'DENIED',
+            change: {
+              patientId: params.patientId,
+              reason: isExpired ? 'RESERVATION_EXPIRED_QUOTA_EXCEEDED' : 'STORAGE_QUOTA_EXCEEDED',
+              projectedBytes,
+              quotaBytes: freshQuotaBytes,
+            },
+          });
+          return {
+            ok: false as const,
+            reason: 'STORAGE_QUOTA_EXCEEDED' as const,
+            projectedBytes,
+            quotaBytes: freshQuotaBytes,
+          };
+        }
+
+        if (isExpired) {
+          await client.query(
+            `UPDATE usage_reservations
+                SET status = 'RELEASED'
+              WHERE tenant_id = $1 AND id = $2 AND meter_type = 'STORAGE_BYTES' AND status = 'RESERVED'`,
+            [params.tenantId, reserved.reservationId],
+          );
+          await this.audit.record(client, {
+            tenantId: params.tenantId,
+            branchId: patientBranchId,
+            actorId: params.actorId,
+            actorRole: params.actorRole,
+            requestId: params.requestId,
+            entityType: 'patient_asset',
+            operation: 'UPLOAD_PATIENT_ASSET',
+            outcome: 'DENIED',
+            change: {
+              patientId: params.patientId,
+              reason: 'UPLOAD_RESERVATION_EXPIRED',
+              projectedBytes,
+              quotaBytes: freshQuotaBytes,
+            },
+          });
+          return {
+            ok: false as const,
+            reason: 'UPLOAD_RESERVATION_EXPIRED' as const,
+            projectedBytes,
+            quotaBytes: freshQuotaBytes,
+          };
+        }
+
+        const commitRes = await client.query(
+          `UPDATE usage_reservations
+              SET status = 'COMMITTED'
+            WHERE tenant_id = $1
+              AND id = $2
+              AND meter_type = 'STORAGE_BYTES'
+              AND status = 'RESERVED'
+              AND expires_at_utc > now()`,
+          [params.tenantId, reserved.reservationId],
+        );
+        if (commitRes.rowCount !== 1) {
+          return {
+            ok: false as const,
+            reason: 'UPLOAD_RESERVATION_EXPIRED' as const,
+            projectedBytes,
+            quotaBytes: freshQuotaBytes,
+          };
+        }
 
         const ins = await client.query(
           `INSERT INTO patient_assets (
@@ -496,13 +642,6 @@ export class PatientPortalService {
         );
 
         await client.query(
-          `UPDATE usage_reservations
-              SET status = 'COMMITTED'
-            WHERE tenant_id = $1 AND id = $2 AND meter_type = 'STORAGE_BYTES' AND status = 'RESERVED'`,
-          [params.tenantId, reserved.reservationId],
-        );
-
-        await client.query(
           `INSERT INTO usage_events
              (tenant_id, meter_type, delta_quantity, source_ref, billing_period)
            VALUES ($1, 'STORAGE_BYTES', $2, $3, $4)`,
@@ -516,7 +655,7 @@ export class PatientPortalService {
           [params.tenantId],
         );
         const storageUsedBytes = Math.max(0, Number(totalRes.rows[0]?.used_bytes ?? 0));
-        const { warning: storageWarning } = computeQuotaWarning(storageUsedBytes, quotaBytes);
+        const { warning: storageWarning } = computeQuotaWarning(storageUsedBytes, freshQuotaBytes);
 
         await this.audit.record(client, {
           tenantId: params.tenantId,
@@ -537,15 +676,18 @@ export class PatientPortalService {
         });
 
         return {
-          assetId,
-          patientId: params.patientId,
-          branchId: patientBranchId,
-          mimeType: params.mimeType,
-          sizeBytes: stored.bytes,
-          sha256Hex: stored.sha256Hex,
-          storageUsedBytes,
-          storageWarning,
-          createdAtUtc: new Date(ins.rows[0].created_at_utc).toISOString(),
+          ok: true as const,
+          result: {
+            assetId,
+            patientId: params.patientId,
+            branchId: patientBranchId,
+            mimeType: params.mimeType,
+            sizeBytes: stored.bytes,
+            sha256Hex: stored.sha256Hex,
+            storageUsedBytes,
+            storageWarning,
+            createdAtUtc: new Date(ins.rows[0].created_at_utc).toISOString(),
+          },
         };
       });
     } catch (commitErr) {
@@ -553,6 +695,23 @@ export class PatientPortalService {
       await this.releaseStorageReservation(params.tenantId, reserved.reservationId);
       throw commitErr;
     }
+
+    if (!finalized.ok) {
+      await this.storage.deleteObject(stored.key).catch(() => undefined);
+      if (finalized.reason === 'STORAGE_QUOTA_EXCEEDED') {
+        throw new ForbiddenException({
+          code: 'STORAGE_QUOTA_EXCEEDED',
+          message: 'Tenant storage quota exceeded before upload finalization; uploaded object was cleaned up.',
+          details: { projectedBytes: finalized.projectedBytes, quotaBytes: finalized.quotaBytes },
+        });
+      }
+      throw new ConflictException({
+        code: finalized.reason,
+        message: 'Upload storage reservation expired or became invalid before finalization; retry the upload.',
+      });
+    }
+
+    return finalized.result;
   }
 
   /**

@@ -13,6 +13,8 @@ export const OBJECT_STORAGE_CONFIG = Symbol('OBJECT_STORAGE_CONFIG');
  */
 
 export const MAX_PRESIGNED_TTL_SECONDS = 300; // 5 minutes per SECURITY-AND-OFFLINE.md §8
+export const DEFAULT_S3_REQUEST_TIMEOUT_MS = 60_000;
+export const MAX_S3_REQUEST_TIMEOUT_MS = 120_000; // Strictly below 5-minute storage reservation TTL
 
 export interface ObjectStorageConfig {
   mode: 's3' | 'local_memory';
@@ -23,6 +25,7 @@ export interface ObjectStorageConfig {
   secretAccessKey: string;
   forcePathStyle: boolean;
   localSigningSecret: Buffer;
+  requestTimeoutMs: number;
 }
 
 export function loadObjectStorageConfig(env: NodeJS.ProcessEnv = process.env): ObjectStorageConfig {
@@ -33,6 +36,10 @@ export function loadObjectStorageConfig(env: NodeJS.ProcessEnv = process.env): O
   const accessKeyId = env.S3_ACCESS_KEY_ID || '';
   const secretAccessKey = env.S3_SECRET_ACCESS_KEY || '';
   const forcePathStyle = env.S3_FORCE_PATH_STYLE !== 'false';
+  const parsedTimeout = Number(env.S3_REQUEST_TIMEOUT_MS);
+  const requestTimeoutMs = Number.isFinite(parsedTimeout)
+    ? Math.max(1_000, Math.min(Math.trunc(parsedTimeout), MAX_S3_REQUEST_TIMEOUT_MS))
+    : DEFAULT_S3_REQUEST_TIMEOUT_MS;
 
   if (isProd && (!bucket || !accessKeyId || !secretAccessKey)) {
     throw new Error('S3_BUCKET, S3_ACCESS_KEY_ID, and S3_SECRET_ACCESS_KEY are required in production.');
@@ -50,6 +57,7 @@ export function loadObjectStorageConfig(env: NodeJS.ProcessEnv = process.env): O
     secretAccessKey,
     forcePathStyle,
     localSigningSecret: createHash('sha256').update(localSecretRaw).digest(),
+    requestTimeoutMs,
   };
 }
 
@@ -112,7 +120,7 @@ export function signAwsV4PresignedGet(params: {
   const { amzDate, dateStamp } = formatAmzDates(now);
   const credentialScope = `${dateStamp}/${params.config.region}/s3/aws4_request`;
   const { url, canonicalUri } = buildS3ObjectUrl(
-    { ...params.config, mode: 's3', localSigningSecret: Buffer.alloc(0) },
+    { ...params.config, mode: 's3', localSigningSecret: Buffer.alloc(0), requestTimeoutMs: DEFAULT_S3_REQUEST_TIMEOUT_MS },
     params.key,
   );
 
@@ -216,6 +224,7 @@ export class ObjectStorageService {
         Authorization: authorization,
       },
       body: params.body,
+      signal: AbortSignal.timeout(this.config.requestTimeoutMs),
     });
 
     if (!resp.ok) {
@@ -345,6 +354,7 @@ export class ObjectStorageService {
         'x-amz-date': amzDate,
         Authorization: authorization,
       },
+      signal: AbortSignal.timeout(this.config.requestTimeoutMs),
     });
     if (!resp.ok && resp.status !== 404) {
       const errBody = await resp.text().catch(() => '');
