@@ -14,7 +14,10 @@ import {
   resolveApiUrl,
 } from './api/client';
 import { BsAdDatePicker } from './components/BsAdDatePicker';
+import { NotificationOpsCard } from './components/NotificationOpsCard';
+import { PatientPortalCard } from './components/PatientPortalCard';
 import { PatientReceptionCard } from './components/PatientReceptionCard';
+import { QrCheckinDeskCard } from './components/QrCheckinDeskCard';
 import { TaxPrintAlignmentCard } from './components/TaxPrintAlignmentCard';
 import {
   DpmsOfflineDatabase,
@@ -935,6 +938,48 @@ export function App() {
             accessToken={accessToken}
             isOnline={isOnline}
             canRegister={Boolean(
+              principal?.roles.some((r) =>
+                ['CLINIC_OWNER_ADMIN', 'RECEPTIONIST', 'DENTIST_SPECIALIST'].includes(r),
+              ),
+            )}
+          />
+
+          {/* Phase 1 (R1) Parallel Multi-Channel Notification Desk & 1-Click WhatsApp/Viber (US-P1-008..009) */}
+          <NotificationOpsCard
+            key={principal?.tenantId ?? 'anonymous-notif'}
+            tenantId={principal?.tenantId ?? null}
+            accessToken={accessToken}
+            isOnline={isOnline}
+            emailEngineEnabled={canUseFeature('FEAT_PARALLEL_EMAIL_ENGINE', 'NEW_WORK')}
+            canDispatch={Boolean(
+              principal?.roles.some((r) =>
+                ['CLINIC_OWNER_ADMIN', 'RECEPTIONIST', 'DENTIST_SPECIALIST', 'HYGIENIST'].includes(r),
+              ),
+            )}
+          />
+
+          {/* Phase 1 Wall QR Self-Check-In Staging Queue & Live Waiting Board (US-P1-006..007) */}
+          <QrCheckinDeskCard
+            key={principal?.tenantId ?? 'anonymous-qr'}
+            tenantId={principal?.tenantId ?? null}
+            branchId={activeBranchId}
+            accessToken={accessToken}
+            isOnline={isOnline}
+            isOwnerMfa={isOwnerMfa}
+            wallQrEnabled={canUseFeature('FEAT_WALL_QR_SELF_CHECKIN', 'NEW_WORK')}
+            canApprove={Boolean(
+              principal?.roles.some((r) => ['CLINIC_OWNER_ADMIN', 'RECEPTIONIST'].includes(r)),
+            )}
+          />
+
+          {/* Phase 1 24/7 Patient & Family Guardian Portal (US-P1-010..011) */}
+          <PatientPortalCard
+            key={principal?.tenantId ?? 'anonymous-portal'}
+            tenantId={principal?.tenantId ?? null}
+            accessToken={accessToken}
+            isOnline={isOnline}
+            portalEnabled={canUseFeature('FEAT_CLIENT_PATIENT_PORTAL', 'NEW_WORK')}
+            canManageGrants={Boolean(
               principal?.roles.some((r) =>
                 ['CLINIC_OWNER_ADMIN', 'RECEPTIONIST', 'DENTIST_SPECIALIST'].includes(r),
               ),

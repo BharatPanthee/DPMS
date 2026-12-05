@@ -90,6 +90,19 @@ try {
       patient_identifiers,
       patient_relationships,
       communication_authorizations,
+      notification_suppressions,
+      notification_intents,
+      notification_channel_deliveries,
+      provider_webhook_events,
+      staging_qr_checkins,
+      daily_token_counters,
+      arrival_episodes,
+      portal_accounts,
+      portal_otp_challenges,
+      portal_sessions,
+      patient_access_grants,
+      patient_assets,
+      portal_shared_records,
       command_results,
       outbox_events,
       consumer_inbox,
@@ -101,7 +114,9 @@ try {
     GRANT SELECT, INSERT ON
       audit_events,
       tenant_settings_versions,
-      patient_demographic_versions
+      patient_demographic_versions,
+      notification_attempts,
+      portal_document_issuances
     TO dpms_runtime;
   `);
 

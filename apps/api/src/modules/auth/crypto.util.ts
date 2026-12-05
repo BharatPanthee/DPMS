@@ -53,11 +53,11 @@ export function generateOpaqueRefreshToken(): { rawToken: string; tokenHash: str
 // Strict RFC 7519 HS256 Access JWT
 // ============================================================================
 export interface AccessTokenClaims {
-  typ: 'staff' | 'platform';
-  sub: string;       // staff_account_id or platform_account_id
+  typ: 'staff' | 'platform' | 'portal';
+  sub: string;       // staff_account_id, platform_account_id, or portal_account_id
   sid: string;       // session_id
   tid: string | null; // tenant_id (null for platform)
-  mid: string | null; // staff_membership_id (null for platform)
+  mid: string | null; // staff_membership_id (null for platform & portal)
   rv: number;        // revocation_version at issuance
   mfa: boolean;      // whether MFA was verified for this session
   jti: string;
@@ -149,7 +149,7 @@ export function verifyAccessToken(
     typeof claims.iat !== 'number' ||
     !Number.isFinite(claims.iat) ||
     claims.iat > nowSec + 30 ||
-    (claims.typ !== 'staff' && claims.typ !== 'platform') ||
+    (claims.typ !== 'staff' && claims.typ !== 'platform' && claims.typ !== 'portal') ||
     typeof claims.sub !== 'string' ||
     claims.sub.length === 0 ||
     typeof claims.sid !== 'string' ||

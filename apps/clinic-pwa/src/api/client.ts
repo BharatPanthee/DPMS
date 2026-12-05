@@ -298,6 +298,53 @@ export interface PatientDetailDto {
   }>;
 }
 
+export type NotificationChannel = 'EMAIL' | 'SMS' | 'WHATSAPP_DEEPLINK' | 'VIBER_DEEPLINK';
+export type NotificationDeliveryStatus =
+  | 'QUEUED'
+  | 'PROVIDER_ACCEPTED'
+  | 'DELIVERED'
+  | 'FAILED'
+  | 'BOUNCED'
+  | 'SUPPRESSED'
+  | 'MANUAL_SHARE'
+  | 'UNKNOWN_OUTCOME';
+export type NotificationTemplateKey =
+  | 'APPOINTMENT_ACK'
+  | 'APPOINTMENT_CONFIRMED'
+  | 'APPOINTMENT_CANCELLED'
+  | 'REMINDER_T24H'
+  | 'CONSENT_SIGNED'
+  | 'RX_ISSUED'
+  | 'RECEIPT_ISSUED'
+  | 'RECALL_6M'
+  | 'OTP_VERIFICATION';
+
+export interface NotificationDeliveryDto {
+  deliveryId: string;
+  intentId: string;
+  patientId: string;
+  patientName?: string;
+  branchId: string;
+  category: 'APPOINTMENT_REMINDERS' | 'BILLING_RECEIPTS' | 'CLINICAL_DOCUMENTS';
+  templateKey: NotificationTemplateKey;
+  locale: 'en' | 'ne';
+  channel: NotificationChannel;
+  status: NotificationDeliveryStatus;
+  recipientPatientId: string | null;
+  destinationNormalized: string | null;
+  suppressionReason: string | null;
+  providerName: string | null;
+  providerMessageId: string | null;
+  billableSegments: number;
+  attemptCount: number;
+  maxAttempts: number;
+  nextRetryAtUtc: string | null;
+  lastError: string | null;
+  deepLinkUrl: string | null;
+  createdAtUtc: string;
+  updatedAtUtc: string;
+}
+
 export const clinicApi = {
   loginStaff(input: {
     tenantSlug: string;
@@ -677,5 +724,370 @@ export const clinicApi = {
         reason: err instanceof Error ? err.message : 'Network error during offline replay.',
       };
     }
+  },
+
+  enqueueNotificationIntent(
+    accessToken: string,
+    input: {
+      patientId: string;
+      sourceEventType?: string;
+      category: 'APPOINTMENT_REMINDERS' | 'BILLING_RECEIPTS' | 'CLINICAL_DOCUMENTS';
+      templateKey: NotificationTemplateKey;
+      locale: 'en' | 'ne';
+      requestedChannels: NotificationChannel[];
+      priorityClass?: 'CRITICAL_OTP' | 'STANDARD';
+      payloadJson?: Record<string, unknown>;
+      icsUid?: string | null;
+      icsSequence?: number | null;
+      dispatchImmediately?: boolean;
+      idempotencyKey: string;
+    },
+  ) {
+    const { idempotencyKey, ...body } = input;
+    return requestJson<{
+      intentId: string;
+      replayed: boolean;
+      deliveries: Array<{
+        deliveryId: string;
+        channel: NotificationChannel;
+        status: NotificationDeliveryStatus;
+        suppressionReason: string | null;
+      }>;
+      dispatchedResults?: Array<{
+        deliveryId: string;
+        channel: NotificationChannel;
+        status: NotificationDeliveryStatus;
+        deepLinkUrl?: string | null;
+        suppressionReason?: string | null;
+        billableSegments?: number;
+      }>;
+    }>('/notifications/intents', {
+      method: 'POST',
+      accessToken,
+      idempotencyKey,
+      body,
+    });
+  },
+
+  listNotificationDeliveries(
+    accessToken: string,
+    filters?: { patientId?: string; status?: NotificationDeliveryStatus; channel?: NotificationChannel; limit?: number },
+  ) {
+    const params = new URLSearchParams();
+    if (filters?.patientId) params.set('patientId', filters.patientId);
+    if (filters?.status) params.set('status', filters.status);
+    if (filters?.channel) params.set('channel', filters.channel);
+    if (filters?.limit) params.set('limit', String(filters.limit));
+    const qs = params.toString();
+    return requestJson<{ deliveries: NotificationDeliveryDto[] }>(
+      `/notifications/deliveries${qs ? `?${qs}` : ''}`,
+      {
+        method: 'GET',
+        accessToken,
+      },
+    );
+  },
+
+  retryNotificationDelivery(accessToken: string, deliveryId: string, forceRetry = true) {
+    return requestJson<{
+      deliveryId: string;
+      channel: NotificationChannel;
+      status: NotificationDeliveryStatus;
+      deepLinkUrl: string | null;
+      suppressionReason: string | null;
+    }>(`/notifications/deliveries/${encodeURIComponent(deliveryId)}/dispatch`, {
+      method: 'POST',
+      accessToken,
+      body: { ignoreBackoff: true, forceRetry },
+    });
+  },
+
+  reconcileNotificationDelivery(accessToken: string, deliveryId: string) {
+    return requestJson<{
+      deliveryId: string;
+      channel: NotificationChannel;
+      status: NotificationDeliveryStatus;
+      reconciled: boolean;
+    }>(`/notifications/deliveries/${encodeURIComponent(deliveryId)}/reconcile`, {
+      method: 'POST',
+      accessToken,
+    });
+  },
+
+  // Wall QR Self-Check-In Standee, Staging Queue & Live Waiting Board (US-P1-006 / US-P1-007)
+  rotateQrStandee(
+    accessToken: string,
+    input: { branchId: string; standeeTitle?: string; publicBaseUrl?: string },
+  ) {
+    return requestJson<{
+      standeeId: string;
+      publicCode: string;
+      branchId: string;
+      branchName: string;
+      clinicName: string;
+      standeeTitle: string;
+      intakeUrl: string;
+      printableHtml: string;
+    }>('/qr-checkins/standee/rotate', {
+      method: 'POST',
+      accessToken,
+      body: input,
+    });
+  },
+
+  fetchQrStandee(accessToken: string, branchId: string) {
+    return requestJson<{
+      standee: {
+        standeeId: string;
+        publicCode: string;
+        branchId: string;
+        branchName: string;
+        clinicName: string;
+        standeeTitle: string;
+        intakeUrl: string;
+        printableHtml: string;
+      } | null;
+    }>(`/qr-checkins/standee?branchId=${encodeURIComponent(branchId)}`, {
+      method: 'GET',
+      accessToken,
+    });
+  },
+
+  submitPublicQrCheckin(
+    publicCode: string,
+    input: {
+      locale: 'en' | 'ne';
+      fullName: string;
+      gender: 'MALE' | 'FEMALE' | 'OTHER' | 'UNDISCLOSED';
+      estimatedAgeValue: number;
+      estimatedAgeUnit: 'YEARS' | 'MONTHS';
+      phone?: string;
+      email?: string;
+      tole?: string;
+      chiefComplaint?: string;
+      painScore?: number | null;
+    },
+  ) {
+    return requestJson<{
+      stagingId: string;
+      status: 'PENDING_REVIEW';
+      confirmationMessage: string;
+    }>(`/public/qr/${encodeURIComponent(publicCode)}/submit`, {
+      method: 'POST',
+      body: input,
+    });
+  },
+
+  listQrStagingQueue(accessToken: string, branchId?: string) {
+    const qs = branchId ? `?branchId=${encodeURIComponent(branchId)}` : '';
+    return requestJson<{
+      unreadCount: number;
+      items: Array<{
+        stagingId: string;
+        branchId: string;
+        status: string;
+        locale: 'en' | 'ne';
+        fullName: string;
+        gender: string;
+        estimatedAgeValue: number | null;
+        phone: string | null;
+        email: string | null;
+        tole: string | null;
+        chiefComplaint: string | null;
+        painScore: number | null;
+        duplicateCandidates: Array<{
+          patientId: string;
+          opdId: string;
+          fullName: string;
+          score: number;
+          matchReasons: string[];
+        }>;
+      }>;
+    }>(`/qr-checkins/staging${qs}`, {
+      method: 'GET',
+      accessToken,
+    });
+  },
+
+  approveQrStaging(
+    accessToken: string,
+    stagingId: string,
+    input: { action: 'APPROVE_NEW' | 'MATCH_EXISTING'; existingPatientId?: string; reason?: string },
+  ) {
+    return requestJson<{
+      stagingId: string;
+      status: string;
+      patientId: string;
+      arrivalId: string;
+      tokenNumber: number;
+      tokenDisplay: string;
+      stage: string;
+      priorityFlag: boolean;
+      alreadyApproved: boolean;
+    }>(`/qr-checkins/staging/${encodeURIComponent(stagingId)}/approve`, {
+      method: 'POST',
+      accessToken,
+      body: input,
+    });
+  },
+
+  rejectQrStaging(accessToken: string, stagingId: string, reason: string) {
+    return requestJson<{ stagingId: string; status: string }>(
+      `/qr-checkins/staging/${encodeURIComponent(stagingId)}/reject`,
+      {
+        method: 'POST',
+        accessToken,
+        body: { reason },
+      },
+    );
+  },
+
+  listWaitingBoard(accessToken: string, branchId?: string) {
+    const qs = branchId ? `?branchId=${encodeURIComponent(branchId)}` : '';
+    return requestJson<{
+      businessDateAd: string;
+      arrivals: Array<{
+        arrivalId: string;
+        branchId: string;
+        patientId: string;
+        opdId: string;
+        patientName: string;
+        tokenNumber: number;
+        tokenDisplay: string;
+        stage: string;
+        priorityFlag: boolean;
+        priorityReason: string | null;
+        painScore: number | null;
+      }>;
+    }>(`/qr-checkins/arrivals${qs}`, {
+      method: 'GET',
+      accessToken,
+    });
+  },
+
+  transitionArrivalStage(accessToken: string, arrivalId: string, nextStage: string) {
+    return requestJson<{ arrivalId: string; stage: string }>(
+      `/qr-checkins/arrivals/${encodeURIComponent(arrivalId)}/stage`,
+      {
+        method: 'PATCH',
+        accessToken,
+        body: { nextStage },
+      },
+    );
+  },
+
+  // Patient Portal Staff Grants & Patient OTP Self-Service (US-P1-010 / US-P1-011)
+  grantPortalAccess(
+    accessToken: string,
+    input: {
+      patientId: string;
+      primaryChannel: 'SMS' | 'EMAIL';
+      contactValue: string;
+      grantBasis: 'SELF' | 'GUARDIAN' | 'DELEGATE';
+      allowedScopes: Array<'PROFILE_VIEW' | 'APPOINTMENTS' | 'FINANCE_RECEIPTS' | 'CLINICAL_DOCUMENTS' | 'SHARED_IMAGING'>;
+      evidenceReference: string;
+    },
+  ) {
+    return requestJson<{
+      grantId: string;
+      portalAccountId: string;
+      patientId: string;
+      grantBasis: string;
+      allowedScopes: string[];
+    }>('/portal/staff/grants', {
+      method: 'POST',
+      accessToken,
+      body: input,
+    });
+  },
+
+  requestPortalOtp(
+    tenantSlug: string,
+    input: { channel: 'SMS' | 'EMAIL'; contactValue: string; locale: 'en' | 'ne' },
+  ) {
+    return requestJson<{ accepted: boolean; expiresInSeconds: number; message: string }>(
+      `/public/portal/${encodeURIComponent(tenantSlug)}/otp/request`,
+      {
+        method: 'POST',
+        body: input,
+      },
+    );
+  },
+
+  verifyPortalOtp(
+    tenantSlug: string,
+    input: { channel: 'SMS' | 'EMAIL'; contactValue: string; otpCode: string },
+  ) {
+    return requestJson<{
+      accessToken: string;
+      expiresInSeconds: number;
+      portalAccountId: string;
+      role: 'PATIENT_PORTAL';
+    }>(`/public/portal/${encodeURIComponent(tenantSlug)}/otp/verify`, {
+      method: 'POST',
+      body: input,
+    });
+  },
+
+  listPortalProfiles(portalAccessToken: string) {
+    return requestJson<{
+      profiles: Array<{
+        patientId: string;
+        opdId: string;
+        fullName: string;
+        gender: string;
+        ageLabel: string;
+        grantBasis: string;
+        allowedScopes: string[];
+      }>;
+    }>('/portal/me/profiles', {
+      method: 'GET',
+      accessToken: portalAccessToken,
+    });
+  },
+
+  getPortalPatientOverview(portalAccessToken: string, patientId: string) {
+    return requestJson<{
+      patient: {
+        patientId: string;
+        opdId: string;
+        fullName: string;
+        ageLabel: string;
+        primaryPhone: string | null;
+        primaryEmail: string | null;
+        canEditOwnEmail: boolean;
+      };
+      grantedScopes: string[];
+      moduleAvailability: {
+        arrivalsAndCheckins: boolean;
+        sharedDocumentsAndImaging: boolean;
+        schedulingCalendar: boolean;
+        treatmentPlansAndInstallments: boolean;
+      };
+      arrivals: Array<{ arrivalId: string; businessDateAd: string; tokenDisplay: string; stage: string }>;
+      sharedDocuments: Array<{
+        recordId: string;
+        recordType: string;
+        title: string;
+        printCount: number;
+      }>;
+    }>(`/portal/patients/${encodeURIComponent(patientId)}/overview`, {
+      method: 'GET',
+      accessToken: portalAccessToken,
+    });
+  },
+
+  downloadPortalDocument(portalAccessToken: string, patientId: string, recordId: string) {
+    return requestJson<{
+      issuanceId: string;
+      title: string;
+      printCount: number;
+      watermarkLabel: 'ORIGINAL' | 'COPY OF ORIGINAL';
+      signedUrl: string | null;
+      signedUrlExpiresInSeconds: number | null;
+    }>(`/portal/patients/${encodeURIComponent(patientId)}/documents/${encodeURIComponent(recordId)}/download`, {
+      method: 'POST',
+      accessToken: portalAccessToken,
+    });
   },
 };

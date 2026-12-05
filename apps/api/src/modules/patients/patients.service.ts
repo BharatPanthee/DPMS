@@ -449,6 +449,16 @@ export class PatientsService {
    * - Enforces mandatory duplicate candidate review before creating a duplicate-looking chart.
    */
   async registerPatient(input: RegisterPatientInput) {
+    return this.db.withTenantTransaction(input.tenantId, (client) =>
+      this.registerPatientInTx(client, input),
+    );
+  }
+
+  /**
+   * Transactional patient registration body that can participate in a caller's existing
+   * tenant-scoped PostgreSQL transaction (e.g. atomic Wall QR staging approval + arrival issuance).
+   */
+  async registerPatientInTx(client: PoolClient, input: RegisterPatientInput) {
     const now = input.now ?? new Date();
     const todayAd = getClinicBusinessDateAd(now);
     const currentBsYear = getCurrentBsYear(now);
@@ -518,15 +528,14 @@ export class PatientsService {
     const toleNorm = toleDisplay ? normalizeNepaliRomanizedText(toleDisplay) : null;
     const tolePhon = toleDisplay ? computeNepaliPhoneticKey(toleDisplay) : null;
 
-    return this.db.withTenantTransaction(input.tenantId, async (client) => {
-      // Verify branch exists and is active in this tenant
-      const brRes = await client.query(
-        'SELECT id FROM branches WHERE tenant_id = $1 AND id = $2 AND is_active = TRUE',
-        [input.tenantId, input.branchId],
-      );
-      if (brRes.rowCount === 0) {
-        throw new NotFoundException({ code: 'BRANCH_NOT_FOUND', message: 'Active branch not found.' });
-      }
+    // Verify branch exists and is active in this tenant
+    const brRes = await client.query(
+      'SELECT id FROM branches WHERE tenant_id = $1 AND id = $2 AND is_active = TRUE',
+      [input.tenantId, input.branchId],
+    );
+    if (brRes.rowCount === 0) {
+      throw new NotFoundException({ code: 'BRANCH_NOT_FOUND', message: 'Active branch not found.' });
+    }
 
       const normalizedIdentifiers = (input.identifiers || [])
         .map((ident) => ({
@@ -842,7 +851,6 @@ export class PatientsService {
         relationships: unknown[];
         communicationAuthorizations: unknown[];
       };
-    });
   }
 
   /**

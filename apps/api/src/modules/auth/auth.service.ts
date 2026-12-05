@@ -31,7 +31,7 @@ import {
 
 export interface ResolvedPrincipal {
   principalId: string;
-  accountType: 'staff' | 'platform';
+  accountType: 'staff' | 'platform' | 'portal';
   tenantId: string | null;
   membershipId: string | null;
   sessionId: string;
@@ -352,6 +352,21 @@ export class AuthService {
   }
 
   /**
+   * Public rate-limit enforcement helper backed by `auth_rate_limits` (used by Wall QR
+   * public intake abuse controls and Patient Portal OTP destination/IP throttling).
+   */
+  async enforceRateLimit(
+    buckets: Array<{ key: string; maxAttempts: number; windowSeconds: number; lockoutSeconds: number }>,
+  ): Promise<void> {
+    await this.reserveRateLimitAttempt(
+      buckets.map((b) => ({
+        ...b,
+        key: this.hashBucketKey(b.key),
+      })),
+    );
+  }
+
+  /**
    * Resolves a Bearer access token into a live, server-authoritative principal.
    * Re-verifies active membership, `revocation_version`, session revocation, live roles/branches,
    * and requires BOTH the signed JWT `mfa` claim AND the live session `mfa_verified` flag to agree
@@ -403,6 +418,55 @@ export class AuthService {
         throw new UnauthorizedException({
           code: 'SESSION_REVOKED',
           message: 'Platform session has been revoked or expired.',
+        });
+      }
+      return principal;
+    }
+
+    if (claims.typ === 'portal') {
+      if (!claims.tid || !UUID_REGEX.test(claims.tid)) {
+        throw new UnauthorizedException({
+          code: 'INVALID_ACCESS_TOKEN',
+          message: 'Portal token missing valid tenant claim.',
+        });
+      }
+      const portalTenantId = claims.tid;
+      const principal = await this.db.withTenantTransaction(portalTenantId, async (client) => {
+        const res = await client.query(
+          `SELECT pa.id, pa.is_active, pa.revocation_version,
+                  ps.id AS session_id, ps.revoked_at_utc, ps.expires_at_utc
+             FROM portal_accounts pa
+             JOIN portal_sessions ps
+               ON ps.tenant_id = pa.tenant_id AND ps.portal_account_id = pa.id
+            WHERE pa.tenant_id = $1 AND pa.id = $2 AND ps.id = $3`,
+          [portalTenantId, claims.sub, claims.sid],
+        );
+        if (res.rowCount === 0) return null;
+        const r = res.rows[0];
+        if (
+          !r.is_active ||
+          Number(r.revocation_version) !== claims.rv ||
+          r.revoked_at_utc !== null ||
+          new Date(r.expires_at_utc).getTime() <= Date.now()
+        ) {
+          return null;
+        }
+        return {
+          principalId: r.id as string,
+          accountType: 'portal' as const,
+          tenantId: portalTenantId,
+          membershipId: null,
+          sessionId: r.session_id as string,
+          branchIds: [] as string[],
+          roles: ['PATIENT_PORTAL'] as AppRole[],
+          mfaVerified: false,
+        };
+      });
+
+      if (!principal) {
+        throw new UnauthorizedException({
+          code: 'SESSION_REVOKED',
+          message: 'Portal session has been revoked or expired.',
         });
       }
       return principal;
@@ -1192,6 +1256,27 @@ export class AuthService {
     }
 
     if (!principal.tenantId) return;
+    if (principal.accountType === 'portal') {
+      await this.db.withTenantTransaction(principal.tenantId, async (client) => {
+        await client.query(
+          `UPDATE portal_sessions
+              SET revoked_at_utc = now(), revoked_reason = 'LOGOUT'
+            WHERE tenant_id = $1 AND id = $2 AND revoked_at_utc IS NULL`,
+          [principal.tenantId, principal.sessionId],
+        );
+        await this.audit.record(client, {
+          tenantId: principal.tenantId!,
+          actorId: principal.principalId,
+          actorRole: 'PATIENT_PORTAL',
+          requestId,
+          entityType: 'portal_session',
+          entityId: principal.sessionId,
+          operation: 'PORTAL_LOGOUT',
+        });
+      });
+      return;
+    }
+
     await this.db.withTenantTransaction(principal.tenantId, async (client) => {
       const famRes = await client.query(
         'SELECT token_family_id FROM staff_sessions WHERE tenant_id = $1 AND id = $2',

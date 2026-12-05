@@ -25,6 +25,13 @@ const { TenantTaxPrintService } = require('../../apps/api/dist/modules/tenant-se
 const { EntitlementCacheService } = require('../../apps/api/dist/common/cache/entitlement-cache.service.js');
 const { OfflineSyncService, loadLeaseKeypair, verifyOfflineLeaseSignature } = require('../../apps/api/dist/modules/offline-sync/offline-sync.service.js');
 const { PatientsService } = require('../../apps/api/dist/modules/patients/patients.service.js');
+const { OutboxService } = require('../../apps/api/dist/common/outbox/outbox.service.js');
+const {
+  NotificationsService,
+  computeWebhookSignature,
+} = require('../../apps/api/dist/modules/notifications/notifications.service.js');
+const { QrCheckinService } = require('../../apps/api/dist/modules/qr-checkin/qr-checkin.service.js');
+const { PatientPortalService } = require('../../apps/api/dist/modules/portal/portal.service.js');
 
 const adminUrl = process.env.DATABASE_ADMIN_URL;
 const runtimeUrl = process.env.DATABASE_URL;
@@ -56,9 +63,11 @@ if (!adminUrl || !runtimeUrl) {
     const legalEntityId = crypto.randomUUID();
     const branchId = crypto.randomUUID();
 
+    const fullSlug = `${slug}-${tenantId.slice(0, 8)}`;
+
     await adminPool.query('INSERT INTO tenants (id, slug, name) VALUES ($1, $2, $3)', [
       tenantId,
-      `${slug}-${tenantId.slice(0, 8)}`,
+      fullSlug,
       `Clinic ${slug}`,
     ]);
     await adminPool.query(
@@ -76,7 +85,7 @@ if (!adminUrl || !runtimeUrl) {
         [branchId, tenantId, legalEntityId, 'Main', 'MAIN'],
       );
     });
-    return { tenantId, legalEntityId, branchId };
+    return { tenantId, legalEntityId, branchId, slug: fullSlug };
   }
 
   test.after(async () => {
@@ -93,6 +102,7 @@ if (!adminUrl || !runtimeUrl) {
       'tenants',
       'tenant_licenses',
       'license_versions',
+      'qr_standee_directory',
       'schema_migrations',
     ]) {
       await assert.rejects(
@@ -2237,6 +2247,1796 @@ if (!adminUrl || !runtimeUrl) {
       assert.equal(ownerRoute.allowed, true);
       assert.equal(ownerRoute.destination, '9856000099');
     } finally {
+      await dbService.onModuleDestroy();
+    }
+  });
+
+  test('Phase 1 PR 2 (EPIC-P1-05 / US-P1-008 & US-P1-009 / AT-COM-01, AT-COM-03, AT-ID-03): Parallel Email+SMS+DeepLink dispatch, channel independence, SMS reservation lifecycle, bounce suppression, guardian revocation, entitlement gating & branch scope', async () => {
+    const dbService = new DatabaseService();
+    const auditService = new AuditService();
+    const idempotencyService = new IdempotencyService();
+    const outboxService = new OutboxService();
+    const usageMeter = new UsageMeterService(dbService, auditService);
+    const entitlementsCache = new EntitlementCacheService(dbService);
+    const patientsService = new PatientsService(dbService, idempotencyService, auditService);
+
+    // Deterministic controllable mock adapters to prove exact call counts, retries, timeouts, and ICS attachments
+    const emailCalls = [];
+    const smsCalls = [];
+    let smsBehavior = async (req) => ({
+      outcome: 'PROVIDER_ACCEPTED',
+      providerMessageId: `sparrow-ok-${smsCalls.length}`,
+      rawMeta: { billableSegments: req.billableSegments },
+    });
+    let smsLookupBehavior = async (msgId) => ({
+      status: 'DELIVERED',
+      providerMessageId: msgId,
+    });
+
+    const mockEmailAdapter = {
+      providerName: 'aws_ses',
+      capabilities: () => ({
+        supportsIcsAttachments: true,
+        supportsDeliveryWebhooks: true,
+        supportsStatusLookup: false,
+      }),
+      sendEmail: async (req) => {
+        emailCalls.push(req);
+        return {
+          outcome: 'PROVIDER_ACCEPTED',
+          providerMessageId: `ses-msg-${emailCalls.length}`,
+          rawMeta: { attachmentCount: req.attachments?.length ?? 0 },
+        };
+      },
+    };
+
+    const mockSmsAdapter = {
+      providerName: 'sparrow_sms',
+      capabilities: () => ({
+        supportsUnicode: true,
+        supportsCustomSenderId: true,
+        supportsDeliveryWebhooks: true,
+        supportsStatusLookup: true,
+      }),
+      sendSms: async (req) => {
+        smsCalls.push(req);
+        return smsBehavior(req);
+      },
+      lookupStatus: async (msgId) => smsLookupBehavior(msgId),
+    };
+
+    const notificationsService = new NotificationsService(
+      dbService,
+      idempotencyService,
+      outboxService,
+      auditService,
+      patientsService,
+      usageMeter,
+      entitlementsCache,
+      mockEmailAdapter,
+      mockSmsAdapter,
+    );
+
+    try {
+      const t = await provisionTenant('notiftest', 10);
+      const actorId = crypto.randomUUID();
+
+      // Enable FEAT_PARALLEL_EMAIL_ENGINE on this clinic license
+      await adminPool.query(
+        `UPDATE tenant_licenses
+            SET feature_flags = feature_flags || '{"FEAT_PARALLEL_EMAIL_ENGINE": true}'::jsonb
+          WHERE tenant_id = $1`,
+        [t.tenantId],
+      );
+      await entitlementsCache.invalidate(t.tenantId, 2);
+
+      // Add a second branch for cross-branch isolation verification
+      const branch2Id = crypto.randomUUID();
+      await withTenant(runtimePool, t.tenantId, (c) =>
+        c.query(
+          'INSERT INTO branches (id, tenant_id, legal_entity_id, name, code) VALUES ($1,$2,$3,$4,$5)',
+          [branch2Id, t.tenantId, t.legalEntityId, 'Patan Clinic', 'PAT'],
+        ),
+      );
+
+      // Register Adult Patient in Branch 1 with phone + email
+      const adult = await patientsService.registerPatient({
+        tenantId: t.tenantId,
+        branchId: t.branchId,
+        fullName: 'Sita Shrestha',
+        gender: 'FEMALE',
+        dobAd: '1993-04-14',
+        phonePrimary: '9841223344',
+        email: 'sita.notif@example.np',
+        idempotencyKey: `reg-notif-adult-${crypto.randomUUID()}`,
+        actorId,
+        actorRole: 'RECEPTIONIST',
+        requestId: 'req-notif-reg-adult',
+      });
+
+      // 1. Parallel dispatch: EMAIL (.ics) + Nepali Unicode SMS + WhatsApp + Viber deep-links
+      const idem1 = `notif-parallel-${crypto.randomUUID()}`;
+      const parallelRes = await notificationsService.enqueueNotificationIntent({
+        tenantId: t.tenantId,
+        patientId: adult.patientId,
+        sourceEventType: 'APPOINTMENT_BOOKED',
+        sourceEntityId: 'appt-101',
+        category: 'APPOINTMENT_REMINDERS',
+        templateKey: 'APPOINTMENT_ACK',
+        locale: 'ne',
+        requestedChannels: ['EMAIL', 'SMS', 'WHATSAPP_DEEPLINK', 'VIBER_DEEPLINK'],
+        payloadJson: {
+          visitDateBs: '2083-01-15',
+          visitTimeLocal: '10:30 AM',
+          startUtcIso: '2026-04-28T04:45:00Z',
+          endUtcIso: '2026-04-28T05:15:00Z',
+        },
+        icsUid: 'appt-101@dpms.clinic.np',
+        icsSequence: 0,
+        idempotencyKey: idem1,
+        dispatchImmediately: true,
+        actorId,
+        actorRole: 'RECEPTIONIST',
+        actorBranchIds: [t.branchId],
+        requestId: 'req-notif-parallel-1',
+      });
+
+      assert.equal(parallelRes.replayed, false);
+      const byCh = Object.fromEntries(parallelRes.dispatchedResults.map((r) => [r.channel, r]));
+      assert.equal(byCh.EMAIL.status, 'PROVIDER_ACCEPTED');
+      assert.equal(byCh.EMAIL.billableSegments, 0);
+      assert.equal(byCh.SMS.status, 'PROVIDER_ACCEPTED');
+      assert.ok(byCh.SMS.billableSegments >= 1, 'Nepali Unicode SMS must debit >= 1 segment');
+      assert.equal(byCh.WHATSAPP_DEEPLINK.status, 'MANUAL_SHARE', 'WhatsApp deep-link must NEVER be DELIVERED');
+      assert.equal(byCh.WHATSAPP_DEEPLINK.billableSegments, 0);
+      assert.ok(byCh.WHATSAPP_DEEPLINK.deepLinkUrl.startsWith('https://wa.me/9779841223344?text='));
+      assert.equal(byCh.VIBER_DEEPLINK.status, 'MANUAL_SHARE', 'Viber deep-link must NEVER be DELIVERED');
+      assert.equal(byCh.VIBER_DEEPLINK.billableSegments, 0);
+      assert.ok(byCh.VIBER_DEEPLINK.deepLinkUrl.startsWith('viber://chat?number=%2B9779841223344&draft='));
+
+      assert.equal(emailCalls.length, 1);
+      assert.equal(emailCalls[0].attachments.length, 1, 'Appointment email must include RFC 5545 .ics attachment');
+      assert.ok(emailCalls[0].attachments[0].content.includes('UID:appt-101@dpms.clinic.np'));
+      assert.ok(emailCalls[0].attachments[0].content.includes('STATUS:TENTATIVE'));
+      assert.equal(smsCalls.length, 1);
+      assert.equal(smsCalls[0].isUnicode, true);
+
+      const usageAfter1 = await usageMeter.getTenantUsageSummary(t.tenantId);
+      assert.equal(usageAfter1.sms.usedSegments, byCh.SMS.billableSegments);
+      assert.equal(usageAfter1.sms.reservedSegments, 0);
+
+      // Idempotency replay with same key returns replayed:true without calling providers again; modified payload -> 409
+      const replayRes = await notificationsService.enqueueNotificationIntent({
+        tenantId: t.tenantId,
+        patientId: adult.patientId,
+        sourceEventType: 'APPOINTMENT_BOOKED',
+        sourceEntityId: 'appt-101',
+        category: 'APPOINTMENT_REMINDERS',
+        templateKey: 'APPOINTMENT_ACK',
+        locale: 'ne',
+        requestedChannels: ['EMAIL', 'SMS', 'WHATSAPP_DEEPLINK', 'VIBER_DEEPLINK'],
+        payloadJson: {
+          visitDateBs: '2083-01-15',
+          visitTimeLocal: '10:30 AM',
+          startUtcIso: '2026-04-28T04:45:00Z',
+          endUtcIso: '2026-04-28T05:15:00Z',
+        },
+        icsUid: 'appt-101@dpms.clinic.np',
+        icsSequence: 0,
+        idempotencyKey: idem1,
+        dispatchImmediately: true,
+        actorId,
+        actorRole: 'RECEPTIONIST',
+        actorBranchIds: [t.branchId],
+        requestId: 'req-notif-parallel-replay',
+      });
+      assert.equal(replayRes.replayed, true);
+      assert.equal(emailCalls.length, 1);
+      assert.equal(smsCalls.length, 1);
+
+      await assert.rejects(
+        notificationsService.enqueueNotificationIntent({
+          tenantId: t.tenantId,
+          patientId: adult.patientId,
+          sourceEventType: 'APPOINTMENT_BOOKED',
+          sourceEntityId: 'appt-101',
+          category: 'APPOINTMENT_REMINDERS',
+          templateKey: 'APPOINTMENT_CONFIRMED', // Changed!
+          locale: 'ne',
+          requestedChannels: ['EMAIL', 'SMS'],
+          idempotencyKey: idem1,
+          actorId,
+          actorRole: 'RECEPTIONIST',
+          requestId: 'req-notif-idem-conflict',
+        }),
+        (err) => err?.getStatus?.() === 409 && err?.getResponse?.()?.code === 'IDEMPOTENCY_KEY_REUSED',
+      );
+
+      // 2. Channel independence (AT-COM-01 & AT-COM-03): SMS transient failure releases credits and retries WITHOUT resending Email
+      const emailCountBeforeIndep = emailCalls.length;
+      const smsUsedBeforeIndep = usageAfter1.sms.usedSegments;
+      let smsAttemptCounter = 0;
+      smsBehavior = async (req) => {
+        smsAttemptCounter += 1;
+        if (smsAttemptCounter === 1) {
+          return { outcome: 'TRANSIENT_FAILURE', errorCode: 'GATEWAY_503', message: 'Temporary SMS gateway outage' };
+        }
+        return {
+          outcome: 'PROVIDER_ACCEPTED',
+          providerMessageId: `sparrow-retry-ok-${smsAttemptCounter}`,
+          rawMeta: { billableSegments: req.billableSegments },
+        };
+      };
+
+      const indepRes = await notificationsService.enqueueNotificationIntent({
+        tenantId: t.tenantId,
+        patientId: adult.patientId,
+        sourceEventType: 'APPOINTMENT_CONFIRMED',
+        category: 'APPOINTMENT_REMINDERS',
+        templateKey: 'APPOINTMENT_CONFIRMED',
+        locale: 'en',
+        requestedChannels: ['EMAIL', 'SMS'],
+        idempotencyKey: `notif-indep-${crypto.randomUUID()}`,
+        dispatchImmediately: true,
+        actorId,
+        actorRole: 'RECEPTIONIST',
+        requestId: 'req-notif-indep-1',
+      });
+      const indepMap1 = Object.fromEntries(indepRes.dispatchedResults.map((r) => [r.channel, r]));
+      assert.equal(indepMap1.EMAIL.status, 'PROVIDER_ACCEPTED');
+      assert.equal(indepMap1.SMS.status, 'QUEUED', 'Transient failure attempt 1 must stay QUEUED for retry');
+      assert.equal(emailCalls.length, emailCountBeforeIndep + 1);
+
+      // Verify SMS credit reservation was released on transient failure (0 wasted credits)
+      const usageAfterTransient = await usageMeter.getTenantUsageSummary(t.tenantId);
+      assert.equal(usageAfterTransient.sms.usedSegments, smsUsedBeforeIndep);
+      assert.equal(usageAfterTransient.sms.reservedSegments, 0);
+
+      // Retry intent: Email MUST be skipped (not resent), SMS succeeds and commits 1 segment
+      const retryRes = await notificationsService.dispatchIntentChannels({
+        tenantId: t.tenantId,
+        intentId: indepRes.intentId,
+        actorId,
+        actorRole: 'RECEPTIONIST',
+        requestId: 'req-notif-indep-retry',
+        ignoreBackoff: true,
+      });
+      const retryMap = Object.fromEntries(retryRes.results.map((r) => [r.channel, r]));
+      assert.equal(retryMap.EMAIL.skipped, true, 'Already-accepted EMAIL must NEVER be resent');
+      assert.equal(emailCalls.length, emailCountBeforeIndep + 1, 'Email provider call count must not increase');
+      assert.equal(retryMap.SMS.status, 'PROVIDER_ACCEPTED');
+      const usageAfterRetryOk = await usageMeter.getTenantUsageSummary(t.tenantId);
+      assert.equal(usageAfterRetryOk.sms.usedSegments, smsUsedBeforeIndep + retryMap.SMS.billableSegments);
+
+      // 3. TIMEOUT_UNKNOWN holds SMS credit reservation until reconciliation (INTEGRATIONS.md §§2, 8)
+      const smsUsedBeforeTimeout = usageAfterRetryOk.sms.usedSegments;
+      smsBehavior = async () => ({
+        outcome: 'TIMEOUT_UNKNOWN',
+        providerMessageId: 'sparrow-timeout-commit',
+        message: 'Gateway read timeout after request sent',
+      });
+      smsLookupBehavior = async (msgId) => ({ status: 'DELIVERED', providerMessageId: msgId });
+
+      const timeoutRes1 = await notificationsService.enqueueNotificationIntent({
+        tenantId: t.tenantId,
+        patientId: adult.patientId,
+        sourceEventType: 'REMINDER_T24H',
+        category: 'APPOINTMENT_REMINDERS',
+        templateKey: 'REMINDER_T24H',
+        locale: 'en',
+        requestedChannels: ['SMS'],
+        idempotencyKey: `notif-timeout-commit-${crypto.randomUUID()}`,
+        dispatchImmediately: true,
+        actorId,
+        actorRole: 'RECEPTIONIST',
+        requestId: 'req-notif-timeout-1',
+      });
+      const timeoutDel1 = timeoutRes1.dispatchedResults[0];
+      assert.equal(timeoutDel1.status, 'UNKNOWN_OUTCOME');
+
+      // Reservation must be HELD (not committed, not released yet)
+      const usageHeld = await usageMeter.getTenantUsageSummary(t.tenantId);
+      assert.equal(usageHeld.sms.usedSegments, smsUsedBeforeTimeout);
+      assert.equal(usageHeld.sms.reservedSegments, timeoutDel1.billableSegments);
+
+      const recCommit = await notificationsService.reconcileUnknownDelivery({
+        tenantId: t.tenantId,
+        deliveryId: timeoutDel1.deliveryId,
+        actorId,
+        actorRole: 'RECEPTIONIST',
+        requestId: 'req-notif-rec-commit',
+      });
+      assert.equal(recCommit.reconciled, true);
+      assert.equal(recCommit.status, 'DELIVERED');
+      const usageAfterCommit = await usageMeter.getTenantUsageSummary(t.tenantId);
+      assert.equal(usageAfterCommit.sms.usedSegments, smsUsedBeforeTimeout + timeoutDel1.billableSegments);
+      assert.equal(usageAfterCommit.sms.reservedSegments, 0);
+
+      // Second timeout reconciled as FAILED -> releases held reservation cleanly (0 credits charged)
+      const smsUsedBeforeFailTimeout = usageAfterCommit.sms.usedSegments;
+      smsBehavior = async () => ({
+        outcome: 'TIMEOUT_UNKNOWN',
+        providerMessageId: 'sparrow-timeout-fail',
+        message: 'Gateway read timeout',
+      });
+      smsLookupBehavior = async () => ({ status: 'NOT_FOUND', reason: 'Message not found on provider' });
+
+      const timeoutRes2 = await notificationsService.enqueueNotificationIntent({
+        tenantId: t.tenantId,
+        patientId: adult.patientId,
+        sourceEventType: 'REMINDER_T24H',
+        category: 'APPOINTMENT_REMINDERS',
+        templateKey: 'REMINDER_T24H',
+        locale: 'en',
+        requestedChannels: ['SMS'],
+        idempotencyKey: `notif-timeout-fail-${crypto.randomUUID()}`,
+        dispatchImmediately: true,
+        actorId,
+        actorRole: 'RECEPTIONIST',
+        requestId: 'req-notif-timeout-2',
+      });
+      const recFail = await notificationsService.reconcileUnknownDelivery({
+        tenantId: t.tenantId,
+        deliveryId: timeoutRes2.dispatchedResults[0].deliveryId,
+        actorId,
+        actorRole: 'RECEPTIONIST',
+        requestId: 'req-notif-rec-fail',
+      });
+      assert.equal(recFail.reconciled, true);
+      assert.equal(recFail.status, 'FAILED');
+      const usageAfterFailRec = await usageMeter.getTenantUsageSummary(t.tenantId);
+      assert.equal(usageAfterFailRec.sms.usedSegments, smsUsedBeforeFailTimeout);
+      assert.equal(usageAfterFailRec.sms.reservedSegments, 0);
+
+      // Restore normal SMS adapter
+      smsBehavior = async (req) => ({
+        outcome: 'PROVIDER_ACCEPTED',
+        providerMessageId: `sparrow-ok-${smsCalls.length}`,
+        rawMeta: { billableSegments: req.billableSegments },
+      });
+
+      // 3b. P1 fix (Non-Bypassable In-Flight Claim): Two concurrent dispatchDeliveryChannel calls with ignoreBackoff:true
+      //     on the SAME queued delivery MUST execute provider send ONLY ONCE!
+      const smsCallsBeforeRace = smsCalls.length;
+      smsBehavior = async (req) => {
+        await new Promise((resolve) => setTimeout(resolve, 45));
+        return {
+          outcome: 'PROVIDER_ACCEPTED',
+          providerMessageId: `sparrow-race-single-${smsCalls.length}`,
+          rawMeta: { billableSegments: req.billableSegments },
+        };
+      };
+      const queuedForRace = await notificationsService.enqueueNotificationIntent({
+        tenantId: t.tenantId,
+        patientId: adult.patientId,
+        sourceEventType: 'REMINDER_T24H',
+        category: 'APPOINTMENT_REMINDERS',
+        templateKey: 'REMINDER_T24H',
+        locale: 'en',
+        requestedChannels: ['SMS'],
+        idempotencyKey: `notif-concurrent-claim-${crypto.randomUUID()}`,
+        dispatchImmediately: false,
+        actorId,
+        actorRole: 'RECEPTIONIST',
+        requestId: 'req-notif-race-enqueue',
+      });
+      const raceDeliveryId = queuedForRace.deliveries[0].deliveryId;
+      const [dispA, dispB] = await Promise.all([
+        notificationsService.dispatchDeliveryChannel({
+          tenantId: t.tenantId,
+          deliveryId: raceDeliveryId,
+          actorId,
+          actorRole: 'RECEPTIONIST',
+          requestId: 'req-notif-race-a',
+          ignoreBackoff: true,
+        }),
+        notificationsService.dispatchDeliveryChannel({
+          tenantId: t.tenantId,
+          deliveryId: raceDeliveryId,
+          actorId,
+          actorRole: 'RECEPTIONIST',
+          requestId: 'req-notif-race-b',
+          ignoreBackoff: true,
+        }),
+      ]);
+      assert.equal(smsCalls.length, smsCallsBeforeRace + 1, 'Concurrent dispatches MUST call SMS provider strictly ONCE');
+      const raceOutcomes = [dispA, dispB];
+      assert.equal(raceOutcomes.filter((r) => !r.skipped && r.status === 'PROVIDER_ACCEPTED').length, 1);
+      assert.equal(
+        raceOutcomes.filter((r) => r.skipped && r.reason === 'IN_FLIGHT_ALREADY_CLAIMED').length,
+        1,
+        'Second concurrent caller must be blocked by non-bypassable IN_FLIGHT_ALREADY_CLAIMED',
+      );
+      smsBehavior = async (req) => ({
+        outcome: 'PROVIDER_ACCEPTED',
+        providerMessageId: `sparrow-ok-${smsCalls.length}`,
+        rawMeta: { billableSegments: req.billableSegments },
+      });
+
+      // 4. Hard-bounce webhook verification, deduplication, suppression & audited clearing (AT-COM-01)
+      const bouncePayload = {
+        tenantId: t.tenantId,
+        providerEventId: 'ses-evt-bounce-001',
+        eventType: 'HARD_BOUNCE',
+        providerMessageId: byCh.EMAIL.providerMessageId,
+        reason: 'Mailbox does not exist',
+      };
+      const bounceRaw = JSON.stringify(bouncePayload);
+
+      // Invalid signature rejected with 401
+      await assert.rejects(
+        notificationsService.processProviderWebhook({
+          providerName: 'aws_ses',
+          tenantId: t.tenantId,
+          providerEventId: bouncePayload.providerEventId,
+          eventType: 'HARD_BOUNCE',
+          providerMessageId: bouncePayload.providerMessageId,
+          reason: bouncePayload.reason,
+          payload: bouncePayload,
+          rawBody: bounceRaw,
+          signature: 'deadbeef',
+        }),
+        (err) => err?.getStatus?.() === 401 && err?.getResponse?.()?.code === 'INVALID_WEBHOOK_SIGNATURE',
+      );
+
+      const validSig = computeWebhookSignature(bounceRaw);
+      const wh1 = await notificationsService.processProviderWebhook({
+        providerName: 'aws_ses',
+        tenantId: t.tenantId,
+        providerEventId: bouncePayload.providerEventId,
+        eventType: 'HARD_BOUNCE',
+        providerMessageId: bouncePayload.providerMessageId,
+        reason: bouncePayload.reason,
+        payload: bouncePayload,
+        rawBody: bounceRaw,
+        signature: validSig,
+      });
+      assert.equal(wh1.deduplicated, false);
+      assert.equal(wh1.applied, true);
+      assert.equal(wh1.suppressedDestination, 'sita.notif@example.np');
+
+      // Duplicate webhook event is safely ignored
+      const whDup = await notificationsService.processProviderWebhook({
+        providerName: 'aws_ses',
+        tenantId: t.tenantId,
+        providerEventId: bouncePayload.providerEventId,
+        eventType: 'HARD_BOUNCE',
+        providerMessageId: bouncePayload.providerMessageId,
+        reason: bouncePayload.reason,
+        payload: bouncePayload,
+        rawBody: bounceRaw,
+        signature: validSig,
+      });
+      assert.equal(whDup.deduplicated, true);
+      assert.equal(whDup.applied, false);
+
+      // Subsequent EMAIL to bounced address is SUPPRESSED with 0 provider calls
+      const emailCountBeforeSuppressed = emailCalls.length;
+      const supRes = await notificationsService.enqueueNotificationIntent({
+        tenantId: t.tenantId,
+        patientId: adult.patientId,
+        sourceEventType: 'RECEIPT_ISSUED',
+        category: 'BILLING_RECEIPTS',
+        templateKey: 'RECEIPT_ISSUED',
+        locale: 'en',
+        requestedChannels: ['EMAIL'],
+        idempotencyKey: `notif-suppressed-${crypto.randomUUID()}`,
+        dispatchImmediately: true,
+        actorId,
+        actorRole: 'RECEPTIONIST',
+        requestId: 'req-notif-suppressed',
+      });
+      assert.equal(supRes.dispatchedResults[0].status, 'SUPPRESSED');
+      assert.match(supRes.dispatchedResults[0].suppressionReason, /HARD_BOUNCE/);
+      assert.equal(emailCalls.length, emailCountBeforeSuppressed, 'Suppressed email must never reach provider');
+
+      // Clear suppression -> next EMAIL dispatches cleanly again
+      const activeSups = await notificationsService.listSuppressions(t.tenantId, true);
+      assert.equal(activeSups.suppressions.length, 1);
+      await notificationsService.clearSuppression({
+        tenantId: t.tenantId,
+        suppressionId: activeSups.suppressions[0].suppressionId,
+        reason: 'Patient confirmed corrected inbox',
+        actorId,
+        actorRole: 'CLINIC_OWNER_ADMIN',
+        requestId: 'req-notif-clear-sup',
+      });
+
+      // 5. Live Privacy Re-Check Before Send (AT-ID-03): Guardian revoked between enqueue & dispatch + Unverified CLINICAL_DOCUMENTS
+      const minor = await patientsService.registerPatient({
+        tenantId: t.tenantId,
+        branchId: t.branchId,
+        fullName: 'Aarav Shrestha',
+        gender: 'MALE',
+        dobAd: '2019-06-01',
+        noPhoneConfirmed: true,
+        noEmailConfirmed: true,
+        idempotencyKey: `reg-notif-minor-${crypto.randomUUID()}`,
+        actorId,
+        actorRole: 'RECEPTIONIST',
+        requestId: 'req-notif-reg-minor',
+      });
+
+      const link = await patientsService.linkFamilyRelationship({
+        tenantId: t.tenantId,
+        subjectPatientId: minor.patientId,
+        relatedPatientId: adult.patientId,
+        relationshipType: 'GUARDIAN',
+        communicationAuthorization: {
+          allowedCategories: ['APPOINTMENT_REMINDERS', 'CLINICAL_DOCUMENTS'],
+          allowedChannels: ['EMAIL', 'SMS'],
+        },
+        actorId,
+        actorRole: 'RECEPTIONIST',
+        requestId: 'req-notif-link-guardian',
+      });
+
+      // Unverified guardian email MUST be suppressed for CLINICAL_DOCUMENTS (RX_ISSUED)
+      const emailCountBeforeUnverified = emailCalls.length;
+      const rxUnverified = await notificationsService.enqueueNotificationIntent({
+        tenantId: t.tenantId,
+        patientId: minor.patientId,
+        sourceEventType: 'RX_ISSUED',
+        category: 'CLINICAL_DOCUMENTS',
+        templateKey: 'RX_ISSUED',
+        locale: 'en',
+        requestedChannels: ['EMAIL'],
+        idempotencyKey: `notif-rx-unverified-${crypto.randomUUID()}`,
+        dispatchImmediately: true,
+        actorId,
+        actorRole: 'DENTIST_SPECIALIST',
+        requestId: 'req-notif-rx-unverified',
+      });
+      assert.equal(rxUnverified.dispatchedResults[0].status, 'SUPPRESSED');
+      assert.match(rxUnverified.dispatchedResults[0].suppressionReason, /UNVERIFIED_RECIPIENT_CONTACT/);
+      assert.equal(emailCalls.length, emailCountBeforeUnverified);
+
+      // Verify guardian email -> CLINICAL_DOCUMENTS now dispatches cleanly via guardian fallback!
+      const adultEmailContact = adult.contacts.find((c) => c.type === 'EMAIL');
+      assert.ok(adultEmailContact, 'Adult email contact must be present');
+      await patientsService.verifyPatientContact({
+        tenantId: t.tenantId,
+        patientId: adult.patientId,
+        contactId: adultEmailContact.id,
+        actorId,
+        actorRole: 'RECEPTIONIST',
+        requestId: 'req-notif-verify-email',
+      });
+      const rxVerified = await notificationsService.enqueueNotificationIntent({
+        tenantId: t.tenantId,
+        patientId: minor.patientId,
+        sourceEventType: 'RX_ISSUED',
+        category: 'CLINICAL_DOCUMENTS',
+        templateKey: 'RX_ISSUED',
+        locale: 'en',
+        requestedChannels: ['EMAIL'],
+        idempotencyKey: `notif-rx-verified-${crypto.randomUUID()}`,
+        dispatchImmediately: true,
+        actorId,
+        actorRole: 'DENTIST_SPECIALIST',
+        requestId: 'req-notif-rx-verified',
+      });
+      assert.equal(rxVerified.dispatchedResults[0].status, 'PROVIDER_ACCEPTED');
+      assert.equal(emailCalls.length, emailCountBeforeUnverified + 1);
+
+      // Enqueue reminder BEFORE revoking guardian, then revoke BEFORE dispatch -> MUST suppress at send time!
+      const queuedBeforeRevoke = await notificationsService.enqueueNotificationIntent({
+        tenantId: t.tenantId,
+        patientId: minor.patientId,
+        sourceEventType: 'REMINDER_T24H',
+        category: 'APPOINTMENT_REMINDERS',
+        templateKey: 'REMINDER_T24H',
+        locale: 'en',
+        requestedChannels: ['EMAIL', 'SMS'],
+        idempotencyKey: `notif-pre-revoke-${crypto.randomUUID()}`,
+        dispatchImmediately: false,
+        actorId,
+        actorRole: 'RECEPTIONIST',
+        requestId: 'req-notif-pre-revoke',
+      });
+
+      await patientsService.revokeFamilyRelationship({
+        tenantId: t.tenantId,
+        patientId: minor.patientId,
+        relationshipId: link.relationshipId,
+        reason: 'Guardian revoked before reminder sent',
+        actorId,
+        actorRole: 'RECEPTIONIST',
+        requestId: 'req-notif-revoke-rel',
+      });
+
+      const emailCountBeforeRevokedDispatch = emailCalls.length;
+      const smsCountBeforeRevokedDispatch = smsCalls.length;
+      const postRevokeDispatch = await notificationsService.dispatchIntentChannels({
+        tenantId: t.tenantId,
+        intentId: queuedBeforeRevoke.intentId,
+        actorId,
+        actorRole: 'RECEPTIONIST',
+        requestId: 'req-notif-post-revoke-dispatch',
+      });
+      for (const r of postRevokeDispatch.results) {
+        assert.equal(r.status, 'SUPPRESSED', `${r.channel} must be SUPPRESSED after guardian revocation`);
+      }
+      assert.equal(emailCalls.length, emailCountBeforeRevokedDispatch, 'Revoked guardian must receive 0 emails');
+      assert.equal(smsCalls.length, smsCountBeforeRevokedDispatch, 'Revoked guardian must receive 0 SMS');
+
+      // 6. FEAT_PARALLEL_EMAIL_ENGINE disabled -> EMAIL suppressed (ENTITLEMENT_DISABLED) while SMS still works
+      await adminPool.query(
+        `UPDATE tenant_licenses
+            SET feature_flags = feature_flags || '{"FEAT_PARALLEL_EMAIL_ENGINE": false}'::jsonb
+          WHERE tenant_id = $1`,
+        [t.tenantId],
+      );
+      await entitlementsCache.invalidate(t.tenantId, 3);
+
+      const entOffRes = await notificationsService.enqueueNotificationIntent({
+        tenantId: t.tenantId,
+        patientId: adult.patientId,
+        sourceEventType: 'RECEIPT_ISSUED',
+        category: 'BILLING_RECEIPTS',
+        templateKey: 'RECEIPT_ISSUED',
+        locale: 'en',
+        requestedChannels: ['EMAIL', 'SMS'],
+        idempotencyKey: `notif-ent-off-${crypto.randomUUID()}`,
+        dispatchImmediately: true,
+        actorId,
+        actorRole: 'RECEPTIONIST',
+        requestId: 'req-notif-ent-off',
+      });
+      const entOffMap = Object.fromEntries(entOffRes.dispatchedResults.map((r) => [r.channel, r]));
+      assert.equal(entOffMap.EMAIL.status, 'SUPPRESSED');
+      assert.match(entOffMap.EMAIL.suppressionReason, /ENTITLEMENT_DISABLED/);
+      assert.equal(entOffMap.SMS.status, 'PROVIDER_ACCEPTED', 'Disabling Email add-on must not block SMS');
+
+      // 7. Cross-branch isolation & append-only notification_attempts immutability
+      const branch2Patient = await patientsService.registerPatient({
+        tenantId: t.tenantId,
+        branchId: branch2Id,
+        fullName: 'Patan Branch Patient',
+        gender: 'MALE',
+        dobAd: '1988-02-02',
+        phonePrimary: '9851000088',
+        idempotencyKey: `reg-notif-b2-${crypto.randomUUID()}`,
+        actorId,
+        actorRole: 'CLINIC_OWNER_ADMIN',
+        requestId: 'req-notif-reg-b2',
+      });
+
+      await assert.rejects(
+        notificationsService.enqueueNotificationIntent({
+          tenantId: t.tenantId,
+          patientId: branch2Patient.patientId,
+          sourceEventType: 'REMINDER_T24H',
+          category: 'APPOINTMENT_REMINDERS',
+          templateKey: 'REMINDER_T24H',
+          locale: 'en',
+          requestedChannels: ['SMS'],
+          idempotencyKey: `notif-b2-denied-${crypto.randomUUID()}`,
+          actorId,
+          actorRole: 'RECEPTIONIST',
+          actorBranchIds: [t.branchId], // Branch 1 only!
+          requestId: 'req-notif-b2-denied',
+        }),
+        (err) => err?.getStatus?.() === 403 && err?.getResponse?.()?.code === 'BRANCH_SCOPE_DENIED',
+      );
+
+      // Owner dispatches for Branch 2 patient -> Branch 1 staff must NOT see it in listDeliveries
+      const b2OwnerNotif = await notificationsService.enqueueNotificationIntent({
+        tenantId: t.tenantId,
+        patientId: branch2Patient.patientId,
+        sourceEventType: 'REMINDER_T24H',
+        category: 'APPOINTMENT_REMINDERS',
+        templateKey: 'REMINDER_T24H',
+        locale: 'en',
+        requestedChannels: ['SMS'],
+        idempotencyKey: `notif-b2-owner-${crypto.randomUUID()}`,
+        dispatchImmediately: true,
+        actorId,
+        actorRole: 'CLINIC_OWNER_ADMIN',
+        actorBranchIds: [],
+        requestId: 'req-notif-b2-owner',
+      });
+      const b1List = await notificationsService.listDeliveries({
+        tenantId: t.tenantId,
+        actorBranchIds: [t.branchId],
+        limit: 100,
+      });
+      assert.equal(
+        b1List.deliveries.some((d) => d.patientId === branch2Patient.patientId),
+        false,
+        'Branch-1 staff must NOT see Branch-2 deliveries',
+      );
+      await assert.rejects(
+        notificationsService.dispatchDeliveryChannel({
+          tenantId: t.tenantId,
+          deliveryId: b2OwnerNotif.deliveries[0].deliveryId,
+          actorId,
+          actorRole: 'RECEPTIONIST',
+          actorBranchIds: [t.branchId],
+          requestId: 'req-notif-b2-dispatch-denied',
+        }),
+        (err) => err?.getStatus?.() === 403 && err?.getResponse?.()?.code === 'BRANCH_SCOPE_DENIED',
+      );
+
+      // Verify append-only immutability trigger on notification_attempts
+      await assert.rejects(
+        withTenant(adminPool, t.tenantId, (c) =>
+          c.query("UPDATE notification_attempts SET provider_name = 'tampered' WHERE tenant_id = $1", [t.tenantId]),
+        ),
+        /IMMUTABLE_RECORD/,
+      );
+      await assert.rejects(
+        withTenant(adminPool, t.tenantId, (c) =>
+          c.query('DELETE FROM notification_attempts WHERE tenant_id = $1', [t.tenantId]),
+        ),
+        /IMMUTABLE_RECORD/,
+      );
+    } finally {
+      await entitlementsCache.onModuleDestroy();
+      await dbService.onModuleDestroy();
+    }
+  });
+
+  test('Phase 1 Remaining (EPIC-P1-04 / US-P1-006 & US-P1-007 / AT-ID-02 & AT-SCH-05): Wall QR Standee, staging isolation, duplicate match, replay-safe approval, daily token & waiting board', async () => {
+    const dbService = new DatabaseService();
+    const auditService = new AuditService();
+    const idempotencyService = new IdempotencyService();
+    const outboxService = new OutboxService();
+    const authService = new AuthService(dbService, auditService);
+    const entitlementsCache = new EntitlementCacheService(dbService);
+    const patientsService = new PatientsService(dbService, idempotencyService, auditService);
+    const qrService = new QrCheckinService(
+      dbService,
+      outboxService,
+      auditService,
+      authService,
+      entitlementsCache,
+      patientsService,
+    );
+
+    try {
+      const t = await provisionTenant('qrtest', 5);
+      const actorId = crypto.randomUUID();
+
+      // 1. Disabled FEAT_WALL_QR_SELF_CHECKIN rejects standee generation
+      await assert.rejects(
+        qrService.generateOrRotateStandee({
+          tenantId: t.tenantId,
+          branchId: t.branchId,
+          actorId,
+          actorRole: 'CLINIC_OWNER_ADMIN',
+          requestId: 'req-qr-disabled',
+        }),
+        (err) => err?.getStatus?.() === 403 && err?.getResponse?.()?.code === 'FEATURE_DISABLED',
+      );
+
+      // Enable FEAT_WALL_QR_SELF_CHECKIN
+      await adminPool.query(
+        `UPDATE tenant_licenses
+            SET feature_flags = feature_flags || '{"FEAT_WALL_QR_SELF_CHECKIN": true}'::jsonb
+          WHERE tenant_id = $1`,
+        [t.tenantId],
+      );
+      await entitlementsCache.invalidate(t.tenantId, 2);
+
+      // Branch 2 for cross-branch isolation test
+      const branch2Id = crypto.randomUUID();
+      await withTenant(runtimePool, t.tenantId, (c) =>
+        c.query(
+          'INSERT INTO branches (id, tenant_id, legal_entity_id, name, code) VALUES ($1,$2,$3,$4,$5)',
+          [branch2Id, t.tenantId, t.legalEntityId, 'Pokhara Branch', 'PKR'],
+        ),
+      );
+
+      // Existing patient so staging queue highlights 5-Way duplicate candidate
+      const existing = await patientsService.registerPatient({
+        tenantId: t.tenantId,
+        branchId: t.branchId,
+        fullName: 'Bishnu Gurung',
+        gender: 'MALE',
+        estimatedAgeValue: 42,
+        estimatedAgeUnit: 'YEARS',
+        phonePrimary: '9841665544',
+        tole: 'Baneshwor',
+        idempotencyKey: `qr-existing-${crypto.randomUUID()}`,
+        actorId,
+        actorRole: 'RECEPTIONIST',
+        requestId: 'req-qr-existing',
+      });
+
+      // 2. Owner rotates branch Wall QR Standee -> opaque publicCode & printable bilingual HTML
+      const standee = await qrService.generateOrRotateStandee({
+        tenantId: t.tenantId,
+        branchId: t.branchId,
+        standeeTitle: 'Main Lobby Self Check-In',
+        actorId,
+        actorRole: 'CLINIC_OWNER_ADMIN',
+        requestId: 'req-qr-rotate',
+      });
+      assert.ok(standee.publicCode.startsWith('qr_'));
+      assert.ok(standee.printableHtml.includes(standee.publicCode));
+
+      // Public standee info leaks ZERO tenantId/branchId UUIDs
+      const pubInfo = await qrService.getPublicStandeeInfo(standee.publicCode);
+      assert.equal(pubInfo.requiresLogin, false);
+      assert.equal('tenantId' in pubInfo, false);
+      assert.equal('branchId' in pubInfo, false);
+
+      // 3. Public smartphone submit writes ONLY to staging_qr_checkins (NEVER patients)
+      const countBefore = await withTenant(runtimePool, t.tenantId, (c) =>
+        c.query('SELECT COUNT(*)::int AS cnt FROM patients WHERE tenant_id = $1', [t.tenantId]),
+      );
+      const sub1 = await qrService.submitPublicCheckin({
+        publicCode: standee.publicCode,
+        locale: 'en',
+        fullName: 'Bishnu Gurung',
+        gender: 'MALE',
+        estimatedAgeValue: 42,
+        estimatedAgeUnit: 'YEARS',
+        phone: '9841-665544',
+        tole: 'Baneswor',
+        chiefComplaint: 'Severe toothache lower right',
+        painScore: 9,
+        ipAddress: '198.51.100.77',
+      });
+      assert.equal(sub1.status, 'PENDING_REVIEW');
+      assert.match(sub1.confirmationMessage, /wait for reception/i);
+
+      const countAfterSubmit = await withTenant(runtimePool, t.tenantId, (c) =>
+        c.query('SELECT COUNT(*)::int AS cnt FROM patients WHERE tenant_id = $1', [t.tenantId]),
+      );
+      assert.equal(countAfterSubmit.rows[0].cnt, countBefore.rows[0].cnt, 'QR submit must NOT write directly to patients');
+
+      // Staging queue shows unreadCount=1 and highlights existing patient from 5-Way Search!
+      const queue = await qrService.listStagingQueue({
+        tenantId: t.tenantId,
+        branchId: t.branchId,
+        actorBranchIds: [t.branchId],
+      });
+      assert.equal(queue.unreadCount, 1);
+      assert.equal(queue.items[0].stagingId, sub1.stagingId);
+      assert.equal(
+        queue.items[0].duplicateCandidates.some((c) => c.patientId === existing.patientId),
+        true,
+        'Staging queue must highlight 5-Way duplicate candidate',
+      );
+
+      // 4. AT-ID-02 Replay safety: Approve MATCH_EXISTING twice -> exactly ONE arrival token & severe pain priority!
+      const app1 = await qrService.approveStagingCheckin({
+        tenantId: t.tenantId,
+        stagingId: sub1.stagingId,
+        action: 'MATCH_EXISTING',
+        existingPatientId: existing.patientId,
+        actorId,
+        actorRole: 'RECEPTIONIST',
+        actorBranchIds: [t.branchId],
+        requestId: 'req-qr-approve-1',
+      });
+      assert.equal(app1.alreadyApproved, false);
+      assert.equal(app1.patientId, existing.patientId);
+      assert.equal(app1.tokenDisplay, 'T-001');
+      assert.equal(app1.priorityFlag, true, 'Severe pain (>=8) must raise priority flag');
+
+      const app1Replay = await qrService.approveStagingCheckin({
+        tenantId: t.tenantId,
+        stagingId: sub1.stagingId,
+        action: 'MATCH_EXISTING',
+        existingPatientId: existing.patientId,
+        actorId,
+        actorRole: 'RECEPTIONIST',
+        actorBranchIds: [t.branchId],
+        requestId: 'req-qr-approve-1-replay',
+      });
+      assert.equal(app1Replay.alreadyApproved, true);
+      assert.equal(app1Replay.arrivalId, app1.arrivalId);
+      assert.equal(app1Replay.tokenDisplay, 'T-001');
+
+      // 5. P1 fix (Single-Transaction Atomic QR Approval): Concurrent APPROVE_NEW by TWO DIFFERENT staff actors
+      //    must create EXACTLY ONE new patient (0 orphan patients!) and ONE arrival token (T-002)!
+      const sub2 = await qrService.submitPublicCheckin({
+        publicCode: standee.publicCode,
+        locale: 'ne',
+        fullName: 'Kamala Magar',
+        gender: 'FEMALE',
+        estimatedAgeValue: 31,
+        estimatedAgeUnit: 'YEARS',
+        phone: '9841990011',
+        ipAddress: '198.51.100.78',
+      });
+      assert.match(sub2.confirmationMessage, /दर्ता भयो/);
+
+      const patientsBeforeRace = await withTenant(runtimePool, t.tenantId, (c) =>
+        c.query('SELECT COUNT(*)::int AS cnt FROM patients WHERE tenant_id = $1', [t.tenantId]),
+      );
+      const actorId2 = crypto.randomUUID();
+
+      const [raceA, raceB] = await Promise.all([
+        qrService.approveStagingCheckin({
+          tenantId: t.tenantId,
+          stagingId: sub2.stagingId,
+          action: 'APPROVE_NEW',
+          actorId,
+          actorRole: 'RECEPTIONIST',
+          actorBranchIds: [t.branchId],
+          requestId: 'req-qr-race-a',
+        }),
+        qrService.approveStagingCheckin({
+          tenantId: t.tenantId,
+          stagingId: sub2.stagingId,
+          action: 'APPROVE_NEW',
+          actorId: actorId2, // Different receptionist!
+          actorRole: 'RECEPTIONIST',
+          actorBranchIds: [t.branchId],
+          requestId: 'req-qr-race-b',
+        }),
+      ]);
+      assert.equal(raceA.patientId, raceB.patientId, 'Concurrent QR approve by two staff must yield ONE patient');
+      assert.equal(raceA.arrivalId, raceB.arrivalId, 'Concurrent QR approve by two staff must yield ONE arrival');
+      assert.equal(raceA.tokenDisplay, 'T-002');
+      assert.equal(Number(raceA.alreadyApproved) + Number(raceB.alreadyApproved), 1);
+
+      const patientsAfterRace = await withTenant(runtimePool, t.tenantId, (c) =>
+        c.query('SELECT COUNT(*)::int AS cnt FROM patients WHERE tenant_id = $1', [t.tenantId]),
+      );
+      assert.equal(
+        patientsAfterRace.rows[0].cnt,
+        patientsBeforeRace.rows[0].cnt + 1,
+        'Concurrent QR approvals by different actors must NEVER leave orphan patients',
+      );
+
+      // 6. Reject + cannot override rejection + FR-ID-02 retention purge scrubs PHI while keeping audit evidence
+      const sub3 = await qrService.submitPublicCheckin({
+        publicCode: standee.publicCode,
+        locale: 'en',
+        fullName: 'Spam Submission',
+        estimatedAgeValue: 25,
+        estimatedAgeUnit: 'YEARS',
+        phone: '9800000001',
+        ipAddress: '198.51.100.79',
+      });
+      await qrService.rejectStagingCheckin({
+        tenantId: t.tenantId,
+        stagingId: sub3.stagingId,
+        reason: 'Test duplicate noise',
+        actorId,
+        actorRole: 'RECEPTIONIST',
+        actorBranchIds: [t.branchId],
+        requestId: 'req-qr-reject',
+      });
+      // Attempting to approve a rejected item fails with 409 STAGING_NOT_APPROVABLE and creates 0 patients
+      const patientsBeforeRejectedApprove = await withTenant(runtimePool, t.tenantId, (c) =>
+        c.query('SELECT COUNT(*)::int AS cnt FROM patients WHERE tenant_id = $1', [t.tenantId]),
+      );
+      await assert.rejects(
+        qrService.approveStagingCheckin({
+          tenantId: t.tenantId,
+          stagingId: sub3.stagingId,
+          action: 'APPROVE_NEW',
+          actorId: actorId2,
+          actorRole: 'RECEPTIONIST',
+          actorBranchIds: [t.branchId],
+          requestId: 'req-qr-approve-after-reject',
+        }),
+        (err) => err?.getStatus?.() === 409 && err?.getResponse?.()?.code === 'STAGING_NOT_APPROVABLE',
+      );
+      const patientsAfterRejectedApprove = await withTenant(runtimePool, t.tenantId, (c) =>
+        c.query('SELECT COUNT(*)::int AS cnt FROM patients WHERE tenant_id = $1', [t.tenantId]),
+      );
+      assert.equal(patientsAfterRejectedApprove.rows[0].cnt, patientsBeforeRejectedApprove.rows[0].cnt);
+
+      // Concurrent Approve vs Reject race on sub4: strictly mutually exclusive, zero orphan patients if rejected!
+      const sub4 = await qrService.submitPublicCheckin({
+        publicCode: standee.publicCode,
+        locale: 'en',
+        fullName: 'Race Reject Approve',
+        estimatedAgeValue: 29,
+        estimatedAgeUnit: 'YEARS',
+        phone: '9841880022',
+        ipAddress: '198.51.100.76',
+      });
+      const patientsBeforeSub4 = await withTenant(runtimePool, t.tenantId, (c) =>
+        c.query('SELECT COUNT(*)::int AS cnt FROM patients WHERE tenant_id = $1', [t.tenantId]),
+      );
+      const [arApprove, arReject] = await Promise.allSettled([
+        qrService.approveStagingCheckin({
+          tenantId: t.tenantId,
+          stagingId: sub4.stagingId,
+          action: 'APPROVE_NEW',
+          actorId,
+          actorRole: 'RECEPTIONIST',
+          actorBranchIds: [t.branchId],
+          requestId: 'req-qr-sub4-approve',
+        }),
+        qrService.rejectStagingCheckin({
+          tenantId: t.tenantId,
+          stagingId: sub4.stagingId,
+          reason: 'Concurrent reject race',
+          actorId: actorId2,
+          actorRole: 'RECEPTIONIST',
+          actorBranchIds: [t.branchId],
+          requestId: 'req-qr-sub4-reject',
+        }),
+      ]);
+      assert.equal(
+        Number(arApprove.status === 'fulfilled') + Number(arReject.status === 'fulfilled'),
+        1,
+        'Exactly one of concurrent approve vs reject must succeed',
+      );
+      const patientsAfterSub4 = await withTenant(runtimePool, t.tenantId, (c) =>
+        c.query('SELECT COUNT(*)::int AS cnt FROM patients WHERE tenant_id = $1', [t.tenantId]),
+      );
+      assert.equal(
+        patientsAfterSub4.rows[0].cnt,
+        patientsBeforeSub4.rows[0].cnt + (arApprove.status === 'fulfilled' ? 1 : 0),
+        'Rejected race must leave 0 orphan patients',
+      );
+      // Clean up sub4 arrival if approve won so board length assertion below stays exact
+      if (arApprove.status === 'fulfilled') {
+        await qrService.transitionArrivalStage({
+          tenantId: t.tenantId,
+          arrivalId: arApprove.value.arrivalId,
+          nextStage: 'CANCELLED',
+          actorId,
+          actorRole: 'RECEPTIONIST',
+          actorBranchIds: [t.branchId],
+          requestId: 'req-qr-sub4-cleanup',
+        });
+      }
+      const purged = await qrService.purgeRejectedStagingPayloads(t.tenantId, 0);
+      assert.equal(purged.purgedCount, 1 + (arReject.status === 'fulfilled' ? 1 : 0));
+      const purgedRow = await withTenant(runtimePool, t.tenantId, (c) =>
+        c.query('SELECT full_name_display, phone_display, payload_purged_at_utc FROM staging_qr_checkins WHERE id = $1', [
+          sub3.stagingId,
+        ]),
+      );
+      assert.equal(purgedRow.rows[0].full_name_display, '[PURGED]');
+      assert.equal(purgedRow.rows[0].phone_display, null);
+      assert.ok(purgedRow.rows[0].payload_purged_at_utc);
+
+      // 7. Waiting board stage transitions & terminal lock + cross-branch denial
+      const board = await qrService.listWaitingBoard({
+        tenantId: t.tenantId,
+        branchId: t.branchId,
+        actorBranchIds: [t.branchId],
+      });
+      assert.ok(board.arrivals.length >= 2);
+      assert.equal(board.arrivals[0].tokenDisplay, 'T-001', 'Priority severe-pain patient sorts first');
+
+      await qrService.transitionArrivalStage({
+        tenantId: t.tenantId,
+        arrivalId: app1.arrivalId,
+        nextStage: 'WAITING',
+        actorId,
+        actorRole: 'RECEPTIONIST',
+        actorBranchIds: [t.branchId],
+        requestId: 'req-stage-1',
+      });
+      await qrService.transitionArrivalStage({
+        tenantId: t.tenantId,
+        arrivalId: app1.arrivalId,
+        nextStage: 'CHECKED_OUT',
+        actorId,
+        actorRole: 'RECEPTIONIST',
+        actorBranchIds: [t.branchId],
+        requestId: 'req-stage-2',
+      });
+      await assert.rejects(
+        qrService.transitionArrivalStage({
+          tenantId: t.tenantId,
+          arrivalId: app1.arrivalId,
+          nextStage: 'IN_CHAIR',
+          actorId,
+          actorRole: 'RECEPTIONIST',
+          actorBranchIds: [t.branchId],
+          requestId: 'req-stage-invalid',
+        }),
+        (err) => err?.getStatus?.() === 409 && err?.getResponse?.()?.code === 'ARRIVAL_ALREADY_TERMINAL',
+      );
+
+      // Branch-2 staff cannot access Branch-1 waiting board or staging queue
+      await assert.rejects(
+        qrService.listStagingQueue({
+          tenantId: t.tenantId,
+          branchId: t.branchId,
+          actorBranchIds: [branch2Id],
+        }),
+        (err) => err?.getStatus?.() === 403 && err?.getResponse?.()?.code === 'BRANCH_SCOPE_DENIED',
+      );
+    } finally {
+      await entitlementsCache.onModuleDestroy();
+      await dbService.onModuleDestroy();
+    }
+  });
+
+  test('Phase 1 Remaining (EPIC-P1-06 / US-P1-010 & US-P1-011 / AT-ID-04 & AT-ID-03): Patient Portal OTP brute-force/reuse/expiry, no enumeration, 0 staff seats, shared-phone isolation, scoped grants, ORIGINAL/COPY watermark & verified email update', async () => {
+    const dbService = new DatabaseService();
+    const auditService = new AuditService();
+    const idempotencyService = new IdempotencyService();
+    const authService = new AuthService(dbService, auditService);
+    const entitlementsCache = new EntitlementCacheService(dbService);
+    const usageMeter = new UsageMeterService(dbService, auditService);
+    const storage = new ObjectStorageService(loadObjectStorageConfig({ NODE_ENV: 'test' }));
+    const patientsService = new PatientsService(dbService, idempotencyService, auditService);
+
+    const capturedSms = [];
+    const capturedEmails = [];
+    let smsFailNext = false;
+
+    const mockEmailAdapter = {
+      providerName: 'aws_ses',
+      capabilities: () => ({ supportsIcsAttachments: true, supportsDeliveryWebhooks: true, supportsStatusLookup: false }),
+      sendEmail: async (req) => {
+        capturedEmails.push(req);
+        return { outcome: 'PROVIDER_ACCEPTED', providerMessageId: `ses-portal-${capturedEmails.length}` };
+      },
+    };
+    const mockSmsAdapter = {
+      providerName: 'sparrow_sms',
+      capabilities: () => ({ supportsUnicode: true, supportsCustomSenderId: true, supportsDeliveryWebhooks: true, supportsStatusLookup: true }),
+      sendSms: async (req) => {
+        capturedSms.push(req);
+        if (smsFailNext) {
+          smsFailNext = false;
+          return { outcome: 'TRANSIENT_FAILURE', errorCode: 'SMS_DOWN', message: 'Simulated SMS provider outage' };
+        }
+        return { outcome: 'PROVIDER_ACCEPTED', providerMessageId: `sparrow-portal-${capturedSms.length}` };
+      },
+      lookupStatus: async (id) => ({ status: 'DELIVERED', providerMessageId: id }),
+    };
+
+    const portalService = new PatientPortalService(
+      dbService,
+      auditService,
+      authService,
+      entitlementsCache,
+      usageMeter,
+      storage,
+      mockEmailAdapter,
+      mockSmsAdapter,
+    );
+
+    const extractOtp = (text) => {
+      const m = /\b(\d{6})\b/.exec(text);
+      assert.ok(m, `Expected 6-digit OTP in: ${text}`);
+      return m[1];
+    };
+
+    try {
+      // Provision tenant with ONLY 1 max staff seat to prove portal accounts consume 0 staff seats!
+      const t = await provisionTenant('portaltest', 1);
+      const actorId = crypto.randomUUID();
+      await adminPool.query(
+        `UPDATE tenant_licenses
+            SET feature_flags = feature_flags || '{"FEAT_CLIENT_PATIENT_PORTAL": true}'::jsonb
+          WHERE tenant_id = $1`,
+        [t.tenantId],
+      );
+      await entitlementsCache.invalidate(t.tenantId, 2);
+
+      // Register TWO adults sharing the EXACT SAME phone number + 1 minor dependent
+      const sharedPhone = '9841777888';
+      const adultA = await patientsService.registerPatient({
+        tenantId: t.tenantId,
+        branchId: t.branchId,
+        fullName: 'Ramesh Adhikari',
+        gender: 'MALE',
+        dobAd: '1985-05-10',
+        phonePrimary: sharedPhone,
+        email: 'ramesh.old@example.np',
+        idempotencyKey: `p-adult-a-${crypto.randomUUID()}`,
+        actorId,
+        actorRole: 'RECEPTIONIST',
+        requestId: 'req-p-adult-a',
+      });
+      const adultB = await patientsService.registerPatient({
+        tenantId: t.tenantId,
+        branchId: t.branchId,
+        fullName: 'Sunita Adhikari',
+        gender: 'FEMALE',
+        dobAd: '1987-08-20',
+        phonePrimary: sharedPhone,
+        duplicateReviewDecision: 'CONFIRMED_NEW_PATIENT',
+        duplicateOverrideReason: 'Shared household mobile number (adult spouse)',
+        idempotencyKey: `p-adult-b-${crypto.randomUUID()}`,
+        actorId,
+        actorRole: 'RECEPTIONIST',
+        requestId: 'req-p-adult-b',
+      });
+      const minor = await patientsService.registerPatient({
+        tenantId: t.tenantId,
+        branchId: t.branchId,
+        fullName: 'Pranav Adhikari',
+        gender: 'MALE',
+        dobAd: '2018-02-14',
+        noPhoneConfirmed: true,
+        noEmailConfirmed: true,
+        idempotencyKey: `p-minor-${crypto.randomUUID()}`,
+        actorId,
+        actorRole: 'RECEPTIONIST',
+        requestId: 'req-p-minor',
+      });
+
+      // 1. Staff grants explicit SELF portal access ONLY to Adult A (consumes 0 staff seats!)
+      const grantA = await portalService.grantPortalAccess({
+        tenantId: t.tenantId,
+        patientId: adultA.patientId,
+        primaryChannel: 'SMS',
+        contactValue: sharedPhone,
+        grantBasis: 'SELF',
+        allowedScopes: ['PROFILE_VIEW', 'APPOINTMENTS', 'FINANCE_RECEIPTS', 'CLINICAL_DOCUMENTS', 'SHARED_IMAGING'],
+        evidenceReference: 'Citizenship ID verified at reception',
+        actorId,
+        actorRole: 'RECEPTIONIST',
+        requestId: 'req-grant-a',
+      });
+
+      // Verify staff_memberships count is still 0 (0 clinic staff seats consumed)
+      const staffCount = await withTenant(runtimePool, t.tenantId, (c) =>
+        c.query('SELECT COUNT(*)::int AS cnt FROM staff_memberships WHERE tenant_id = $1', [t.tenantId]),
+      );
+      assert.equal(staffCount.rows[0].cnt, 0);
+
+      // 2. No Account Enumeration (AT-ID-04): unknown phone returns identical generic response & sends 0 SMS
+      const smsCountBeforeUnknown = capturedSms.length;
+      const unknownResp = await portalService.requestPortalOtp({
+        tenantSlug: t.slug,
+        channel: 'SMS',
+        contactValue: '9800009999',
+        ipAddress: '198.51.100.80',
+      });
+      assert.equal(unknownResp.accepted, true);
+      assert.equal(unknownResp.expiresInSeconds, 300);
+      assert.equal(capturedSms.length, smsCountBeforeUnknown, 'Unknown phone must dispatch 0 SMS');
+
+      // 3. Provider failure cannot mark challenge verified (SECURITY-AND-OFFLINE.md §2)
+      smsFailNext = true;
+      await portalService.requestPortalOtp({
+        tenantSlug: t.slug,
+        channel: 'SMS',
+        contactValue: sharedPhone,
+        ipAddress: '198.51.100.81',
+      });
+      const failedOtpCode = extractOtp(capturedSms[capturedSms.length - 1].messageBody);
+      await assert.rejects(
+        portalService.verifyPortalOtp({
+          tenantSlug: t.slug,
+          channel: 'SMS',
+          contactValue: sharedPhone,
+          otpCode: failedOtpCode,
+        }),
+        (err) => err?.getStatus?.() === 401 && err?.getResponse?.()?.code === 'INVALID_OTP_CODE',
+      );
+
+      // 4. OTP Brute-Force (max 5 wrong attempts locks out challenge even for correct code!)
+      await portalService.requestPortalOtp({
+        tenantSlug: t.slug,
+        channel: 'SMS',
+        contactValue: sharedPhone,
+        ipAddress: '198.51.100.82',
+      });
+      const bruteOtp = extractOtp(capturedSms[capturedSms.length - 1].messageBody);
+      const wrongOtp = bruteOtp === '000000' ? '111111' : '000000';
+      for (let i = 0; i < 5; i += 1) {
+        await assert.rejects(
+          portalService.verifyPortalOtp({
+            tenantSlug: t.slug,
+            channel: 'SMS',
+            contactValue: sharedPhone,
+            otpCode: wrongOtp,
+          }),
+          (err) => err?.getStatus?.() === 401,
+        );
+      }
+      // Attempt #6 with the REAL code is now rejected because max_attempts=5 was exhausted!
+      await assert.rejects(
+        portalService.verifyPortalOtp({
+          tenantSlug: t.slug,
+          channel: 'SMS',
+          contactValue: sharedPhone,
+          otpCode: bruteOtp,
+        }),
+        (err) => err?.getStatus?.() === 401,
+      );
+
+      // 5. Fresh OTP (3rd send within 15 min) + 4th send triggers 429 destination throttle!
+      await portalService.requestPortalOtp({
+        tenantSlug: t.slug,
+        channel: 'SMS',
+        contactValue: sharedPhone,
+        ipAddress: '198.51.100.83',
+      });
+      const liveOtp = extractOtp(capturedSms[capturedSms.length - 1].messageBody);
+
+      await assert.rejects(
+        portalService.requestPortalOtp({
+          tenantSlug: t.slug,
+          channel: 'SMS',
+          contactValue: sharedPhone,
+          ipAddress: '198.51.100.84',
+        }),
+        (err) => err?.getStatus?.() === 429 && err?.getResponse?.()?.code === 'TOO_MANY_ATTEMPTS',
+      );
+
+      // Expired OTP (> 5 minutes) rejected cleanly
+      await assert.rejects(
+        portalService.verifyPortalOtp({
+          tenantSlug: t.slug,
+          channel: 'SMS',
+          contactValue: sharedPhone,
+          otpCode: liveOtp,
+          now: new Date(Date.now() + 305_000),
+        }),
+        (err) => err?.getStatus?.() === 401,
+      );
+
+      // Valid OTP succeeds ONCE, yields valid PATIENT_PORTAL JWT; replay is rejected!
+      const login = await portalService.verifyPortalOtp({
+        tenantSlug: t.slug,
+        channel: 'SMS',
+        contactValue: sharedPhone,
+        otpCode: liveOtp,
+      });
+      assert.equal(login.role, 'PATIENT_PORTAL');
+      assert.equal(login.portalAccountId, grantA.portalAccountId);
+
+      const resolvedPrincipal = await authService.resolvePrincipalFromAccessToken(login.accessToken);
+      assert.equal(resolvedPrincipal.accountType, 'portal');
+      assert.deepEqual(resolvedPrincipal.roles, ['PATIENT_PORTAL']);
+
+      // Replay of consumed one-time OTP fails with 401
+      await assert.rejects(
+        portalService.verifyPortalOtp({
+          tenantSlug: t.slug,
+          channel: 'SMS',
+          contactValue: sharedPhone,
+          otpCode: liveOtp,
+        }),
+        (err) => err?.getStatus?.() === 401,
+      );
+
+      // 6. Strict Explicit-Grant Isolation: Adult A sees ONLY Adult A — NEVER Adult B despite identical phone!
+      const profilesAOnly = await portalService.listGrantedProfiles(t.tenantId, login.portalAccountId);
+      assert.equal(profilesAOnly.profiles.length, 1);
+      assert.equal(profilesAOnly.profiles[0].patientId, adultA.patientId);
+      await assert.rejects(
+        portalService.getPatientPortalOverview(t.tenantId, login.portalAccountId, adultB.patientId),
+        (err) => err?.getStatus?.() === 403 && err?.getResponse?.()?.code === 'PORTAL_ACCESS_DENIED',
+      );
+
+      // 7. Guardian Household Switcher, Scoped Documents, Unshared X-Ray Blocking & ORIGINAL/COPY Watermarks
+      const minorGrant = await portalService.grantPortalAccess({
+        tenantId: t.tenantId,
+        patientId: minor.patientId,
+        primaryChannel: 'SMS',
+        contactValue: sharedPhone,
+        grantBasis: 'GUARDIAN',
+        allowedScopes: ['PROFILE_VIEW', 'APPOINTMENTS', 'FINANCE_RECEIPTS', 'SHARED_IMAGING'], // NO CLINICAL_DOCUMENTS!
+        evidenceReference: 'Birth certificate verified at desk',
+        actorId,
+        actorRole: 'RECEPTIONIST',
+        requestId: 'req-grant-minor',
+      });
+
+      // P1 fix (Authorized Patient Assets): Upload server-owned assets bound to (tenantId, branchId, patientId)
+      const samplePdfB64 = Buffer.from('%PDF-1.4\n%DPMS-TEST-RECEIPT\n').toString('base64');
+      const sampleImgB64 = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]).toString('base64');
+
+      const adultAAsset = await portalService.uploadPatientAsset({
+        tenantId: t.tenantId,
+        patientId: adultA.patientId,
+        mimeType: 'application/pdf',
+        base64Content: samplePdfB64,
+        actorId,
+        actorRole: 'RECEPTIONIST',
+        requestId: 'req-asset-adult-a',
+      });
+      const minorReceiptAsset = await portalService.uploadPatientAsset({
+        tenantId: t.tenantId,
+        patientId: minor.patientId,
+        mimeType: 'application/pdf',
+        base64Content: samplePdfB64,
+        actorId,
+        actorRole: 'RECEPTIONIST',
+        requestId: 'req-asset-minor-receipt',
+      });
+      const minorSharedXrayAsset = await portalService.uploadPatientAsset({
+        tenantId: t.tenantId,
+        patientId: minor.patientId,
+        mimeType: 'image/jpeg',
+        base64Content: sampleImgB64,
+        actorId,
+        actorRole: 'DENTIST_SPECIALIST',
+        requestId: 'req-asset-minor-xray',
+      });
+      const minorPrivateXrayAsset = await portalService.uploadPatientAsset({
+        tenantId: t.tenantId,
+        patientId: minor.patientId,
+        mimeType: 'image/jpeg',
+        base64Content: sampleImgB64,
+        actorId,
+        actorRole: 'DENTIST_SPECIALIST',
+        requestId: 'req-asset-minor-private-xray',
+      });
+
+      // P1 fix (Storage Quota & Usage Accounting): All 4 uploads MUST be reflected in tenant STORAGE_BYTES usage
+      // with 0 leaked RESERVED rows!
+      const expectedStorageBytes =
+        adultAAsset.sizeBytes +
+        minorReceiptAsset.sizeBytes +
+        minorSharedXrayAsset.sizeBytes +
+        minorPrivateXrayAsset.sizeBytes;
+      const usageAfterAssets = await usageMeter.getTenantUsageSummary(t.tenantId);
+      assert.equal(usageAfterAssets.storage.usedBytes, expectedStorageBytes);
+      assert.equal(usageAfterAssets.storage.reservedBytes, 0);
+
+      // Exceeding licensed storage_quota_gb MUST fail closed with 403 STORAGE_QUOTA_EXCEEDED without changing usage
+      await adminPool.query(
+        'UPDATE tenant_licenses SET storage_quota_gb = 0.00 WHERE tenant_id = $1',
+        [t.tenantId],
+      );
+      try {
+        await assert.rejects(
+          portalService.uploadPatientAsset({
+            tenantId: t.tenantId,
+            patientId: adultA.patientId,
+            mimeType: 'application/pdf',
+            base64Content: samplePdfB64,
+            actorId,
+            actorRole: 'RECEPTIONIST',
+            requestId: 'req-asset-over-quota',
+          }),
+          (err) => err?.getStatus?.() === 403 && err?.getResponse?.()?.code === 'STORAGE_QUOTA_EXCEEDED',
+        );
+      } finally {
+        await adminPool.query(
+          'UPDATE tenant_licenses SET storage_quota_gb = 25.00 WHERE tenant_id = $1',
+          [t.tenantId],
+        );
+      }
+      const usageAfterQuotaDenial = await usageMeter.getTenantUsageSummary(t.tenantId);
+      assert.equal(usageAfterQuotaDenial.storage.usedBytes, expectedStorageBytes);
+      assert.equal(usageAfterQuotaDenial.storage.reservedBytes, 0);
+
+      // Failed storage putObject MUST immediately release its STORAGE_BYTES reservation cleanly
+      const origPutObject = storage.putObject.bind(storage);
+      storage.putObject = async () => {
+        throw new Error('SIMULATED_S3_OUTAGE');
+      };
+      try {
+        await assert.rejects(
+          portalService.uploadPatientAsset({
+            tenantId: t.tenantId,
+            patientId: adultA.patientId,
+            mimeType: 'application/pdf',
+            base64Content: samplePdfB64,
+            actorId,
+            actorRole: 'RECEPTIONIST',
+            requestId: 'req-asset-put-fail',
+          }),
+          /SIMULATED_S3_OUTAGE/,
+        );
+      } finally {
+        storage.putObject = origPutObject;
+      }
+      const usageAfterPutFailure = await usageMeter.getTenantUsageSummary(t.tenantId);
+      assert.equal(usageAfterPutFailure.storage.usedBytes, expectedStorageBytes);
+      assert.equal(usageAfterPutFailure.storage.reservedBytes, 0);
+      const releasedResCount = await withTenant(runtimePool, t.tenantId, (c) =>
+        c.query(
+          `SELECT COUNT(*)::int AS cnt FROM usage_reservations
+            WHERE tenant_id = $1 AND meter_type = 'STORAGE_BYTES' AND status = 'RELEASED'`,
+          [t.tenantId],
+        ),
+      );
+      assert.equal(releasedResCount.rows[0].cnt, 1, 'Failed putObject must mark reservation RELEASED');
+
+      // Stalled upload (> 5 min reservation expiry) MUST NEVER commit over quota and MUST clean up uploaded object!
+      let stalledOverQuotaKey = null;
+      storage.putObject = async (putParams) => {
+        const res = await origPutObject(putParams);
+        stalledOverQuotaKey = res.key;
+        // Simulate upload stalling beyond 5-minute reservation TTL AND capacity being consumed before commit
+        await withTenant(runtimePool, t.tenantId, (c) =>
+          c.query(
+            `UPDATE usage_reservations
+                SET expires_at_utc = now() - interval '10 seconds'
+              WHERE tenant_id = $1 AND meter_type = 'STORAGE_BYTES' AND status = 'RESERVED'`,
+            [t.tenantId],
+          ),
+        );
+        await adminPool.query(
+          'UPDATE tenant_licenses SET storage_quota_gb = 0.00 WHERE tenant_id = $1',
+          [t.tenantId],
+        );
+        return res;
+      };
+      try {
+        await assert.rejects(
+          portalService.uploadPatientAsset({
+            tenantId: t.tenantId,
+            patientId: adultA.patientId,
+            mimeType: 'application/pdf',
+            base64Content: samplePdfB64,
+            actorId,
+            actorRole: 'RECEPTIONIST',
+            requestId: 'req-asset-stalled-over-quota',
+          }),
+          (err) => err?.getStatus?.() === 403 && err?.getResponse?.()?.code === 'STORAGE_QUOTA_EXCEEDED',
+        );
+      } finally {
+        storage.putObject = origPutObject;
+        await adminPool.query(
+          'UPDATE tenant_licenses SET storage_quota_gb = 25.00 WHERE tenant_id = $1',
+          [t.tenantId],
+        );
+      }
+      assert.ok(stalledOverQuotaKey, 'putObject hook should have captured uploaded key');
+      assert.equal(storage.getLocalObject(stalledOverQuotaKey), null, 'Over-quota stalled upload must delete object');
+
+      // Stalled upload whose reservation expired even with capacity remaining MUST reject with 409 and delete object
+      let stalledExpiredKey = null;
+      storage.putObject = async (putParams) => {
+        const res = await origPutObject(putParams);
+        stalledExpiredKey = res.key;
+        await withTenant(runtimePool, t.tenantId, (c) =>
+          c.query(
+            `UPDATE usage_reservations
+                SET expires_at_utc = now() - interval '10 seconds'
+              WHERE tenant_id = $1 AND meter_type = 'STORAGE_BYTES' AND status = 'RESERVED'`,
+            [t.tenantId],
+          ),
+        );
+        return res;
+      };
+      try {
+        await assert.rejects(
+          portalService.uploadPatientAsset({
+            tenantId: t.tenantId,
+            patientId: adultA.patientId,
+            mimeType: 'application/pdf',
+            base64Content: samplePdfB64,
+            actorId,
+            actorRole: 'RECEPTIONIST',
+            requestId: 'req-asset-stalled-expired',
+          }),
+          (err) => err?.getStatus?.() === 409 && err?.getResponse?.()?.code === 'UPLOAD_RESERVATION_EXPIRED',
+        );
+      } finally {
+        storage.putObject = origPutObject;
+      }
+      assert.ok(stalledExpiredKey, 'putObject hook should have captured expired upload key');
+      assert.equal(storage.getLocalObject(stalledExpiredKey), null, 'Expired reservation upload must delete object');
+
+      const usageAfterStalledTests = await usageMeter.getTenantUsageSummary(t.tenantId);
+      assert.equal(usageAfterStalledTests.storage.usedBytes, expectedStorageBytes);
+      assert.equal(usageAfterStalledTests.storage.reservedBytes, 0);
+      const assetCountAfterStalled = await withTenant(runtimePool, t.tenantId, (c) =>
+        c.query('SELECT COUNT(*)::int AS cnt FROM patient_assets WHERE tenant_id = $1', [t.tenantId]),
+      );
+      assert.equal(assetCountAfterStalled.rows[0].cnt, 4, 'Rejected stalled uploads must never insert patient_assets');
+
+      // Attempting to attach Adult A's asset to Minor's portal share MUST fail with 403 ASSET_OWNERSHIP_MISMATCH!
+      await assert.rejects(
+        portalService.publishSharedRecord({
+          tenantId: t.tenantId,
+          patientId: minor.patientId,
+          recordType: 'IRD_RECEIPT_PDF',
+          title: 'Cross-Patient Asset Injection Attempt',
+          sharedWithPatient: true,
+          assetId: adultAAsset.assetId,
+          actorId,
+          actorRole: 'RECEPTIONIST',
+          requestId: 'req-pub-cross-patient-denied',
+        }),
+        (err) => err?.getStatus?.() === 403 && err?.getResponse?.()?.code === 'ASSET_OWNERSHIP_MISMATCH',
+      );
+      // Attempting to attach a non-existent / foreign-tenant asset UUID MUST fail with 404 ASSET_NOT_FOUND!
+      await assert.rejects(
+        portalService.publishSharedRecord({
+          tenantId: t.tenantId,
+          patientId: minor.patientId,
+          recordType: 'IRD_RECEIPT_PDF',
+          title: 'Cross-Tenant Asset Injection Attempt',
+          sharedWithPatient: true,
+          assetId: crypto.randomUUID(),
+          actorId,
+          actorRole: 'RECEPTIONIST',
+          requestId: 'req-pub-foreign-asset-denied',
+        }),
+        (err) => err?.getStatus?.() === 404 && err?.getResponse?.()?.code === 'ASSET_NOT_FOUND',
+      );
+
+      const receiptRec = await portalService.publishSharedRecord({
+        tenantId: t.tenantId,
+        patientId: minor.patientId,
+        recordType: 'IRD_RECEIPT_PDF',
+        title: 'IRD Receipt #2083-001',
+        sharedWithPatient: true,
+        assetId: minorReceiptAsset.assetId,
+        actorId,
+        actorRole: 'RECEPTIONIST',
+        requestId: 'req-pub-receipt',
+      });
+      const rxRec = await portalService.publishSharedRecord({
+        tenantId: t.tenantId,
+        patientId: minor.patientId,
+        recordType: 'RX_PDF',
+        title: 'Pediatric Rx #1',
+        sharedWithPatient: true,
+        actorId,
+        actorRole: 'DENTIST_SPECIALIST',
+        requestId: 'req-pub-rx',
+      });
+      const sharedXray = await portalService.publishSharedRecord({
+        tenantId: t.tenantId,
+        patientId: minor.patientId,
+        recordType: 'SHARED_IMAGE',
+        title: 'OPG Panoramic X-Ray',
+        sharedWithPatient: true,
+        assetId: minorSharedXrayAsset.assetId,
+        actorId,
+        actorRole: 'DENTIST_SPECIALIST',
+        requestId: 'req-pub-xray-shared',
+      });
+      const privateXray = await portalService.publishSharedRecord({
+        tenantId: t.tenantId,
+        patientId: minor.patientId,
+        recordType: 'SHARED_IMAGE',
+        title: 'Unshared Internal RVG',
+        sharedWithPatient: false,
+        assetId: minorPrivateXrayAsset.assetId,
+        actorId,
+        actorRole: 'DENTIST_SPECIALIST',
+        requestId: 'req-pub-xray-private',
+      });
+
+      const profilesWithMinor = await portalService.listGrantedProfiles(t.tenantId, login.portalAccountId);
+      assert.equal(profilesWithMinor.profiles.length, 2);
+
+      const minorOverview = await portalService.getPatientPortalOverview(
+        t.tenantId,
+        login.portalAccountId,
+        minor.patientId,
+      );
+      const visibleIds = new Set(minorOverview.sharedDocuments.map((d) => d.recordId));
+      assert.equal(visibleIds.has(receiptRec.recordId), true);
+      assert.equal(visibleIds.has(sharedXray.recordId), true);
+      assert.equal(visibleIds.has(privateXray.recordId), false, 'Unshared X-ray must NEVER be visible');
+      assert.equal(visibleIds.has(rxRec.recordId), false, 'RX_PDF must be hidden without CLINICAL_DOCUMENTS scope');
+
+      // Direct download of unshared X-ray and out-of-scope RX_PDF rejected with 403
+      await assert.rejects(
+        portalService.downloadPortalDocument({
+          tenantId: t.tenantId,
+          portalAccountId: login.portalAccountId,
+          patientId: minor.patientId,
+          recordId: privateXray.recordId,
+          requestId: 'req-dl-private',
+        }),
+        (err) => err?.getStatus?.() === 403 && err?.getResponse?.()?.code === 'DOCUMENT_NOT_SHARED',
+      );
+      await assert.rejects(
+        portalService.downloadPortalDocument({
+          tenantId: t.tenantId,
+          portalAccountId: login.portalAccountId,
+          patientId: minor.patientId,
+          recordId: rxRec.recordId,
+          requestId: 'req-dl-rx-denied',
+        }),
+        (err) => err?.getStatus?.() === 403 && err?.getResponse?.()?.code === 'PORTAL_GRANT_SCOPE_DENIED',
+      );
+
+      // Receipt download #1 -> ORIGINAL (printCount=1); download #2 -> COPY OF ORIGINAL (printCount=2)
+      const dl1 = await portalService.downloadPortalDocument({
+        tenantId: t.tenantId,
+        portalAccountId: login.portalAccountId,
+        patientId: minor.patientId,
+        recordId: receiptRec.recordId,
+        requestId: 'req-dl-receipt-1',
+      });
+      assert.equal(dl1.printCount, 1);
+      assert.equal(dl1.watermarkLabel, 'ORIGINAL');
+      assert.ok(dl1.signedUrl && dl1.signedUrlExpiresInSeconds <= 300);
+      // P2 fix (Local-Memory Patient Asset Downloads): Fresh URL must use /api/v1/portal/assets/object,
+      // verify against verifyLocalPatientAssetSignature, fail branding verifier, and resolve the stored PDF bytes!
+      assert.ok(dl1.signedUrl.startsWith('/api/v1/portal/assets/object?'));
+      const dl1Params = new URL(`http://localhost${dl1.signedUrl}`).searchParams;
+      assert.equal(
+        storage.verifyLocalPatientAssetSignature(
+          dl1Params.get('tid'),
+          dl1Params.get('key'),
+          Number(dl1Params.get('exp')),
+          dl1Params.get('sig'),
+        ),
+        true,
+        'Fresh patient-asset local signed URL must verify cleanly',
+      );
+      assert.equal(
+        storage.verifyLocalDownloadSignature(
+          dl1Params.get('tid'),
+          dl1Params.get('key'),
+          Number(dl1Params.get('exp')),
+          dl1Params.get('sig'),
+        ),
+        false,
+        'Branding signature verifier must remain strictly scoped to tenants/<id>/branding/',
+      );
+      const localObj = storage.getLocalObject(dl1Params.get('key'));
+      assert.ok(localObj && localObj.contentType === 'application/pdf' && localObj.body.length === minorReceiptAsset.sizeBytes);
+
+      const dl2 = await portalService.downloadPortalDocument({
+        tenantId: t.tenantId,
+        portalAccountId: login.portalAccountId,
+        patientId: minor.patientId,
+        recordId: receiptRec.recordId,
+        requestId: 'req-dl-receipt-2',
+      });
+      assert.equal(dl2.printCount, 2);
+      assert.equal(dl2.watermarkLabel, 'COPY OF ORIGINAL');
+
+      // Append-only immutability on portal_document_issuances
+      await assert.rejects(
+        withTenant(adminPool, t.tenantId, (c) =>
+          c.query("UPDATE portal_document_issuances SET watermark_label = 'ORIGINAL' WHERE tenant_id = $1", [
+            t.tenantId,
+          ]),
+        ),
+        /IMMUTABLE_RECORD/,
+      );
+
+      // 8. Immediate Grant Revocation blocks Minor access immediately (AT-ID-04)
+      await portalService.revokePortalAccess({
+        tenantId: t.tenantId,
+        grantId: minorGrant.grantId,
+        reason: 'Guardian delegation revoked',
+        actorId,
+        actorRole: 'RECEPTIONIST',
+        requestId: 'req-revoke-minor-grant',
+      });
+      const profilesAfterRevoke = await portalService.listGrantedProfiles(t.tenantId, login.portalAccountId);
+      assert.equal(profilesAfterRevoke.profiles.length, 1);
+      await assert.rejects(
+        portalService.getPatientPortalOverview(t.tenantId, login.portalAccountId, minor.patientId),
+        (err) => err?.getStatus?.() === 403 && err?.getResponse?.()?.code === 'PORTAL_ACCESS_DENIED',
+      );
+
+      // 9. Verified Self-Service Email Update (notifies prior email, updates patient email without transferring grants)
+      const emailsBeforeChange = capturedEmails.length;
+      await portalService.requestContactEmailChange({
+        tenantId: t.tenantId,
+        portalAccountId: login.portalAccountId,
+        patientId: adultA.patientId,
+        newEmail: 'ramesh.verified@example.np',
+        ipAddress: '198.51.100.85',
+        requestId: 'req-email-change-1',
+      });
+      // Must send OTP to new email AND security notice to prior email
+      const newEmails = capturedEmails.slice(emailsBeforeChange);
+      const otpEmail = newEmails.find((e) => e.toEmail === 'ramesh.verified@example.np');
+      const noticeEmail = newEmails.find((e) => e.toEmail === 'ramesh.old@example.np');
+      assert.ok(otpEmail, 'Must send OTP to new email');
+      assert.ok(noticeEmail, 'Must notify prior email address on contact change');
+
+      const changeOtp = extractOtp(otpEmail.textBody);
+      const confirmed = await portalService.confirmContactEmailChange({
+        tenantId: t.tenantId,
+        portalAccountId: login.portalAccountId,
+        patientId: adultA.patientId,
+        newEmail: 'ramesh.verified@example.np',
+        otpCode: changeOtp,
+        requestId: 'req-email-change-confirm',
+      });
+      assert.equal(confirmed.email, 'ramesh.verified@example.np');
+      assert.equal(confirmed.verified, true);
+      assert.equal(confirmed.grantsUnchanged, true);
+
+      // Adult B still has ZERO unauthorized grants
+      await assert.rejects(
+        portalService.getPatientPortalOverview(t.tenantId, login.portalAccountId, adultB.patientId),
+        (err) => err?.getStatus?.() === 403,
+      );
+    } finally {
+      await entitlementsCache.onModuleDestroy();
       await dbService.onModuleDestroy();
     }
   });

@@ -32,6 +32,17 @@ import {
   parseFiveWaySearchQuery,
 } from './modules/patients/patient-search.util';
 import {
+  buildIcsCalendarFile,
+  buildManualShareDeepLink,
+  renderLocalizedNotification,
+} from './modules/notifications/notification-templates.util';
+import {
+  NepalSmsGatewayAdapter,
+  SesSandboxEmailAdapter,
+} from './modules/notifications/notification-providers';
+import { computeWebhookSignature } from './modules/notifications/notifications.service';
+import { buildPrintableStandeeHtml } from './modules/qr-checkin/qr-checkin.service';
+import {
   computeTotpForStep,
   decryptMfaSecret,
   encryptMfaSecret,
@@ -819,4 +830,294 @@ test('US-P1-002 & US-P1-003 / AT-ID-01: Nepali phonetic normalization, 5-way que
   assert.equal(childExact.precision, 'EXACT');
   assert.equal(childExact.displayAgeYears, 7);
   assert.equal(childExact.dentitionBracket, 'MIXED');
+});
+
+test('US-P1-008 & US-P1-009 / FR-COM-01..03: RFC 5545 .ics, bilingual EN/NE privacy templates, WhatsApp/Viber deep-links, and fail-closed live adapters', () => {
+  // 1. RFC 5545 .ics calendar generation (TENTATIVE -> CONFIRMED -> CANCELLED with stable UID & increasing SEQUENCE)
+  const uid = 'appt-2083-01-15-001@dpms.clinic.np';
+  const icsTentative = buildIcsCalendarFile({
+    uid,
+    sequence: 0,
+    method: 'REQUEST',
+    status: 'TENTATIVE',
+    startUtcIso: '2026-04-28T04:45:00Z',
+    endUtcIso: '2026-04-28T05:15:00Z',
+    clinicName: 'Himalayan Dental, Pvt. Ltd.',
+    branchAddress: 'Baneshwor; Kathmandu, Nepal',
+    dtStampUtcIso: '2026-04-27T01:00:00Z',
+  });
+  assert.equal(icsTentative.contentType, 'text/calendar; charset=utf-8; method=REQUEST');
+  assert.ok(icsTentative.content.includes('\r\n'), 'RFC 5545 requires CRLF line endings');
+  assert.ok(icsTentative.content.includes(`UID:${uid}`));
+  assert.ok(icsTentative.content.includes('SEQUENCE:0'));
+  assert.ok(icsTentative.content.includes('STATUS:TENTATIVE'));
+  assert.ok(icsTentative.content.includes('LOCATION:Baneshwor\\; Kathmandu\\, Nepal'));
+
+  const icsCancelled = buildIcsCalendarFile({
+    uid,
+    sequence: 2,
+    method: 'CANCEL',
+    status: 'CANCELLED',
+    startUtcIso: '2026-04-28T04:45:00Z',
+    endUtcIso: '2026-04-28T05:15:00Z',
+    clinicName: 'Himalayan Dental',
+    dtStampUtcIso: '2026-04-27T02:00:00Z',
+  });
+  assert.equal(icsCancelled.contentType, 'text/calendar; charset=utf-8; method=CANCEL');
+  assert.ok(icsCancelled.content.includes('METHOD:CANCEL'));
+  assert.ok(icsCancelled.content.includes('SEQUENCE:2'));
+  assert.ok(icsCancelled.content.includes('STATUS:CANCELLED'));
+
+  // 2. Bilingual EN/NE templates with fallback to 'en' & ZERO clinical diagnosis/drug leakage in SMS/deep-link previews
+  const rxNe = renderLocalizedNotification({
+    templateKey: 'RX_ISSUED',
+    locale: 'ne',
+    clinicName: 'Himalayan Dental',
+    patientName: 'Sita Sharma',
+    variables: {
+      portalDocumentUrl: 'https://clinic.np/portal/doc/abc',
+      diagnosis: 'Acute Pulpitis Tooth 46',
+      medication: 'Amoxicillin 500mg',
+    },
+  });
+  assert.equal(rxNe.localeUsed, 'ne');
+  assert.ok(rxNe.smsTextBody.includes('प्रेस्क्रिप्सन'));
+  assert.equal(rxNe.smsTextBody.includes('Pulpitis'), false, 'Diagnosis must NEVER leak into SMS');
+  assert.equal(rxNe.smsTextBody.includes('Amoxicillin'), false, 'Medication must NEVER leak into SMS');
+  assert.equal(rxNe.manualShareText.includes('Pulpitis'), false, 'Diagnosis must NEVER leak into manual share');
+
+  const fallbackEn = renderLocalizedNotification({
+    templateKey: 'APPOINTMENT_ACK',
+    locale: 'fr',
+    clinicName: 'Himalayan Dental',
+    patientName: 'Ram Thapa',
+    variables: { visitDateBs: '2083-01-15', visitTimeLocal: '10:30 AM' },
+  });
+  assert.equal(fallbackEn.localeUsed, 'en');
+  assert.ok(fallbackEn.smsTextBody.includes('2083-01-15 10:30 AM'));
+
+  // 3. WhatsApp (https://wa.me/977...) & Viber (viber://chat?...) deep-link builders
+  const waUrl = buildManualShareDeepLink('WHATSAPP_DEEPLINK', '9841234567', fallbackEn.manualShareText);
+  assert.ok(waUrl.startsWith('https://wa.me/9779841234567?text='));
+  const viberUrl = buildManualShareDeepLink('VIBER_DEEPLINK', '+977-9841234567', fallbackEn.manualShareText);
+  assert.ok(viberUrl.startsWith('viber://chat?number=%2B9779841234567&draft='));
+  assert.throws(() => buildManualShareDeepLink('WHATSAPP_DEEPLINK', '123', 'hi'));
+
+  // 4. P1 fix (Honest Live Adapters): SES sandbox explicitly rejects live/production even with env vars set;
+  //    NepalSmsGatewayAdapter requires credentials in live mode and executes real HTTP fetch (never fabricates DELIVERED).
+  assert.throws(
+    () =>
+      new SesSandboxEmailAdapter({
+        NODE_ENV: 'production',
+        NOTIFICATION_PROVIDER_MODE: 'live',
+        AWS_SES_FROM_EMAIL: 'noreply@clinic.np',
+        AWS_REGION: 'ap-south-1',
+      }),
+    /LIVE_EMAIL_TRANSPORT_UNAVAILABLE/,
+  );
+  assert.throws(
+    () => new NepalSmsGatewayAdapter('sparrow_sms', { NODE_ENV: 'production', NOTIFICATION_PROVIDER_MODE: 'live' }),
+    /sparrow_sms/,
+  );
+
+  // 5. Webhook HMAC-SHA256 signature helper produces deterministic 64-hex digest
+  const sig1 = computeWebhookSignature('{"event":"DELIVERED"}', 'dpms-unit-test-key');
+  const sig2 = computeWebhookSignature('{"event":"DELIVERED"}', 'dpms-unit-test-key');
+  assert.equal(sig1.length, 64);
+  assert.equal(sig1, sig2);
+});
+
+test('P1 fix (Live SMS Transport): NepalSmsGatewayAdapter performs real HTTP fetch in live mode and never fabricates DELIVERED', async () => {
+  const requests: Array<{ url: string; body: string }> = [];
+  let mockStatus = 200;
+  let mockPayload: Record<string, unknown> = { id: 'sparrow-live-991', response_code: 200 };
+  let throwNetErr = false;
+
+  const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    requests.push({ url: String(input), body: String(init?.body || '') });
+    if (throwNetErr) throw new Error('ECONNRESET');
+    return new Response(JSON.stringify(mockPayload), {
+      status: mockStatus,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  const liveSms = new NepalSmsGatewayAdapter(
+    'sparrow_sms',
+    {
+      NODE_ENV: 'production',
+      NOTIFICATION_PROVIDER_MODE: 'live',
+      SPARROW_SMS_TOKEN: 'sparrow-live-tok',
+      SPARROW_SMS_API_URL: 'https://api.sparrowsms.com/v2/sms/',
+    },
+    mockFetch,
+  );
+
+  const ok = await liveSms.sendSms({
+    tenantId: 't-1',
+    deliveryId: 'd-1',
+    toPhone: '9841223344',
+    senderId: 'DPMS',
+    messageBody: 'Test OTP 123456',
+    isUnicode: false,
+    billableSegments: 1,
+  });
+  assert.equal(requests.length, 1, 'Live mode MUST execute an actual HTTP request');
+  assert.equal(ok.outcome, 'PROVIDER_ACCEPTED');
+  if (ok.outcome === 'PROVIDER_ACCEPTED') {
+    assert.equal(ok.providerMessageId, 'sparrow-live-991');
+  }
+
+  // Without SPARROW_SMS_STATUS_URL configured, lookupStatus MUST return PENDING (never fabricated DELIVERED!)
+  const lookup = await liveSms.lookupStatus('sparrow-live-991');
+  assert.equal(lookup.status, 'PENDING');
+  assert.equal(liveSms.capabilities().supportsStatusLookup, false);
+
+  // HTTP 503 -> TRANSIENT_FAILURE; HTTP 400 -> PERMANENT_FAILURE; network error -> TIMEOUT_UNKNOWN
+  mockStatus = 503;
+  const transient = await liveSms.sendSms({
+    tenantId: 't-1',
+    deliveryId: 'd-2',
+    toPhone: '9841223344',
+    senderId: 'DPMS',
+    messageBody: 'Test',
+    isUnicode: false,
+    billableSegments: 1,
+  });
+  assert.equal(transient.outcome, 'TRANSIENT_FAILURE');
+
+  mockStatus = 400;
+  const perm = await liveSms.sendSms({
+    tenantId: 't-1',
+    deliveryId: 'd-3',
+    toPhone: '9841223344',
+    senderId: 'DPMS',
+    messageBody: 'Test',
+    isUnicode: false,
+    billableSegments: 1,
+  });
+  assert.equal(perm.outcome, 'PERMANENT_FAILURE');
+
+  throwNetErr = true;
+  const timedOut = await liveSms.sendSms({
+    tenantId: 't-1',
+    deliveryId: 'd-4',
+    toPhone: '9841223344',
+    senderId: 'DPMS',
+    messageBody: 'Test',
+    isUnicode: false,
+    billableSegments: 1,
+  });
+  assert.equal(timedOut.outcome, 'TIMEOUT_UNKNOWN');
+});
+
+test('US-P1-006 & US-P1-010: Printable Wall QR Standee escapes HTML safely and portal HS256 JWT validates typ=portal', () => {
+  const html = buildPrintableStandeeHtml({
+    clinicName: 'Everest <script>alert(1)</script> Dental',
+    branchName: 'Baneshwor & Main',
+    standeeTitle: 'Walk-In Check-In',
+    publicCode: 'qr_testcode1234',
+    intakeUrl: 'https://clinic.dpms.np/qr-checkin/qr_testcode1234',
+  });
+  assert.equal(html.includes('<script>'), false, 'Standee HTML must escape untrusted clinic names');
+  assert.ok(html.includes('&lt;script&gt;'));
+  assert.ok(html.includes('qr_testcode1234'));
+  assert.ok(html.includes('मोबाइलबाट QR स्क्यान गर्नुहोस्'));
+
+  // Portal JWT signing & verification (typ: 'portal', mid: null)
+  const cfg = loadAuthConfig({ NODE_ENV: 'test' });
+  const nowMs = 1_770_000_000_000;
+  const { token } = signAccessToken(
+    {
+      typ: 'portal',
+      sub: 'portal-acct-1',
+      sid: 'portal-sess-1',
+      tid: 'tenant-1',
+      mid: null,
+      rv: 1,
+      mfa: false,
+    },
+    cfg,
+    nowMs,
+  );
+  const claims = verifyAccessToken(token, cfg, nowMs + 10_000);
+  assert.ok(claims);
+  assert.equal(claims.typ, 'portal');
+  assert.equal(claims.sub, 'portal-acct-1');
+  assert.equal(claims.mid, null);
+});
+
+test('P2 fix (Local-Memory Patient Asset Signed URLs): scoped /api/v1/portal/assets/object signature verifies cleanly without weakening branding checks', async () => {
+  const storage = new ObjectStorageService(loadObjectStorageConfig({ NODE_ENV: 'test' }));
+  assert.equal(storage.config.mode, 'local_memory');
+
+  const tenantA = randomUUID();
+  const tenantB = randomUUID();
+  const branchId = randomUUID();
+  const patientId = randomUUID();
+  const assetId = randomUUID();
+  const assetKey = `tenants/${tenantA}/branches/${branchId}/patients/${patientId}/assets/${assetId}.pdf`;
+  const brandingKey = `tenants/${tenantA}/branding/logo-1.png`;
+
+  await storage.putObject({
+    key: assetKey,
+    body: Buffer.from('%PDF-1.4\n%DPMS-UNIT-TEST\n'),
+    contentType: 'application/pdf',
+  });
+
+  // Patient asset signs with /api/v1/portal/assets/object and verifies ONLY on verifyLocalPatientAssetSignature
+  const assetSigned = storage.getPresignedDownloadUrl({ key: assetKey, expiresInSeconds: 180 });
+  assert.ok(assetSigned.url.startsWith('/api/v1/portal/assets/object?'));
+  const assetParams = new URL(`http://localhost${assetSigned.url}`).searchParams;
+  const tid = assetParams.get('tid')!;
+  const key = assetParams.get('key')!;
+  const exp = Number(assetParams.get('exp'));
+  const sig = assetParams.get('sig')!;
+
+  assert.equal(tid, tenantA);
+  assert.equal(key, assetKey);
+  assert.equal(storage.verifyLocalPatientAssetSignature(tid, key, exp, sig), true);
+  // Branding verifier MUST reject patient-asset signatures & keys
+  assert.equal(storage.verifyLocalDownloadSignature(tid, key, exp, sig), false);
+  // Cross-tenant, expired, tampered, and branding-key checks MUST fail closed
+  assert.equal(storage.verifyLocalPatientAssetSignature(tenantB, key, exp, sig), false);
+  assert.equal(storage.verifyLocalPatientAssetSignature(tid, key, exp, `${sig}x`), false);
+  assert.equal(storage.verifyLocalPatientAssetSignature(tid, key, exp, sig, exp * 1000 + 1000), false);
+  assert.equal(storage.verifyLocalPatientAssetSignature(tid, brandingKey, exp, sig), false);
+
+  // Branding logo still signs with /api/v1/tenant/branding/logo/object and is rejected by patient-asset verifier
+  const brandingSigned = storage.getPresignedDownloadUrl({ key: brandingKey, expiresInSeconds: 180 });
+  assert.ok(brandingSigned.url.startsWith('/api/v1/tenant/branding/logo/object?'));
+  const bParams = new URL(`http://localhost${brandingSigned.url}`).searchParams;
+  assert.equal(
+    storage.verifyLocalDownloadSignature(
+      bParams.get('tid')!,
+      bParams.get('key')!,
+      Number(bParams.get('exp')),
+      bParams.get('sig')!,
+    ),
+    true,
+  );
+  assert.equal(
+    storage.verifyLocalPatientAssetSignature(
+      bParams.get('tid')!,
+      bParams.get('key')!,
+      Number(bParams.get('exp')),
+      bParams.get('sig')!,
+    ),
+    false,
+  );
+
+  // deleteObject cleans up local object cleanly
+  assert.ok(storage.getLocalObject(assetKey));
+  await storage.deleteObject(assetKey);
+  assert.equal(storage.getLocalObject(assetKey), null);
+
+  // Explicit S3 request timeout defaults to 60s and clamps <= 120s (below 5-min storage reservation TTL)
+  const defaultCfg = loadObjectStorageConfig({ NODE_ENV: 'test' });
+  assert.equal(defaultCfg.requestTimeoutMs, 60_000);
+  const clampedHighCfg = loadObjectStorageConfig({ NODE_ENV: 'test', S3_REQUEST_TIMEOUT_MS: '999999' });
+  assert.equal(clampedHighCfg.requestTimeoutMs, 120_000);
+  const clampedLowCfg = loadObjectStorageConfig({ NODE_ENV: 'test', S3_REQUEST_TIMEOUT_MS: '100' });
+  assert.equal(clampedLowCfg.requestTimeoutMs, 1_000);
 });

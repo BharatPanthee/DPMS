@@ -53,6 +53,21 @@ const EXPECTED_RLS_TABLES = [
   'patient_demographic_versions',
   'patient_relationships',
   'communication_authorizations',
+  'notification_suppressions',
+  'notification_intents',
+  'notification_channel_deliveries',
+  'notification_attempts',
+  'provider_webhook_events',
+  'staging_qr_checkins',
+  'daily_token_counters',
+  'arrival_episodes',
+  'portal_accounts',
+  'portal_otp_challenges',
+  'portal_sessions',
+  'patient_access_grants',
+  'patient_assets',
+  'portal_shared_records',
+  'portal_document_issuances',
   'command_results',
   'outbox_events',
   'consumer_inbox',
@@ -69,6 +84,7 @@ const FORBIDDEN_RUNTIME_TABLES = [
   'tenants',
   'tenant_licenses',
   'license_versions',
+  'qr_standee_directory',
   'schema_migrations',
 ];
 
@@ -77,9 +93,11 @@ const EXPECTED_IMMUTABLE_TRIGGERS = [
   { table: 'license_versions', trigger: 'trg_license_versions_immutable' },
   { table: 'tenant_settings_versions', trigger: 'trg_settings_versions_immutable' },
   { table: 'patient_demographic_versions', trigger: 'trg_patient_demo_versions_immutable' },
+  { table: 'notification_attempts', trigger: 'trg_notification_attempts_immutable' },
+  { table: 'portal_document_issuances', trigger: 'trg_portal_document_issuances_immutable' },
 ];
 
-// ALL 27 application tables backed up & restored in strict FK dependency order
+// ALL 48 application tables backed up & restored in strict FK dependency order
 const RESTORE_TABLES = [
   // Control-plane tables
   { name: 'platform_accounts', orderBy: ['id'], tenantScoped: false },
@@ -92,6 +110,7 @@ const RESTORE_TABLES = [
   // Tenant-scoped tables (ENABLE + FORCE RLS)
   { name: 'legal_entities', orderBy: ['id'], tenantScoped: true },
   { name: 'branches', orderBy: ['id'], tenantScoped: true },
+  { name: 'qr_standee_directory', orderBy: ['id'], tenantScoped: false },
   { name: 'dental_chairs', orderBy: ['id'], tenantScoped: true },
   { name: 'tenant_settings_versions', orderBy: ['id'], tenantScoped: true },
   { name: 'staff_accounts', orderBy: ['id'], tenantScoped: true },
@@ -111,6 +130,21 @@ const RESTORE_TABLES = [
   { name: 'patient_demographic_versions', orderBy: ['id'], tenantScoped: true },
   { name: 'patient_relationships', orderBy: ['id'], tenantScoped: true },
   { name: 'communication_authorizations', orderBy: ['id'], tenantScoped: true },
+  { name: 'notification_suppressions', orderBy: ['id'], tenantScoped: true },
+  { name: 'notification_intents', orderBy: ['id'], tenantScoped: true },
+  { name: 'notification_channel_deliveries', orderBy: ['id'], tenantScoped: true },
+  { name: 'notification_attempts', orderBy: ['id'], tenantScoped: true },
+  { name: 'provider_webhook_events', orderBy: ['id'], tenantScoped: true },
+  { name: 'staging_qr_checkins', orderBy: ['id'], tenantScoped: true },
+  { name: 'daily_token_counters', orderBy: ['tenant_id', 'branch_id', 'business_date_ad'], tenantScoped: true },
+  { name: 'arrival_episodes', orderBy: ['id'], tenantScoped: true },
+  { name: 'portal_accounts', orderBy: ['id'], tenantScoped: true },
+  { name: 'portal_otp_challenges', orderBy: ['id'], tenantScoped: true },
+  { name: 'portal_sessions', orderBy: ['id'], tenantScoped: true },
+  { name: 'patient_access_grants', orderBy: ['id'], tenantScoped: true },
+  { name: 'patient_assets', orderBy: ['id'], tenantScoped: true },
+  { name: 'portal_shared_records', orderBy: ['id'], tenantScoped: true },
+  { name: 'portal_document_issuances', orderBy: ['id'], tenantScoped: true },
   { name: 'command_results', orderBy: ['id'], tenantScoped: true },
   { name: 'outbox_events', orderBy: ['id'], tenantScoped: true },
   { name: 'consumer_inbox', orderBy: ['tenant_id', 'consumer_name', 'event_id'], tenantScoped: true },
@@ -423,6 +457,102 @@ async function seedDrCanaryTenant(adminClient) {
       `INSERT INTO communication_authorizations (tenant_id, patient_id, recipient_patient_id, relationship_id, allowed_categories, allowed_channels, granted_by_id)
        VALUES ($1,$2,$3,$4,ARRAY['APPOINTMENT_REMINDERS','BILLING_RECEIPTS']::text[],ARRAY['SMS']::text[],$5)`,
       [canaryId, dependentPatientId, guardianPatientId, relationshipId, staffAccId],
+    );
+    const notifIntentId = crypto.randomUUID();
+    const notifDeliveryId = crypto.randomUUID();
+    await adminClient.query(
+      `INSERT INTO notification_intents (id, tenant_id, branch_id, patient_id, source_event_type, category, template_key, locale, requested_channels, idempotency_key, created_by_id)
+       VALUES ($1,$2,$3,$4,'appointment.acknowledged','APPOINTMENT_REMINDERS','APPOINTMENT_ACK','en',ARRAY['SMS']::text[],$5,$6)`,
+      [notifIntentId, canaryId, branchId, dependentPatientId, `dr-notif-${canaryMarker}`, staffAccId],
+    );
+    await adminClient.query(
+      `INSERT INTO notification_channel_deliveries (id, tenant_id, intent_id, channel, status, recipient_patient_id, destination_normalized, provider_name, provider_message_id, billable_segments, attempt_count)
+       VALUES ($1,$2,$3,'SMS','PROVIDER_ACCEPTED',$4,'9841000001','sparrow_sms',$5,1,1)`,
+      [notifDeliveryId, canaryId, notifIntentId, guardianPatientId, `msg-${canaryMarker}`],
+    );
+    await adminClient.query(
+      `INSERT INTO notification_attempts (tenant_id, delivery_id, attempt_no, provider_name, outcome, provider_message_id, response_summary_json)
+       VALUES ($1,$2,1,'sparrow_sms','PROVIDER_ACCEPTED',$3,'{"accepted":true}'::jsonb)`,
+      [canaryId, notifDeliveryId, `msg-${canaryMarker}`],
+    );
+    await adminClient.query(
+      `INSERT INTO notification_suppressions (tenant_id, channel, normalized_destination, reason_code, source_provider)
+       VALUES ($1,'EMAIL',$2,'HARD_BOUNCE','aws_ses')`,
+      [canaryId, `bounced-${canaryMarker}@example.np`],
+    );
+    await adminClient.query(
+      `INSERT INTO provider_webhook_events (tenant_id, provider_name, provider_event_id, event_type, provider_message_id, payload_json)
+       VALUES ($1,'sparrow_sms',$2,'DELIVERED',$3,'{"status":"DELIVERED"}'::jsonb)`,
+      [canaryId, `evt-${canaryMarker}`, `msg-${canaryMarker}`],
+    );
+    const qrPublicCode = `qr-${canaryMarker}`;
+    const stagingId = crypto.randomUUID();
+    const arrivalId = crypto.randomUUID();
+    const portalAccountId = crypto.randomUUID();
+    const patientAssetId = crypto.randomUUID();
+    const sharedRecordId = crypto.randomUUID();
+    await adminClient.query(
+      `INSERT INTO qr_standee_directory (public_code, tenant_id, branch_id, standee_title, is_active, created_by_id)
+       VALUES ($1,$2,$3,'Canary Wall QR',TRUE,$4)`,
+      [qrPublicCode, canaryId, branchId, staffAccId],
+    );
+    await adminClient.query(
+      `INSERT INTO staging_qr_checkins (id, tenant_id, branch_id, public_code, status, locale, full_name_display, gender, phone_display, phone_normalized, expires_at_utc, approved_patient_id, approved_arrival_id)
+       VALUES ($1,$2,$3,$4,'APPROVED_MATCHED','en','DR Canary Guardian','FEMALE','9841000001','9841000001',now() + interval '12 hours',$5,$6)`,
+      [stagingId, canaryId, branchId, qrPublicCode, guardianPatientId, arrivalId],
+    );
+    await adminClient.query(
+      `INSERT INTO daily_token_counters (tenant_id, branch_id, business_date_ad, last_token_no)
+       VALUES ($1,$2,'2026-12-04',1)`,
+      [canaryId, branchId],
+    );
+    await adminClient.query(
+      `INSERT INTO arrival_episodes (id, tenant_id, branch_id, patient_id, staging_checkin_id, business_date_ad, token_number, token_display, stage, created_by_id)
+       VALUES ($1,$2,$3,$4,$5,'2026-12-04',1,'T-001','WAITING',$6)`,
+      [arrivalId, canaryId, branchId, guardianPatientId, stagingId, staffAccId],
+    );
+    await adminClient.query(
+      `INSERT INTO portal_accounts (id, tenant_id, primary_channel, contact_normalized, contact_display, created_by_staff_id)
+       VALUES ($1,$2,'SMS','9841000001','9841000001',$3)`,
+      [portalAccountId, canaryId, staffAccId],
+    );
+    await adminClient.query(
+      `INSERT INTO portal_otp_challenges (tenant_id, portal_account_id, purpose, channel, destination_normalized, otp_hash, provider_accepted, expires_at_utc, consumed_at_utc)
+       VALUES ($1,$2,'LOGIN','SMS','9841000001',$3,TRUE,now() + interval '5 minutes',now())`,
+      [canaryId, portalAccountId, crypto.createHash('sha256').update(canaryMarker).digest('hex')],
+    );
+    await adminClient.query(
+      `INSERT INTO portal_sessions (tenant_id, portal_account_id, token_family_id, refresh_token_hash, expires_at_utc)
+       VALUES ($1,$2,$3,$4,now() + interval '14 days')`,
+      [canaryId, portalAccountId, crypto.randomUUID(), crypto.createHash('sha256').update(`ps-${canaryMarker}`).digest('hex')],
+    );
+    await adminClient.query(
+      `INSERT INTO patient_access_grants (tenant_id, portal_account_id, patient_id, grant_basis, allowed_scopes, evidence_reference, granted_by_staff_id)
+       VALUES ($1,$2,$3,'SELF',ARRAY['PROFILE_VIEW','APPOINTMENTS','FINANCE_RECEIPTS','CLINICAL_DOCUMENTS','SHARED_IMAGING']::text[],'Desk ID Verified',$4)`,
+      [canaryId, portalAccountId, guardianPatientId, staffAccId],
+    );
+    await adminClient.query(
+      `INSERT INTO patient_assets (id, tenant_id, branch_id, patient_id, object_key, mime_type, size_bytes, sha256_hex, uploaded_by_staff_id)
+       VALUES ($1,$2,$3,$4,$5,'application/pdf',2048,$6,$7)`,
+      [
+        patientAssetId,
+        canaryId,
+        branchId,
+        guardianPatientId,
+        `tenants/${canaryId}/branches/${branchId}/patients/${guardianPatientId}/assets/${patientAssetId}.pdf`,
+        crypto.createHash('sha256').update(`asset-${canaryMarker}`).digest('hex'),
+        staffAccId,
+      ],
+    );
+    await adminClient.query(
+      `INSERT INTO portal_shared_records (id, tenant_id, branch_id, patient_id, asset_id, record_type, title, shared_with_patient, summary_json, created_by_staff_id)
+       VALUES ($1,$2,$3,$4,$5,'IRD_RECEIPT_PDF','Receipt #1',TRUE,'{"amountPaisa":150000}'::jsonb,$6)`,
+      [sharedRecordId, canaryId, branchId, guardianPatientId, patientAssetId, staffAccId],
+    );
+    await adminClient.query(
+      `INSERT INTO portal_document_issuances (tenant_id, patient_id, portal_account_id, shared_record_id, document_type, issuance_number, watermark_label, issued_by_role)
+       VALUES ($1,$2,$3,$4,'IRD_RECEIPT_PDF',1,'ORIGINAL','PATIENT_PORTAL')`,
+      [canaryId, guardianPatientId, portalAccountId, sharedRecordId],
     );
 
     await adminClient.query(

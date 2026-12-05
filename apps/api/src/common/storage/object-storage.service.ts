@@ -13,6 +13,8 @@ export const OBJECT_STORAGE_CONFIG = Symbol('OBJECT_STORAGE_CONFIG');
  */
 
 export const MAX_PRESIGNED_TTL_SECONDS = 300; // 5 minutes per SECURITY-AND-OFFLINE.md §8
+export const DEFAULT_S3_REQUEST_TIMEOUT_MS = 60_000;
+export const MAX_S3_REQUEST_TIMEOUT_MS = 120_000; // Strictly below 5-minute storage reservation TTL
 
 export interface ObjectStorageConfig {
   mode: 's3' | 'local_memory';
@@ -23,6 +25,7 @@ export interface ObjectStorageConfig {
   secretAccessKey: string;
   forcePathStyle: boolean;
   localSigningSecret: Buffer;
+  requestTimeoutMs: number;
 }
 
 export function loadObjectStorageConfig(env: NodeJS.ProcessEnv = process.env): ObjectStorageConfig {
@@ -33,6 +36,10 @@ export function loadObjectStorageConfig(env: NodeJS.ProcessEnv = process.env): O
   const accessKeyId = env.S3_ACCESS_KEY_ID || '';
   const secretAccessKey = env.S3_SECRET_ACCESS_KEY || '';
   const forcePathStyle = env.S3_FORCE_PATH_STYLE !== 'false';
+  const parsedTimeout = Number(env.S3_REQUEST_TIMEOUT_MS);
+  const requestTimeoutMs = Number.isFinite(parsedTimeout)
+    ? Math.max(1_000, Math.min(Math.trunc(parsedTimeout), MAX_S3_REQUEST_TIMEOUT_MS))
+    : DEFAULT_S3_REQUEST_TIMEOUT_MS;
 
   if (isProd && (!bucket || !accessKeyId || !secretAccessKey)) {
     throw new Error('S3_BUCKET, S3_ACCESS_KEY_ID, and S3_SECRET_ACCESS_KEY are required in production.');
@@ -50,6 +57,7 @@ export function loadObjectStorageConfig(env: NodeJS.ProcessEnv = process.env): O
     secretAccessKey,
     forcePathStyle,
     localSigningSecret: createHash('sha256').update(localSecretRaw).digest(),
+    requestTimeoutMs,
   };
 }
 
@@ -112,7 +120,7 @@ export function signAwsV4PresignedGet(params: {
   const { amzDate, dateStamp } = formatAmzDates(now);
   const credentialScope = `${dateStamp}/${params.config.region}/s3/aws4_request`;
   const { url, canonicalUri } = buildS3ObjectUrl(
-    { ...params.config, mode: 's3', localSigningSecret: Buffer.alloc(0) },
+    { ...params.config, mode: 's3', localSigningSecret: Buffer.alloc(0), requestTimeoutMs: DEFAULT_S3_REQUEST_TIMEOUT_MS },
     params.key,
   );
 
@@ -216,6 +224,7 @@ export class ObjectStorageService {
         Authorization: authorization,
       },
       body: params.body,
+      signal: AbortSignal.timeout(this.config.requestTimeoutMs),
     });
 
     if (!resp.ok) {
@@ -238,6 +247,21 @@ export class ObjectStorageService {
       const expEpoch = Math.floor(expiresAt.getTime() / 1000);
       const tidMatch = /^tenants\/([^/]+)\//.exec(params.key);
       const tid = tidMatch ? tidMatch[1] : '';
+      const isPatientAsset =
+        Boolean(tid) &&
+        /^tenants\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/branches\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/patients\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/assets\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(pdf|png|jpg|webp)$/i.test(
+          params.key,
+        );
+      if (isPatientAsset) {
+        const sig = createHmac('sha256', this.config.localSigningSecret)
+          .update(`patient_asset:${tid}:${params.key}:${expEpoch}`)
+          .digest('base64url');
+        return {
+          url: `/api/v1/portal/assets/object?tid=${encodeURIComponent(tid)}&key=${encodeURIComponent(params.key)}&exp=${expEpoch}&sig=${sig}`,
+          expiresAtUtc: expiresAt.toISOString(),
+          expiresInSeconds: ttl,
+        };
+      }
       const sig = createHmac('sha256', this.config.localSigningSecret)
         .update(`${tid}:${params.key}:${expEpoch}`)
         .digest('base64url');
@@ -272,6 +296,70 @@ export class ObjectStorageService {
     const a = Buffer.from(expected, 'utf8');
     const b = Buffer.from(sig, 'utf8');
     return a.length === b.length && timingSafeEqual(a, b);
+  }
+
+  verifyLocalPatientAssetSignature(
+    tenantId: string,
+    key: string,
+    expEpoch: number,
+    sig: string,
+    nowMs = Date.now(),
+  ): boolean {
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(tenantId)) return false;
+    const expectedPattern = new RegExp(
+      `^tenants/${tenantId}/branches/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/patients/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/assets/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\.(pdf|png|jpg|webp)$`,
+      'i',
+    );
+    if (!expectedPattern.test(key)) return false;
+    if (!Number.isFinite(expEpoch) || expEpoch * 1000 <= nowMs) return false;
+    const expected = createHmac('sha256', this.config.localSigningSecret)
+      .update(`patient_asset:${tenantId}:${key}:${expEpoch}`)
+      .digest('base64url');
+    const a = Buffer.from(expected, 'utf8');
+    const b = Buffer.from(sig, 'utf8');
+    return a.length === b.length && timingSafeEqual(a, b);
+  }
+
+  async deleteObject(key: string): Promise<void> {
+    if (this.config.mode === 'local_memory') {
+      this.localObjects.delete(key);
+      return;
+    }
+
+    const now = new Date();
+    const { amzDate, dateStamp } = formatAmzDates(now);
+    const { url, canonicalUri } = buildS3ObjectUrl(this.config, key);
+    const credentialScope = `${dateStamp}/${this.config.region}/s3/aws4_request`;
+    const emptySha256 = sha256Hex('');
+
+    const signedHeaderEntries: Array<[string, string]> = [
+      ['host', url.host],
+      ['x-amz-content-sha256', emptySha256],
+      ['x-amz-date', amzDate],
+    ];
+    signedHeaderEntries.sort(([a], [b]) => a.localeCompare(b));
+    const canonicalHeaders = signedHeaderEntries.map(([k, v]) => `${k}:${v}\n`).join('');
+    const signedHeaders = signedHeaderEntries.map(([k]) => k).join(';');
+
+    const canonicalRequest = ['DELETE', canonicalUri, '', canonicalHeaders, signedHeaders, emptySha256].join('\n');
+    const stringToSign = ['AWS4-HMAC-SHA256', amzDate, credentialScope, sha256Hex(canonicalRequest)].join('\n');
+    const signingKey = deriveSigningKey(this.config.secretAccessKey, dateStamp, this.config.region);
+    const signature = createHmac('sha256', signingKey).update(stringToSign).digest('hex');
+    const authorization = `AWS4-HMAC-SHA256 Credential=${this.config.accessKeyId}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`;
+
+    const resp = await fetch(url.toString(), {
+      method: 'DELETE',
+      headers: {
+        'x-amz-content-sha256': emptySha256,
+        'x-amz-date': amzDate,
+        Authorization: authorization,
+      },
+      signal: AbortSignal.timeout(this.config.requestTimeoutMs),
+    });
+    if (!resp.ok && resp.status !== 404) {
+      const errBody = await resp.text().catch(() => '');
+      throw new Error(`S3 DELETE failed (${resp.status}): ${errBody.slice(0, 200)}`);
+    }
   }
 
   getLocalObject(key: string): StoredLocalObject | null {
