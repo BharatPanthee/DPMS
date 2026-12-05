@@ -2193,12 +2193,65 @@ export class SchedulingService {
         }
 
         const chairRes = await client.query(
-          'SELECT cleanup_buffer_minutes FROM dental_chairs WHERE tenant_id = $1 AND id = $2',
-          [check.payload.tid, offer.dental_chair_id],
+          'SELECT cleanup_buffer_minutes, is_active FROM dental_chairs WHERE tenant_id = $1 AND id = $2 AND branch_id = $3',
+          [check.payload.tid, offer.dental_chair_id, offer.branch_id],
         );
-        const cleanupBufferMinutes = Number(chairRes.rows[0]?.cleanup_buffer_minutes ?? 10);
+        if (chairRes.rowCount === 0 || !chairRes.rows[0].is_active) {
+          throw new ConflictException({
+            code: 'CHAIR_UNAVAILABLE',
+            message: 'The dental chair for this waitlist slot is no longer active.',
+          });
+        }
+        const cleanupBufferMinutes = Number(chairRes.rows[0].cleanup_buffer_minutes ?? 10);
+
+        const docRes = await client.query(
+          `SELECT sa.id FROM staff_accounts sa
+             JOIN staff_memberships sm ON sm.tenant_id = sa.tenant_id AND sm.staff_account_id = sa.id AND sm.is_active = TRUE
+            WHERE sa.tenant_id = $1 AND sa.id = $2`,
+          [check.payload.tid, offer.doctor_id],
+        );
+        if (docRes.rowCount === 0) {
+          throw new ConflictException({
+            code: 'DOCTOR_UNAVAILABLE',
+            message: 'The clinician for this waitlist slot is no longer active.',
+          });
+        }
+
+        const slotStart = new Date(offer.start_at_utc);
+        const slotEnd = new Date(offer.end_at_utc);
+        const shiftViolation = await this.checkDoctorShiftInTx(
+          client,
+          check.payload.tid,
+          offer.branch_id as string,
+          offer.doctor_id as string,
+          slotStart,
+          slotEnd,
+        );
+        if (shiftViolation) {
+          throw new ConflictException({
+            code: 'OUTSIDE_DOCTOR_SHIFT',
+            message: shiftViolation,
+          });
+        }
+
+        const blockReason = await this.checkAvailabilityBlocksInTx(
+          client,
+          check.payload.tid,
+          offer.branch_id as string,
+          offer.doctor_id as string,
+          offer.dental_chair_id as string,
+          slotStart,
+          slotEnd,
+        );
+        if (blockReason) {
+          throw new ConflictException({
+            code: 'AVAILABILITY_BLOCKED',
+            message: `Waitlist slot is no longer available due to ${blockReason}`,
+          });
+        }
+
         const chairReservedUntilUtc = new Date(
-          new Date(offer.end_at_utc).getTime() + cleanupBufferMinutes * 60_000,
+          slotEnd.getTime() + cleanupBufferMinutes * 60_000,
         );
 
         const newAppointmentId = randomUUID();

@@ -13,7 +13,7 @@ import pg from 'pg';
 
 const require = createRequire(import.meta.url);
 const { IdempotencyService } = require('../../apps/api/dist/common/idempotency/idempotency.service.js');
-const { dispatchOutboxBatch, processOutboxEventAtomically } = require('../../apps/api/dist/worker.js');
+const { dispatchOutboxBatch, processOutboxEventAtomically, handleSchedulingOutboxEvent } = require('../../apps/api/dist/worker.js');
 const { DatabaseService } = require('../../apps/api/dist/common/db/database.service.js');
 const { AuditService } = require('../../apps/api/dist/modules/audit/audit.service.js');
 const { AuthService } = require('../../apps/api/dist/modules/auth/auth.service.js');
@@ -30,6 +30,10 @@ const {
   NotificationsService,
   computeWebhookSignature,
 } = require('../../apps/api/dist/modules/notifications/notifications.service.js');
+const {
+  SesSandboxEmailAdapter,
+  NepalSmsGatewayAdapter,
+} = require('../../apps/api/dist/modules/notifications/notification-providers.js');
 const { QrCheckinService } = require('../../apps/api/dist/modules/qr-checkin/qr-checkin.service.js');
 const { PatientPortalService } = require('../../apps/api/dist/modules/portal/portal.service.js');
 const { SchedulingService } = require('../../apps/api/dist/modules/scheduling/scheduling.service.js');
@@ -4612,6 +4616,97 @@ if (!adminUrl || !runtimeUrl) {
         ),
       );
       assert.equal(offerOutbox.rows[0].cnt, 2);
+
+      // P1 end-to-end verification: consume queued T-24h reminder + waitlist blast outbox events
+      // through handleSchedulingOutboxEvent -> NotificationsService dispatch -> outbox PROCESSED!
+      const usageMeter = new UsageMeterService(dbService, auditService);
+      const notificationsService = new NotificationsService(
+        dbService,
+        idempotencyService,
+        outboxService,
+        auditService,
+        patientsService,
+        usageMeter,
+        entitlementsCache,
+        new SesSandboxEmailAdapter(),
+        new NepalSmsGatewayAdapter(),
+      );
+      const pendingSchedEvents = await withTenant(runtimePool, t.tenantId, (c) =>
+        c.query(
+          `SELECT id, tenant_id, aggregate_type, aggregate_id, event_type, payload_json
+             FROM outbox_events
+            WHERE tenant_id = $1
+              AND event_type IN ('APPOINTMENT_T24_REMINDER_QUEUED', 'WAITLIST_SLOT_OFFER_QUEUED')
+              AND status = 'PENDING'`,
+          [t.tenantId],
+        ),
+      );
+      assert.equal(pendingSchedEvents.rowCount, 3, 'Expected 1 T-24h reminder + 2 waitlist offer outbox events');
+      for (const ev of pendingSchedEvents.rows) {
+        const consumed = await handleSchedulingOutboxEvent(adminPool, notificationsService, ev.event_type, {
+          event_id: ev.id,
+          tenant_id: ev.tenant_id,
+          aggregate_type: ev.aggregate_type,
+          aggregate_id: ev.aggregate_id,
+          payload: ev.payload_json,
+        });
+        assert.equal(consumed.handled, true);
+        assert.equal(consumed.duplicate, false);
+        assert.ok(consumed.intentId, 'Consumer must create a real notification intent');
+        assert.ok((consumed.dispatchedCount ?? 0) >= 1, 'Consumer must dispatch notification deliveries');
+
+        // Re-delivery of same outbox event is idempotent
+        const redelivered = await handleSchedulingOutboxEvent(adminPool, notificationsService, ev.event_type, {
+          event_id: ev.id,
+          tenant_id: ev.tenant_id,
+          aggregate_type: ev.aggregate_type,
+          aggregate_id: ev.aggregate_id,
+          payload: ev.payload_json,
+        });
+        assert.equal(redelivered.duplicate, true);
+      }
+
+      const processedCountRes = await withTenant(runtimePool, t.tenantId, (c) =>
+        c.query(
+          `SELECT COUNT(*)::int AS cnt FROM outbox_events
+            WHERE tenant_id = $1
+              AND event_type IN ('APPOINTMENT_T24_REMINDER_QUEUED', 'WAITLIST_SLOT_OFFER_QUEUED')
+              AND status = 'PROCESSED'`,
+          [t.tenantId],
+        ),
+      );
+      assert.equal(processedCountRes.rows[0].cnt, 3, 'All 3 scheduling outbox events must be marked PROCESSED');
+
+      const dispatchedDeliveriesRes = await withTenant(runtimePool, t.tenantId, (c) =>
+        c.query(
+          `SELECT COUNT(*)::int AS cnt
+             FROM notification_channel_deliveries d
+             JOIN notification_intents i ON i.tenant_id = d.tenant_id AND i.id = d.intent_id
+            WHERE d.tenant_id = $1
+              AND i.source_event_type IN ('APPOINTMENT_T24_REMINDER_QUEUED', 'WAITLIST_SLOT_OFFER_QUEUED')
+              AND d.status IN ('PROVIDER_ACCEPTED', 'DELIVERED', 'SUPPRESSED')`,
+          [t.tenantId],
+        ),
+      );
+      assert.ok(dispatchedDeliveriesRes.rows[0].cnt >= 3, 'Dispatched notification deliveries must be persisted');
+
+      // P2 verification: Waitlist claim MUST revalidate current chair activity & doctor leave before claiming!
+      await schedulingService.updateChair({
+        ...actorBase,
+        chairId: ch.chairId,
+        isActive: false,
+        requestId: 'req-p2c-deact-ch',
+      });
+      await assert.rejects(
+        schedulingService.claimWaitlistOffer(blast.offers[0].claimToken),
+        (err) => err?.getStatus?.() === 409 && err?.getResponse?.()?.code === 'CHAIR_UNAVAILABLE',
+      );
+      await schedulingService.updateChair({
+        ...actorBase,
+        chairId: ch.chairId,
+        isActive: true,
+        requestId: 'req-p2c-react-ch',
+      });
 
       // Concurrent first-click-wins claim (deadlock-free advisory lock before row locks):
       // EXACTLY ONE succeeds, the other gets 409 SLOT_ALREADY_CLAIMED (never 40P01 deadlock!)
