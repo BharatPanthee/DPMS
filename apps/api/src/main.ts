@@ -12,7 +12,9 @@ async function bootstrap() {
     logger: true,
   });
 
-  const app = await NestFactory.create<NestFastifyApplication>(AppModule, adapter);
+  const app = await NestFactory.create<NestFastifyApplication>(AppModule, adapter, {
+    rawBody: true,
+  });
   // Register HTTP-only cookie parser for rotating refresh tokens
   await app.register(fastifyCookie as never);
   app.setGlobalPrefix('api/v1');

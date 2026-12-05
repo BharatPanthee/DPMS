@@ -32,6 +32,16 @@ import {
   parseFiveWaySearchQuery,
 } from './modules/patients/patient-search.util';
 import {
+  buildIcsCalendarFile,
+  buildManualShareDeepLink,
+  renderLocalizedNotification,
+} from './modules/notifications/notification-templates.util';
+import {
+  NepalSmsGatewayAdapter,
+  SesSandboxEmailAdapter,
+} from './modules/notifications/notification-providers';
+import { computeWebhookSignature } from './modules/notifications/notifications.service';
+import {
   computeTotpForStep,
   decryptMfaSecret,
   encryptMfaSecret,
@@ -819,4 +829,92 @@ test('US-P1-002 & US-P1-003 / AT-ID-01: Nepali phonetic normalization, 5-way que
   assert.equal(childExact.precision, 'EXACT');
   assert.equal(childExact.displayAgeYears, 7);
   assert.equal(childExact.dentitionBracket, 'MIXED');
+});
+
+test('US-P1-008 & US-P1-009 / FR-COM-01..03: RFC 5545 .ics, bilingual EN/NE privacy templates, WhatsApp/Viber deep-links, and fail-closed live adapters', () => {
+  // 1. RFC 5545 .ics calendar generation (TENTATIVE -> CONFIRMED -> CANCELLED with stable UID & increasing SEQUENCE)
+  const uid = 'appt-2083-01-15-001@dpms.clinic.np';
+  const icsTentative = buildIcsCalendarFile({
+    uid,
+    sequence: 0,
+    method: 'REQUEST',
+    status: 'TENTATIVE',
+    startUtcIso: '2026-04-28T04:45:00Z',
+    endUtcIso: '2026-04-28T05:15:00Z',
+    clinicName: 'Himalayan Dental, Pvt. Ltd.',
+    branchAddress: 'Baneshwor; Kathmandu, Nepal',
+    dtStampUtcIso: '2026-04-27T01:00:00Z',
+  });
+  assert.equal(icsTentative.contentType, 'text/calendar; charset=utf-8; method=REQUEST');
+  assert.ok(icsTentative.content.includes('\r\n'), 'RFC 5545 requires CRLF line endings');
+  assert.ok(icsTentative.content.includes(`UID:${uid}`));
+  assert.ok(icsTentative.content.includes('SEQUENCE:0'));
+  assert.ok(icsTentative.content.includes('STATUS:TENTATIVE'));
+  assert.ok(icsTentative.content.includes('LOCATION:Baneshwor\\; Kathmandu\\, Nepal'));
+
+  const icsCancelled = buildIcsCalendarFile({
+    uid,
+    sequence: 2,
+    method: 'CANCEL',
+    status: 'CANCELLED',
+    startUtcIso: '2026-04-28T04:45:00Z',
+    endUtcIso: '2026-04-28T05:15:00Z',
+    clinicName: 'Himalayan Dental',
+    dtStampUtcIso: '2026-04-27T02:00:00Z',
+  });
+  assert.equal(icsCancelled.contentType, 'text/calendar; charset=utf-8; method=CANCEL');
+  assert.ok(icsCancelled.content.includes('METHOD:CANCEL'));
+  assert.ok(icsCancelled.content.includes('SEQUENCE:2'));
+  assert.ok(icsCancelled.content.includes('STATUS:CANCELLED'));
+
+  // 2. Bilingual EN/NE templates with fallback to 'en' & ZERO clinical diagnosis/drug leakage in SMS/deep-link previews
+  const rxNe = renderLocalizedNotification({
+    templateKey: 'RX_ISSUED',
+    locale: 'ne',
+    clinicName: 'Himalayan Dental',
+    patientName: 'Sita Sharma',
+    variables: {
+      portalDocumentUrl: 'https://clinic.np/portal/doc/abc',
+      diagnosis: 'Acute Pulpitis Tooth 46',
+      medication: 'Amoxicillin 500mg',
+    },
+  });
+  assert.equal(rxNe.localeUsed, 'ne');
+  assert.ok(rxNe.smsTextBody.includes('प्रेस्क्रिप्सन'));
+  assert.equal(rxNe.smsTextBody.includes('Pulpitis'), false, 'Diagnosis must NEVER leak into SMS');
+  assert.equal(rxNe.smsTextBody.includes('Amoxicillin'), false, 'Medication must NEVER leak into SMS');
+  assert.equal(rxNe.manualShareText.includes('Pulpitis'), false, 'Diagnosis must NEVER leak into manual share');
+
+  const fallbackEn = renderLocalizedNotification({
+    templateKey: 'APPOINTMENT_ACK',
+    locale: 'fr',
+    clinicName: 'Himalayan Dental',
+    patientName: 'Ram Thapa',
+    variables: { visitDateBs: '2083-01-15', visitTimeLocal: '10:30 AM' },
+  });
+  assert.equal(fallbackEn.localeUsed, 'en');
+  assert.ok(fallbackEn.smsTextBody.includes('2083-01-15 10:30 AM'));
+
+  // 3. WhatsApp (https://wa.me/977...) & Viber (viber://chat?...) deep-link builders
+  const waUrl = buildManualShareDeepLink('WHATSAPP_DEEPLINK', '9841234567', fallbackEn.manualShareText);
+  assert.ok(waUrl.startsWith('https://wa.me/9779841234567?text='));
+  const viberUrl = buildManualShareDeepLink('VIBER_DEEPLINK', '+977-9841234567', fallbackEn.manualShareText);
+  assert.ok(viberUrl.startsWith('viber://chat?number=%2B9779841234567&draft='));
+  assert.throws(() => buildManualShareDeepLink('WHATSAPP_DEEPLINK', '123', 'hi'));
+
+  // 4. Live production adapters fail closed when credentials are missing
+  assert.throws(
+    () => new SesSandboxEmailAdapter({ NODE_ENV: 'production', NOTIFICATION_PROVIDER_MODE: 'live' }),
+    /AWS_SES_FROM_EMAIL/,
+  );
+  assert.throws(
+    () => new NepalSmsGatewayAdapter('sparrow_sms', { NODE_ENV: 'production', NOTIFICATION_PROVIDER_MODE: 'live' }),
+    /sparrow_sms/,
+  );
+
+  // 5. Webhook HMAC-SHA256 signature helper produces deterministic 64-hex digest
+  const sig1 = computeWebhookSignature('{"event":"DELIVERED"}', 'dpms-unit-test-key');
+  const sig2 = computeWebhookSignature('{"event":"DELIVERED"}', 'dpms-unit-test-key');
+  assert.equal(sig1.length, 64);
+  assert.equal(sig1, sig2);
 });

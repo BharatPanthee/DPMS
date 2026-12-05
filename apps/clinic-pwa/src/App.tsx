@@ -14,6 +14,7 @@ import {
   resolveApiUrl,
 } from './api/client';
 import { BsAdDatePicker } from './components/BsAdDatePicker';
+import { NotificationOpsCard } from './components/NotificationOpsCard';
 import { PatientReceptionCard } from './components/PatientReceptionCard';
 import { TaxPrintAlignmentCard } from './components/TaxPrintAlignmentCard';
 import {
@@ -937,6 +938,20 @@ export function App() {
             canRegister={Boolean(
               principal?.roles.some((r) =>
                 ['CLINIC_OWNER_ADMIN', 'RECEPTIONIST', 'DENTIST_SPECIALIST'].includes(r),
+              ),
+            )}
+          />
+
+          {/* Phase 1 (R1) Parallel Multi-Channel Notification Desk & 1-Click WhatsApp/Viber (US-P1-008..009) */}
+          <NotificationOpsCard
+            key={principal?.tenantId ?? 'anonymous-notif'}
+            tenantId={principal?.tenantId ?? null}
+            accessToken={accessToken}
+            isOnline={isOnline}
+            emailEngineEnabled={canUseFeature('FEAT_PARALLEL_EMAIL_ENGINE', 'NEW_WORK')}
+            canDispatch={Boolean(
+              principal?.roles.some((r) =>
+                ['CLINIC_OWNER_ADMIN', 'RECEPTIONIST', 'DENTIST_SPECIALIST', 'HYGIENIST'].includes(r),
               ),
             )}
           />

@@ -90,6 +90,10 @@ try {
       patient_identifiers,
       patient_relationships,
       communication_authorizations,
+      notification_suppressions,
+      notification_intents,
+      notification_channel_deliveries,
+      provider_webhook_events,
       command_results,
       outbox_events,
       consumer_inbox,
@@ -101,7 +105,8 @@ try {
     GRANT SELECT, INSERT ON
       audit_events,
       tenant_settings_versions,
-      patient_demographic_versions
+      patient_demographic_versions,
+      notification_attempts
     TO dpms_runtime;
   `);
 

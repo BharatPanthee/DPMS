@@ -53,6 +53,11 @@ const EXPECTED_RLS_TABLES = [
   'patient_demographic_versions',
   'patient_relationships',
   'communication_authorizations',
+  'notification_suppressions',
+  'notification_intents',
+  'notification_channel_deliveries',
+  'notification_attempts',
+  'provider_webhook_events',
   'command_results',
   'outbox_events',
   'consumer_inbox',
@@ -77,6 +82,7 @@ const EXPECTED_IMMUTABLE_TRIGGERS = [
   { table: 'license_versions', trigger: 'trg_license_versions_immutable' },
   { table: 'tenant_settings_versions', trigger: 'trg_settings_versions_immutable' },
   { table: 'patient_demographic_versions', trigger: 'trg_patient_demo_versions_immutable' },
+  { table: 'notification_attempts', trigger: 'trg_notification_attempts_immutable' },
 ];
 
 // ALL 27 application tables backed up & restored in strict FK dependency order
@@ -111,6 +117,11 @@ const RESTORE_TABLES = [
   { name: 'patient_demographic_versions', orderBy: ['id'], tenantScoped: true },
   { name: 'patient_relationships', orderBy: ['id'], tenantScoped: true },
   { name: 'communication_authorizations', orderBy: ['id'], tenantScoped: true },
+  { name: 'notification_suppressions', orderBy: ['id'], tenantScoped: true },
+  { name: 'notification_intents', orderBy: ['id'], tenantScoped: true },
+  { name: 'notification_channel_deliveries', orderBy: ['id'], tenantScoped: true },
+  { name: 'notification_attempts', orderBy: ['id'], tenantScoped: true },
+  { name: 'provider_webhook_events', orderBy: ['id'], tenantScoped: true },
   { name: 'command_results', orderBy: ['id'], tenantScoped: true },
   { name: 'outbox_events', orderBy: ['id'], tenantScoped: true },
   { name: 'consumer_inbox', orderBy: ['tenant_id', 'consumer_name', 'event_id'], tenantScoped: true },
@@ -423,6 +434,28 @@ async function seedDrCanaryTenant(adminClient) {
       `INSERT INTO communication_authorizations (tenant_id, patient_id, recipient_patient_id, relationship_id, allowed_categories, allowed_channels, granted_by_id)
        VALUES ($1,$2,$3,$4,ARRAY['APPOINTMENT_REMINDERS','BILLING_RECEIPTS']::text[],ARRAY['SMS']::text[],$5)`,
       [canaryId, dependentPatientId, guardianPatientId, relationshipId, staffAccId],
+    );
+    const notifIntentId = crypto.randomUUID();
+    const notifDeliveryId = crypto.randomUUID();
+    await adminClient.query(
+      `INSERT INTO notification_intents (id, tenant_id, branch_id, patient_id, source_event_type, category, template_key, locale, requested_channels, idempotency_key, created_by_id)
+       VALUES ($1,$2,$3,$4,'appointment.acknowledged','APPOINTMENT_REMINDERS','APPOINTMENT_ACK','en',ARRAY['SMS']::text[],$5,$6)`,
+      [notifIntentId, canaryId, branchId, dependentPatientId, `dr-notif-${canaryMarker}`, staffAccId],
+    );
+    await adminClient.query(
+      `INSERT INTO notification_channel_deliveries (id, tenant_id, intent_id, channel, status, recipient_patient_id, destination_normalized, provider_name, provider_message_id, billable_segments, attempt_count)
+       VALUES ($1,$2,$3,'SMS','PROVIDER_ACCEPTED',$4,'9841000001','sparrow_sms',$5,1,1)`,
+      [notifDeliveryId, canaryId, notifIntentId, guardianPatientId, `msg-${canaryMarker}`],
+    );
+    await adminClient.query(
+      `INSERT INTO notification_attempts (tenant_id, delivery_id, attempt_no, provider_name, outcome, provider_message_id, response_summary_json)
+       VALUES ($1,$2,1,'sparrow_sms','PROVIDER_ACCEPTED',$3,'{"accepted":true}'::jsonb)`,
+      [canaryId, notifDeliveryId, `msg-${canaryMarker}`],
+    );
+    await adminClient.query(
+      `INSERT INTO provider_webhook_events (tenant_id, provider_name, provider_event_id, event_type, provider_message_id, payload_json)
+       VALUES ($1,'sparrow_sms',$2,'DELIVERED',$3,'{"status":"DELIVERED"}'::jsonb)`,
+      [canaryId, `evt-${canaryMarker}`, `msg-${canaryMarker}`],
     );
 
     await adminClient.query(

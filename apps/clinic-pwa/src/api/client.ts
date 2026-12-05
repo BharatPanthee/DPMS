@@ -298,6 +298,53 @@ export interface PatientDetailDto {
   }>;
 }
 
+export type NotificationChannel = 'EMAIL' | 'SMS' | 'WHATSAPP_DEEPLINK' | 'VIBER_DEEPLINK';
+export type NotificationDeliveryStatus =
+  | 'QUEUED'
+  | 'PROVIDER_ACCEPTED'
+  | 'DELIVERED'
+  | 'FAILED'
+  | 'BOUNCED'
+  | 'SUPPRESSED'
+  | 'MANUAL_SHARE'
+  | 'UNKNOWN_OUTCOME';
+export type NotificationTemplateKey =
+  | 'APPOINTMENT_ACK'
+  | 'APPOINTMENT_CONFIRMED'
+  | 'APPOINTMENT_CANCELLED'
+  | 'REMINDER_T24H'
+  | 'CONSENT_SIGNED'
+  | 'RX_ISSUED'
+  | 'RECEIPT_ISSUED'
+  | 'RECALL_6M'
+  | 'OTP_VERIFICATION';
+
+export interface NotificationDeliveryDto {
+  deliveryId: string;
+  intentId: string;
+  patientId: string;
+  patientName?: string;
+  branchId: string;
+  category: 'APPOINTMENT_REMINDERS' | 'BILLING_RECEIPTS' | 'CLINICAL_DOCUMENTS';
+  templateKey: NotificationTemplateKey;
+  locale: 'en' | 'ne';
+  channel: NotificationChannel;
+  status: NotificationDeliveryStatus;
+  recipientPatientId: string | null;
+  destinationNormalized: string | null;
+  suppressionReason: string | null;
+  providerName: string | null;
+  providerMessageId: string | null;
+  billableSegments: number;
+  attemptCount: number;
+  maxAttempts: number;
+  nextRetryAtUtc: string | null;
+  lastError: string | null;
+  deepLinkUrl: string | null;
+  createdAtUtc: string;
+  updatedAtUtc: string;
+}
+
 export const clinicApi = {
   loginStaff(input: {
     tenantSlug: string;
@@ -677,5 +724,93 @@ export const clinicApi = {
         reason: err instanceof Error ? err.message : 'Network error during offline replay.',
       };
     }
+  },
+
+  enqueueNotificationIntent(
+    accessToken: string,
+    input: {
+      patientId: string;
+      sourceEventType?: string;
+      category: 'APPOINTMENT_REMINDERS' | 'BILLING_RECEIPTS' | 'CLINICAL_DOCUMENTS';
+      templateKey: NotificationTemplateKey;
+      locale: 'en' | 'ne';
+      requestedChannels: NotificationChannel[];
+      priorityClass?: 'CRITICAL_OTP' | 'STANDARD';
+      payloadJson?: Record<string, unknown>;
+      icsUid?: string | null;
+      icsSequence?: number | null;
+      dispatchImmediately?: boolean;
+      idempotencyKey: string;
+    },
+  ) {
+    const { idempotencyKey, ...body } = input;
+    return requestJson<{
+      intentId: string;
+      replayed: boolean;
+      deliveries: Array<{
+        deliveryId: string;
+        channel: NotificationChannel;
+        status: NotificationDeliveryStatus;
+        suppressionReason: string | null;
+      }>;
+      dispatchedResults?: Array<{
+        deliveryId: string;
+        channel: NotificationChannel;
+        status: NotificationDeliveryStatus;
+        deepLinkUrl?: string | null;
+        suppressionReason?: string | null;
+        billableSegments?: number;
+      }>;
+    }>('/notifications/intents', {
+      method: 'POST',
+      accessToken,
+      idempotencyKey,
+      body,
+    });
+  },
+
+  listNotificationDeliveries(
+    accessToken: string,
+    filters?: { patientId?: string; status?: NotificationDeliveryStatus; channel?: NotificationChannel; limit?: number },
+  ) {
+    const params = new URLSearchParams();
+    if (filters?.patientId) params.set('patientId', filters.patientId);
+    if (filters?.status) params.set('status', filters.status);
+    if (filters?.channel) params.set('channel', filters.channel);
+    if (filters?.limit) params.set('limit', String(filters.limit));
+    const qs = params.toString();
+    return requestJson<{ deliveries: NotificationDeliveryDto[] }>(
+      `/notifications/deliveries${qs ? `?${qs}` : ''}`,
+      {
+        method: 'GET',
+        accessToken,
+      },
+    );
+  },
+
+  retryNotificationDelivery(accessToken: string, deliveryId: string, forceRetry = true) {
+    return requestJson<{
+      deliveryId: string;
+      channel: NotificationChannel;
+      status: NotificationDeliveryStatus;
+      deepLinkUrl: string | null;
+      suppressionReason: string | null;
+    }>(`/notifications/deliveries/${encodeURIComponent(deliveryId)}/dispatch`, {
+      method: 'POST',
+      accessToken,
+      body: { ignoreBackoff: true, forceRetry },
+    });
+  },
+
+  reconcileNotificationDelivery(accessToken: string, deliveryId: string) {
+    return requestJson<{
+      deliveryId: string;
+      channel: NotificationChannel;
+      status: NotificationDeliveryStatus;
+      reconciled: boolean;
+    }>(`/notifications/deliveries/${encodeURIComponent(deliveryId)}/reconcile`, {
+      method: 'POST',
+      accessToken,
+    });
   },
 };

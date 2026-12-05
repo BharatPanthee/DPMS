@@ -16,6 +16,14 @@ import { AuthService } from './modules/auth/auth.service';
 import { HealthController } from './modules/health/health.controller';
 import { OfflineSyncController } from './modules/offline-sync/offline-sync.controller';
 import { OfflineSyncService } from './modules/offline-sync/offline-sync.service';
+import { NotificationsController } from './modules/notifications/notifications.controller';
+import {
+  EMAIL_PROVIDER_ADAPTER,
+  SMS_PROVIDER_ADAPTER,
+  loadDefaultEmailAdapter,
+  loadDefaultSmsAdapter,
+} from './modules/notifications/notification-providers';
+import { NotificationsService } from './modules/notifications/notifications.service';
 import { PatientsController } from './modules/patients/patients.controller';
 import { PatientsService } from './modules/patients/patients.service';
 import { PlatformController } from './modules/platform/platform.controller';
@@ -34,6 +42,7 @@ import { UsageMeterService } from './modules/usage/usage-meter.service';
     TenantSettingsController,
     OfflineSyncController,
     PatientsController,
+    NotificationsController,
   ],
   providers: [
     DatabaseService,
@@ -52,6 +61,15 @@ import { UsageMeterService } from './modules/usage/usage-meter.service';
     UsageMeterService,
     OfflineSyncService,
     PatientsService,
+    {
+      provide: EMAIL_PROVIDER_ADAPTER,
+      useFactory: () => loadDefaultEmailAdapter(),
+    },
+    {
+      provide: SMS_PROVIDER_ADAPTER,
+      useFactory: () => loadDefaultSmsAdapter(),
+    },
+    NotificationsService,
     {
       provide: APP_GUARD,
       useClass: AccessControlGuard,
