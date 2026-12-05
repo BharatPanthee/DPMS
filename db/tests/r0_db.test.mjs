@@ -3281,6 +3281,8 @@ if (!adminUrl || !runtimeUrl) {
         gender: 'FEMALE',
         dobAd: '1987-08-20',
         phonePrimary: sharedPhone,
+        duplicateReviewDecision: 'CONFIRMED_NEW_PATIENT',
+        duplicateOverrideReason: 'Shared household mobile number (adult spouse)',
         idempotencyKey: `p-adult-b-${crypto.randomUUID()}`,
         actorId,
         actorRole: 'RECEPTIONIST',
